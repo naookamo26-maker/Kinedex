@@ -1001,16 +1001,18 @@ const SHELF = { kind: 'all', value: '' };          // 選んでいる棚
 function shelfHas(c, kind = SHELF.kind, value = SHELF.value) {
   if (kind === 'src') return c.source === value;
   if (kind === 'skel') return c.signature === value;
+  if (kind === 'body') return !c.external && bodyTypeOf(c.signature) === value;
   if (kind === 'tag') return value === '__none' ? !c.user_tags.length : value === '__sug' ? c.suggested > 0 : c.user_tags.includes(value) || c.auto_tags.includes(value);
   return true;
 }
 function shelfLabel(kind = SHELF.kind, value = SHELF.value) {
   if (kind === 'src') return `インデックス ${value}`;
   if (kind === 'skel') { const g = skeletonGroups().find((x) => x.sig === value); return g ? `${bodyType(g)}・骨 ${g.joints}` : '骨格'; }
+  if (kind === 'body') return BODY_LABEL[value] || '骨格';
   if (kind === 'tag') return value === '__none' ? '人のタグなし' : value === '__sug' ? '提案あり' : `タグ ${value}`;
   return 'すべてのクリップ';
 }
-const SHELF_ICON = { all: 'list', src: 'stack', skel: 'doll', tag: 'tag', col: 'star' };
+const SHELF_ICON = { all: 'list', src: 'stack', skel: 'doll', body: 'doll', tag: 'tag', col: 'star' };
 // 棚と名前の絞り込みに入るクリップ（分布マップの薄さ・重複の対象にも使う）
 function shelfClips() {
   const words = $('filterText').value.trim().toLowerCase().split(/\s+/).filter(Boolean);
@@ -1022,7 +1024,7 @@ function renderClipList() {
   S.visibleClips = SHELF.kind === 'col' ? clips : shelfClips();
   const nameOn = !!$('filterText').value.trim();
   $('clipCount').textContent = SHELF.kind === 'col' ? `全 ${clips.length} 本` : `${shelfLabel()} ・ ${S.visibleClips.length}${nameOn || SHELF.kind !== 'all' ? ` / ${clips.length}` : ''} 本`;
-  const row = (kind, value, label, n, extra = '') => `<li data-kind="${kind}" data-value="${esc(value)}" class="${SHELF.kind === kind && SHELF.value === value ? 'sel' : ''}" title="${esc(label)}">
+  const row = (kind, value, label, n, extra = '', tip = label, cls = '') => `<li data-kind="${kind}" data-value="${esc(value)}" class="${cls} ${SHELF.kind === kind && SHELF.value === value ? 'sel' : ''}" title="${esc(tip)}">
     ${extra}<span class="nm">${esc(label)}</span><span class="n">${n}</span></li>`;
   const count = (kind, value) => clips.reduce((a, c) => a + (shelfHas(c, kind, value) ? 1 : 0), 0);
   $('shelfTop').innerHTML = row('all', '', 'すべてのクリップ', clips.length, icon('list'));
@@ -1030,11 +1032,16 @@ function renderClipList() {
   const ents = wsEntries().filter((e) => e.enabled !== false && e.label);
   $('shelf-src').classList.toggle('hidden', !isMulti());
   $('shelf-src').querySelector('ul').innerHTML = isMulti() ? ents.map((e) => row('src', e.label, e.label, count('src', e.label), srcChip(e.label).replace(/>[^<]*</, '><'))).join('') : '';
-  // 骨格（1 種類だけなら出さない）
+  // 骨格（1 種類だけなら出さない）。区分（人型・準人型・非人型）ごとにまとめ、その下に骨格を並べる
   const G = skeletonGroups();
   $('shelf-skel').classList.toggle('hidden', G.length <= 1);
-  $('shelf-skel').querySelector('ul').innerHTML = G.map((g) => row('skel', g.sig, `${bodyType(g)}・骨 ${g.joints}`, g.clips.length,
-    `<span class="dot" style="background:${sigColor(g.sig)}" title="${esc(g.rep.name)}"></span>`)).join('');
+  $('shelf-skel').querySelector('ul').innerHTML = BODY_TYPES.map((t) => {
+    const gs = G.filter((g) => bodyTypeOf(g.sig) === t);
+    if (!gs.length) return '';
+    return row('body', t, BODY_LABEL[t], gs.reduce((a, g) => a + g.clips.length, 0), `<span class="btype ${t}"></span>`) +
+      gs.map((g) => row('skel', g.sig, `${bodyType(g)}・骨 ${g.joints}`, g.clips.length,
+        `<span class="dot" style="background:${sigColor(g.sig)}"></span>`, bodyTip(g.sig, g.rep.name), 'sub')).join('');
+  }).join('');
   // タグ（人のタグが先、自動のタグが後）
   const user = new Map(), auto = new Map();
   let none = 0, sug = 0;
@@ -1652,6 +1659,22 @@ $('optTiles').addEventListener('change', renderTiles);
 // ---------------------------------------------------------------------------
 //  骨格の種類の一覧（同じ骨格のクリップをまとめ、代表の姿勢を描く）
 // ---------------------------------------------------------------------------
+// 骨格の区分（人型・準人型・非人型）。判定はサーバー（body_type.py）、手で直した区分は body_types.json に残る
+const BODY_TYPES = ['human', 'semi', 'other'];
+const BODY_LABEL = { human: '人型', semi: '準人型', other: '非人型' };
+const bodyTypeOf = (sig) => S.state?.body_types?.[sig]?.type || 'semi';
+function bodyTip(sig, example) {
+  const b = S.state?.body_types?.[sig];
+  if (!b) return example ? `例: ${example}` : '';
+  return `${BODY_LABEL[b.type]}${b.override ? `（手で直した。自動では${BODY_LABEL[b.auto]}）` : ''}\n${b.reason}${example ? `\n例: ${example}` : ''}\n直すには、クリップを開いて［情報］の［区分］で選びます`;
+}
+async function setBodyType(sig, type) {
+  S.state = await api('body_type', { signature: sig, type });
+  S.clipsByName = new Map(S.state.clips.map((c) => [c.name, c]));
+  renderClipList(); renderInfo();
+  if (SHELF.kind === 'body') showShelf();
+  toast(type ? `骨格を${BODY_LABEL[type]}にしました` : '骨格の区分を自動の判定に戻しました');
+}
 const bodyType = (g) => (g.legs === 0 ? '脚なし' : g.legs === 2 ? '二足' : g.legs === 4 ? '四足' : `脚 ${g.legs} 本`);
 const fmtDur = (s) => (s >= 90 ? `${(s / 60).toFixed(s >= 600 ? 0 : 1)} 分` : `${s.toFixed(0)} 秒`);
 function skeletonGroups() {
@@ -1675,9 +1698,9 @@ function showSkels(on) {
   skelState.list = []; skelState.hover = null;
   if (!on) return;
   const G = skeletonGroups(), cur = SHELF.kind === 'skel' ? SHELF.value : '';
-  $('skels').innerHTML = G.map((g, i) => `<div class="tile ${g.sig === cur ? 'sel' : ''}" data-i="${i}" title="例: ${esc(g.rep.name)}">
+  $('skels').innerHTML = G.map((g, i) => `<div class="tile ${g.sig === cur ? 'sel' : ''}" data-i="${i}" title="${esc(bodyTip(g.sig, g.rep.name))}">
     <canvas></canvas><div class="cap"><div class="top"><span class="dot" style="background:${sigColor(g.sig)}"></span><span class="name">${bodyType(g)}・骨 ${g.joints}</span></div>
-    <div class="sub"><span>${g.clips.length} 本</span><span>${fmtDur(g.dur)}</span><span title="末端（手先・足先・頭・尾の先など）の数">末端 ${g.eff}</span></div>
+    <div class="sub"><span>${BODY_LABEL[bodyTypeOf(g.sig)]}</span><span>${g.clips.length} 本</span><span>${fmtDur(g.dur)}</span><span title="末端（手先・足先・頭・尾の先など）の数">末端 ${g.eff}</span></div>
     ${g.sources.size ? `<div class="chips">${[...g.sources.entries()].map(([s, n]) => srcChip(s).replace('</span>', ` ${n}</span>`)).join('')}</div>` : ''}</div></div>`).join('') ||
     '<div class="muted center">クリップがありません</div>';
   G.forEach((g, i) => {
@@ -2018,6 +2041,7 @@ $('findTagList').addEventListener('click', (e) => {
 function renderInfo() {
   const m = S.cur; if (!m) return;
   const c = S.clipsByName.get(m.name) || {};
+  const bt = !c.external && S.state?.body_types?.[c.signature];
   const effs = m.effectors.map((e) => `<span class="chip"><span class="dot" style="background:#${(SIDE_COLOR[e.side] ?? 0xffffff).toString(16).padStart(6, '0')}"></span> ${esc(e.name)}</span>`).join(' ');
   $('infoBody').innerHTML = `<table>
     <tr><td>クリップ</td><td>${esc(shortName(c.name ? c : { name: m.name }))}</td></tr>
@@ -2026,11 +2050,14 @@ function renderInfo() {
     <tr><td>テイク</td><td>${esc(m.take)}</td></tr>
     <tr><td>長さ</td><td>${fmtSec((m.T - 1) / m.fps)} ・ ${fmtF(m.src[0])}–${fmtF(m.src[m.T - 1])} f（${m.src_fps} fps）</td></tr>
     <tr><td>骨格</td><td><span class="dot" style="background:${sigColor(c.signature)}"></span> 骨 ${m.J} 本 ・ 体格 ${m.L.toFixed(2)}</td></tr>
+    ${bt ? `<tr><td>区分</td><td><select id="infoBodyType" title="${esc(bodyTip(c.signature))}">
+      <option value="">自動（${BODY_LABEL[bt.auto]}）</option>${BODY_TYPES.map((t) => `<option value="${t}" ${bt.override === t ? 'selected' : ''}>${BODY_LABEL[t]}</option>`).join('')}</select></td></tr>` : ''}
     <tr><td>末端</td><td>${effs}</td></tr>
   </table>
   <h4>数値</h4>
   <div class="statgrid">${(S.state?.stat_defs || []).map((d) => `<span title="${esc(d.help)}">${esc(d.label)}</span><span>${fmtStat(m.stats?.[d.key])} <small class="muted">${esc(d.unit)}</small></span>`).join('')}</div>
   <details><summary>骨格の判定</summary><pre>${esc(m.describe)}</pre></details>`;
+  $('infoBodyType')?.addEventListener('change', (e) => guard(() => setBodyType(c.signature, e.target.value || null)));
 }
 
 // ---------------------------------------------------------------------------

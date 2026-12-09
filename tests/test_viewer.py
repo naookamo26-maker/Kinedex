@@ -107,6 +107,26 @@ class ViewerApiTest(unittest.TestCase):
         self.assertEqual(s["loop_tag_names"], ["ループ", "単発"])
         self.assertTrue(set(s["loop_tag_names"]) <= set(s["auto_tag_names"]))
 
+    def test_body_types(self):
+        s = self.api("state")
+        bts = s["body_types"]
+        self.assertEqual(s["body_type_labels"]["semi"], "準人型")
+        sigs = {c["signature"] for c in s["clips"] if not c["external"]}
+        self.assertEqual(set(bts), sigs)
+        human = [sg for sg, b in bts.items() if b["type"] == "human"]
+        self.assertTrue(human, bts)
+        sig = human[0]
+        try:
+            s = self.api("body_type", {"signature": sig, "type": "other"})
+            self.assertEqual(s["body_types"][sig]["type"], "other")
+            self.assertEqual(s["body_types"][sig]["auto"], "human")
+            self.assertTrue(os.path.exists(os.path.join(self.index, "body_types.json")))
+        finally:
+            s = self.api("body_type", {"signature": sig, "type": None})
+        self.assertEqual(s["body_types"][sig]["type"], "human")
+        self.assertIn("error", self.api("body_type", {"signature": sig, "type": "robot"}, ok=False))
+        self.assertIn("error", self.api("body_type", {"signature": "nope", "type": "human"}, ok=False))
+
     def test_motion(self):
         m = self.api("motion?clip=heroA/walk.fbx")
         J, T = len(m["joints"]), m["frames"]

@@ -11,9 +11,11 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "kinedex"))
 sys.path.insert(0, HERE)
+import body_type as bt  # noqa: E402
 import fbx_reader  # noqa: E402
 import motion_map as mm  # noqa: E402
 import motion_search as ms  # noqa: E402
+import query as qy  # noqa: E402
 import transition as tr  # noqa: E402
 import synth  # noqa: E402
 
@@ -603,6 +605,76 @@ def test_rebuild_failure(root):
     check(not np.array_equal(idx.get("a/walk.fbx").F, before), "読めるファイルに直すと新しい中身に置き換わる")
 
 
+def _spec_type(spec):
+    r = bt.classify_skeleton({n: p for n, p, _ in spec}, {n: np.array(x, float) for n, _, x in spec})
+    return r["type"], r
+
+
+def test_body_type(idx, root):
+    print("[骨格の区分（人型・準人型・非人型）]")
+    check(_spec_type(qy._BIPED)[0] == bt.HUMAN, "人形の人型 → 人型")
+    check(_spec_type(qy._QUAD)[0] == bt.OTHER, "人形の四足 → 非人型")
+    # 指・顔・髪（名前の無いものも）・スカートの骨を足しても人型のまま
+    fingers = []
+    for f, dz in [("Thumb", .03), ("Index", .015), ("Middle", 0), ("Ring", -.015), ("Pinky", -.03)]:
+        fingers += [("Left%s1" % f, "LeftHand", (0.40, 0.9, dz)), ("Left%s2" % f, "Left%s1" % f, (0.41, 0.86, dz)),
+                    ("Left%s3" % f, "Left%s2" % f, (0.42, 0.83, dz))]
+    face = [("Jaw", "Head", (0, 1.6, 0.08)), ("LeftEye", "Head", (0.03, 1.68, 0.09)), ("LeftBrow", "Head", (0.03, 1.71, 0.1))]
+    hair = [("Strand1", "Head", (0, 1.7, -0.08)), ("Strand2", "Strand1", (0, 1.5, -0.12)), ("Strand3", "Strand2", (0, 1.25, -0.14)),
+            ("LeftTw1", "Head", (0.08, 1.72, -0.03)), ("LeftTw2", "LeftTw1", (0.15, 1.45, -0.05)),
+            ("LeftTw3", "LeftTw2", (0.16, 1.1, -0.05))]
+    skirt = [("LeftSkirtF1", "Hips", (0.1, 0.9, 0.12)), ("LeftSkirtF2", "LeftSkirtF1", (0.15, 0.55, 0.16))]
+    for nm, ex in [("指", fingers), ("顔", face), ("髪（名前なし）", hair), ("スカート", skirt), ("すべて", fingers + face + hair + skirt)]:
+        t, r = _spec_type(list(qy._BIPED) + qy._mirror_side(ex))
+        check(t == bt.HUMAN, "人型に%sの骨を足しても人型（%s）" % (nm, r["reason"]))
+    # 首・肩（鎖骨）・つま先・頭の先の骨が無くても人型のまま（親は残った一番近い骨につなぎ直す）
+    for nm, drop in [("首", ("Neck",)), ("肩", ("LeftShoulder", "RightShoulder")), ("つま先", ("LeftToe", "RightToe")),
+                     ("首・肩・つま先・頭の先", ("Neck", "LeftShoulder", "RightShoulder", "LeftToe", "RightToe", "HeadTop"))]:
+        spec = []
+        for n, par, pos in qy._BIPED:
+            if n in drop:
+                continue
+            while par in drop:
+                par = next(q for m, q, _ in qy._BIPED if m == par)
+            spec.append((n, par, pos))
+        t, r = _spec_type(spec)
+        check(t == bt.HUMAN, "人型から%sの骨を外しても人型（%s）" % (nm, r["reason"]))
+    tail = [("Tail1", "Hips", (0, 0.9, -0.15)), ("Tail2", "Tail1", (0, 0.7, -0.35)), ("Tail3", "Tail2", (0, 0.5, -0.5))]
+    wings = [("LeftWing1", "Chest", (0.08, 1.4, -0.1)), ("LeftWing2", "LeftWing1", (0.4, 1.6, -0.2)),
+             ("LeftWing3", "LeftWing2", (0.8, 1.7, -0.25))]
+    check(_spec_type(list(qy._BIPED) + tail)[0] == bt.SEMI, "尾のある人型 → 準人型")
+    check(_spec_type(list(qy._BIPED) + qy._mirror_side(wings))[0] == bt.SEMI, "翼のある人型 → 準人型")
+    # ファイル名・フォルダ名の手がかり
+    check(bt.name_hint("chars/Werewolf_Run.fbx")[0] == bt.SEMI, "werewolf → 準人型")
+    check(bt.name_hint("anim/dogWalk.fbx") == (bt.OTHER, "dog"), "dogWalk → 非人型（大文字の境目で分ける）")
+    check(bt.name_hint("human/angel_girl.fbx")[0] == bt.SEMI, "人型と準人型の言葉が両方あれば準人型")
+    check(bt.name_hint("combat/manual.fbx")[0] is None, "語の一部（combat・manual）は使わない")
+    check(bt.name_hint("キャラ/犬_歩き.fbx")[0] == bt.OTHER, "日本語の名前（犬）")
+    check(bt.combine(bt.HUMAN, None) == (bt.HUMAN, None), "名前の手がかりが無ければ構造のまま")
+    check(bt.combine(bt.SEMI, bt.HUMAN)[0] == bt.HUMAN, "構造が準人型なら名前に従う")
+    check(bt.combine(bt.HUMAN, bt.OTHER)[0] == bt.SEMI, "構造と名前が食い違えば準人型")
+    # インデックス（プレビューの骨から判定）
+    res = bt.classify_index(idx)
+    by_dir = {}
+    for n, m in idx.clips.items():
+        by_dir[n.split("/")[0]] = res[m["signature"]]["type"]
+    check(by_dir == {"heroA": bt.HUMAN, "heroB": bt.HUMAN, "quad": bt.OTHER, "misc": bt.OTHER},
+          "合成のクリップ: 人型 2 種類・四足・ヘビ（%s）" % by_dir)
+    d = os.path.join(root, "flyer")
+    os.makedirs(os.path.join(d, "anims"), exist_ok=True)
+    synth.write_ascii_fbx(os.path.join(d, "anims", "flap.fbx"), synth.bird_motion("fly"))
+    bidx = ms.build_index(os.path.join(d, "anims"), os.path.join(d, "index"))
+    r = list(bt.classify_index(bidx).values())[0]
+    check(r["type"] == bt.OTHER, "鳥（翼 2 本・頭が前・脚 2 本）→ 非人型（%s）" % r["reason"])
+    # 手で直した区分は body_types.json に残り、自動の判定より優先する
+    sig = idx.clips["quad/walk.fbx"]["signature"]
+    bt.OverrideStore(idx).set(sig, bt.SEMI)
+    r = bt.body_types(ms.MotionIndex(idx.dir))[sig]
+    check(r["type"] == bt.SEMI and r["auto"] == bt.OTHER and r["override"] == bt.SEMI, "手で直した区分が残る")
+    bt.OverrideStore(idx).set(sig, None)
+    check("override" not in bt.body_types(idx)[sig], "自動の判定に戻す")
+
+
 def main():
     root = tempfile.mkdtemp(prefix="ms_test_")
     try:
@@ -630,6 +702,7 @@ def main():
         test_tags(idx)
         test_duplicates(idx)
         test_map(idx, root)
+        test_body_type(idx, root)
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print()
