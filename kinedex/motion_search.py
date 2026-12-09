@@ -35,14 +35,19 @@ AI にデータを渡さず、手作りの特徴量と近傍検索・DTW・DP �
   骨の名前には頼らず、骨の木の形と位置から次を自動で決める。
   - 末端（エフェクター）: 「小さくまとまった枝」の根元（手首・足首・頭・尾の先など）。指や顔の骨はまとめて1つの末端になる。
   - ハブ: すべての末端への骨の道のりの合計が最小の骨（腰〜胸のあたり）。体の中心として使う。
-  - 体格 L: ハブから末端までの骨の道のりの中央値。速さ・高さはすべて L で割る（体の大きさをそろえる）。
+  - 体格 L: ハブから脚の先までの骨の道のりの中央値（脚 = 最初の姿勢で体の下のほうにある末端。脚が無ければ全末端の中央値）。
+    速さ・高さはすべて L で割る（体の大きさをそろえる。腕・首・耳の数で物差しが変わらないよう、脚を基準にする）。
   - 左右: 名前（_L/_R など）→ 無ければ「同じ形の枝の組」から推定。左右の組から正面方向を毎フレーム求める。
   - 下の末端（脚）/ 上の末端（腕・頭・尾）: クリップの中での高さで分ける。
+  - 接地: 足の骨の高さ（クリップの中で一番低いあたり）を引いてから判定する（つま先の骨が無い骨格のため）。
+  - その場で足踏みするアニメ（ルートが進まない）は、着いた足が後ろへ流れる速さを「移動」とみなす。
+  - IK・コントロール用の骨は名前で外す（DEFAULT_IGNORE）。メッシュやスキンの情報は使わない（骨だけの FBX でよい）。
   毎フレームの特徴量（20 次元）:
     移動（前・横・上の速さ、旋回の速さ）、ハブの高さ、脚の接地の割合・速さ・高さ・広がり・前後位置、
     空中にいるか、上の末端の速さ・高さ・届く距離・前後・左右の偏り、全身の動きの大きさ。
   左右反転したクエリも同時に探す（左手のパンチで右手のパンチも見つかる）。
   同じ骨格どうし（骨の名前の組が同じ）のときは、末端ごとの位置（詳細な特徴）も比べに加える。
+  似た動きの検索では、体型で決まる姿勢の次元（ハブの高さ・首や尾の前後・脚の開き）は区間の平均を引いて変化だけを比べる。
 
 ■ 検索の仕組み
   似た動き : クエリと同じくらいの長さ（0.7〜1.4 倍）の区間を全クリップから要約ベクトル（前半の平均・後半の平均・ばらつき）で
@@ -53,8 +58,11 @@ AI にデータを渡さず、手作りの特徴量と近傍検索・DTW・DP �
 
 ■ 前提・制限（v0）
   - FBX の読み込みは fbx_reader.py の制限に従う（バイナリ / ASCII、骨の変換のみ）。
+    根元の骨が同じ Null（Blender のアーマチュアなど）の下に複数並ぶときは、まとめて1つの骨格にする。
+    短すぎるテイク（MIN_TAKE_SEC 未満）と骨の動かないテイクはインデックスに入れない。
   - 地面は「ワールドの原点の高さ」。クリップの一番低い点が原点から大きく離れていれば、その高さを地面とみなす。
     空中でホバリングするだけのクリップでは、足が「接地」と判定されることがある。
+  - 飛ぶ・泳ぐ動き（地面の無い動き）は手がかりが少なく、体型をまたぐと当たりにくい。
   - 左右の組が無い骨格（ヘビ・1本腕のメカなど）は、正面方向をファイルの正面の軸に固定する。
   - 近傍探索は総当たり（numpy）。数万クリップを超えるようなら FAISS などへの置き換えを検討する。
 """
@@ -83,9 +91,13 @@ except ImportError:
         import fbx_reader
 
 INDEX_VERSION = 1
-FEATURE_VERSION = 1
+FEATURE_VERSION = 2
 SAMPLE_FPS = 30.0
-DEFAULT_IGNORE = ("*twist*", "*roll*", "*helper*", "*corrective*", "*_cor_*", "*adjust*", "*_end_site*")
+DEFAULT_IGNORE = ("*twist*", "*roll*", "*helper*", "*corrective*", "*_cor_*", "*adjust*", "*_end_site*",
+                  # IK・コントロール用の骨（スキンには使われない。メッシュの無い骨だけの FBX でも名前で外す）
+                  "ik_*", "ik-*", "ik.*", "*_ik", "*_ik_*", "*-ik", "*-ik-*", "*.ik",
+                  "*ctrl*", "*_ctl", "*_ctl_*", "*control*", "*target*", "*pole*")
+MIN_TAKE_SEC = 0.1         # これより短いテイク（ポーズだけのテイクなど）はインデックスに入れない
 EFFECTOR_EXTENT = 0.25     # 骨格の大きさに対する、末端とみなす「まとまった枝」の広がり
 CONTACT_HEIGHT = 0.08      # 地面からこの高さ（×L）以内で…
 CONTACT_SPEED = 0.8        # …速さがこれ（×L/秒）未満なら接地
@@ -109,6 +121,10 @@ FEATURE_GROUPS = {          # 重みを部位ごとに変えるときのまと�
     "手足の速さ": [6, 7, 10, 11, 15],
 }
 SD_FLOOR = 0.05
+# 体型で決まる姿勢の次元（ハブの高さ、首・尾の前後の付き方、脚の開き方・前後の位置）。似た動きの検索では
+# クリップ（区間）の平均を引いて「変化」だけを比べる（体型の違いではなく、動きの違いを見る）。
+# 同じ骨格どうしの姿勢の違いは、末端ごとの位置（詳細な特徴）で比べる
+POSTURE_DIMS = [4, 9, 17, 19]
 
 _log_sink = None
 
@@ -254,6 +270,23 @@ class Body(object):
         self.member_idx = [np.array([self.idx[m] for m in desc[e]]) for e in self.effectors]
         self.eff_idx = np.array([self.idx[e] for e in self.effectors])
         self._find_pairs(P)
+        # 体格 L: 脚（最初の姿勢で体の下のほうにある末端）があれば、ハブから脚の先までの道のりの中央値。
+        # 腕・首・耳などの数で物差しが変わらないようにする（人と四足で同じ物差しになる）。脚が無ければ、全末端の中央値のまま。
+        self.L_all = self.L
+        self.rest_legs = self._rest_legs(P)
+        if self.rest_legs:
+            self.L = max(float(np.median([self.pathdist(self.hub, e) for e in self.rest_legs])), 1e-6)
+
+    def _rest_legs(self, P):
+        """最初の姿勢で、ハブより十分下（地面から、ハブの高さの 35% 以内）に先がある末端。"""
+        u = self.up
+        h = {k: float(np.dot(P[k], u)) for k in self.keys}
+        low = {e: min(h[m] for m in self.members[e]) for e in self.effectors}
+        h0 = min(low.values())
+        span = h[self.hub] - h0
+        if span < 0.3 * self.L_all:          # ハブが地面の近く（ヘビ・平たい体など）なら脚は無いとみなす
+            return []
+        return [e for e in self.effectors if low[e] - h0 < 0.35 * span]
 
     @staticmethod
     def _depth(k, par):
@@ -456,14 +489,42 @@ def compute_features(body, P, fps, ground="auto"):
     med_hub = float(np.median(hub_h))
     # 脚（下の末端）= クリップの 20% 以上で地面の近くにある末端。垂れ下がった腕は地面に着かないので「上」になる。
     # 四つん這い・這う動きで手が地面に着くなら、そのクリップでは手も「脚」として扱う。
-    near = ((low - g) < 0.15 * L).mean(axis=0)
+    # 最初の姿勢で脚とみなした末端は、足首だけの骨格（つま先の骨が無い）でも拾えるよう、しきい値を広げる。
+    lh = low - g                                   # 末端の先の、地面からの高さ
+    rest_legs = set(getattr(body, "rest_legs", ()))
+    thr = np.array([0.3 if e in rest_legs else 0.15 for e in body.effectors]) * L
+    near = (lh < thr).mean(axis=0)
     lower = near >= 0.2
     if not lower.any() and med_hub > 0.2 * L:
-        lower = np.median(low - g, axis=0) < 0.25 * med_hub
+        lower = np.median(lh, axis=0) < 0.25 * med_hub
+    # 足の骨の高さを引く（つま先の骨が無い骨格では、足首が地面から浮いたまま接地する）。
+    # 動きから見積もるので、短すぎる区間（人形のポーズなど）では見積もらない。
+    long_enough = T >= max(6, int(round(0.5 * fps)))
+    if lower.any() and long_enough:
+        sole = np.zeros(E)
+        sole[lower] = np.clip(np.percentile(lh[:, lower], 5, axis=0), 0.0, 0.25 * L)
+        lh = lh - sole
     ve = vel[:, body.eff_idx]
-    wspeed = np.linalg.norm(ve, axis=2)
+    # 地面の流れ: その場で足踏みするアニメ（ルートが進まない）では、着いている足が一定の速さで後ろへ流れる。
+    # ハブがほとんど進まないクリップに限り、脚がそれぞれ一番低いあたりにあるフレームの水平の速さ（中央値）を
+    # 地面の流れとみなし、移動と脚の速さから引く。ルートが進むアニメでは引かない。
+    flow = np.zeros(3)
+    hh = hv - np.outer(hv @ u, u)
+    if lower.any() and long_enough and np.linalg.norm(hh.mean(axis=0)) < 0.15 * L:
+        fvs = []
+        for e in np.where(lower)[0]:
+            on = lh[:, e] <= np.percentile(lh[:, e], 20) + 0.02 * L
+            fv = ve[on, e]
+            fvs.append(fv - np.outer(fv @ u, u))
+        f = np.median(np.concatenate(fvs), axis=0)
+        if np.linalg.norm(f) > 0.1 * L:
+            flow = f
+    hv_g = hv - flow                               # 地面に対するハブの速さ
+    wspeed = np.linalg.norm(ve - flow, axis=2)
     rspeed = np.linalg.norm(ve - hv[:, None], axis=2)
-    contacts = ((low - g) < CONTACT_HEIGHT * L) & (wspeed < CONTACT_SPEED * L)
+    # その場のアニメの着いた足は、流れの速さが一定でないことが多いので、速いほど許す幅を広げる
+    tol = max(CONTACT_SPEED * L, 0.35 * float(np.linalg.norm(flow)))
+    contacts = (lh < CONTACT_HEIGHT * L) & (wspeed < tol)
     for e in range(E):
         contacts[:, e] = _median_filter_bool(contacts[:, e])
     rel = P[:, body.eff_idx] - hub[:, None]
@@ -474,8 +535,8 @@ def compute_features(body, P, fps, ground="auto"):
     leg_len = float(np.median([body.pathdist(body.hub, e) for e in lower_list])) if lower_list else L
 
     F = np.zeros((T, NF))
-    F[:, 0] = np.einsum("ti,ti->t", hv, fwd) / L
-    F[:, 1] = np.einsum("ti,ti->t", hv, left) / L
+    F[:, 0] = np.einsum("ti,ti->t", hv_g, fwd) / L
+    F[:, 1] = np.einsum("ti,ti->t", hv_g, left) / L
     F[:, 2] = (hv @ u) / L
     F[:, 3] = yaw_rate
     F[:, 4] = hub_h / L
@@ -484,7 +545,7 @@ def compute_features(body, P, fps, ground="auto"):
         F[:, 5] = contacts[:, lm].mean(axis=1)
         F[:, 6] = wspeed[:, lm].mean(axis=1) / L
         F[:, 7] = wspeed[:, lm].max(axis=1) / L
-        F[:, 8] = (low[:, lm] - g).mean(axis=1) / L
+        F[:, 8] = lh[:, lm].mean(axis=1) / L
         F[:, 9] = np.hypot(fx[:, lm], ly[:, lm]).mean(axis=1) / L
         F[:, 16] = (contacts[:, lm].sum(axis=1) == 0).astype(float)
         F[:, 19] = fx[:, lm].mean(axis=1) / L
@@ -591,8 +652,29 @@ def extract_clip(sk, name, ignore=DEFAULT_IGNORE, extra_meta=None):
     return clip
 
 
+def usable_takes(scene, prefix=None):
+    """インデックスに入れるテイクの番号。短すぎるテイク（ポーズだけなど）と、骨が1本も動かないテイク
+    （メッシュやカメラだけが動くテイク）は除く。"""
+    try:
+        ids, _ = fbx_reader.skeleton_models(scene, prefix)
+    except fbx_reader.FbxError:
+        return []
+    bones = set(ids)
+    out = []
+    for i, t in enumerate(scene.takes):
+        if t["stop"] - t["start"] < MIN_TAKE_SEC - 1e-9:
+            continue
+        if t["channels"] and not bones.intersection(t["channels"]):
+            continue
+        out.append(i)
+    return out
+
+
 def clip_from_fbx(path, take=0, fps=SAMPLE_FPS, prefix=None, ignore=DEFAULT_IGNORE, name=None):
     scene = fbx_reader.load_fbx(path)
+    if take == 0:                       # 既定は、使えるテイクのうち最初のもの
+        ok = usable_takes(scene, prefix)
+        take = ok[0] if ok else 0
     sk = fbx_reader.sample_skeleton(scene, take, fps, prefix=prefix)
     return extract_clip(sk, name or os.path.basename(path), ignore, {"file": os.path.abspath(path)})
 
@@ -718,15 +800,24 @@ def build_index(folder, index_dir, patterns=("*.fbx",), recursive=True, prefix=N
             idx.remove(n)
         try:
             scene = fbx_reader.load_fbx(path)
-            takes = list(range(len(scene.takes))) if all_takes else [0]
+            takes = usable_takes(scene, prefix) if all_takes else [0]
             if not takes:
-                raise RuntimeError("アニメーションがありません")
+                raise RuntimeError("骨の動くアニメーションがありません")
+            clip = None
             for ti in takes:
-                sk = fbx_reader.sample_skeleton(scene, ti, fps, prefix=prefix)
-                name = rel if len(takes) == 1 else "%s::%s" % (rel, sk["take"])
-                clip = extract_clip(sk, name, ignore, {"file": path, "mtime": st.st_mtime, "size": st.st_size})
-                idx.add(clip)
+                tname = scene.takes[ti]["name"]
+                try:
+                    sk = fbx_reader.sample_skeleton(scene, ti, fps, prefix=prefix)
+                    name = rel if len(takes) == 1 else "%s::%s" % (rel, sk["take"])
+                    c = extract_clip(sk, name, ignore, {"file": path, "mtime": st.st_mtime, "size": st.st_size})
+                except Exception as e:  # 1テイクの失敗でファイル全体を止めない
+                    _log("(%d/%d) %s: テイク '%s' をスキップ (%s)" % (i + 1, len(files), rel, tname, e))
+                    continue
+                idx.add(c)
                 seen.add(name)
+                clip = c
+            if clip is None:
+                raise RuntimeError("読めるテイクがありません")
             n_new += 1
             _log("(%d/%d) %s  %d フレーム / 骨 %d / 末端 %d" % (i + 1, len(files), rel, clip.meta["frames"],
                                                               clip.meta["joints"], len(clip.meta["effectors"])))
@@ -759,6 +850,14 @@ def default_weights(groups=None):
 def _z(F, stats, w):
     mu, sd = stats
     return ((np.asarray(F, dtype=float) - mu) / sd) * w
+
+
+def _center_posture(Z):
+    """体型で決まる姿勢の次元から、クリップ（区間）の平均を引く。"""
+    Z = np.array(Z, dtype=float, copy=True)
+    if len(Z):
+        Z[:, POSTURE_DIMS] -= Z[:, POSTURE_DIMS].mean(axis=0)
+    return Z
 
 
 def _prefix(Z):
@@ -861,7 +960,7 @@ def search_similar(index, query, top=20, weights=None, speed_range=(0.7, 1.4), m
     variants = [(False, query.F, query.detail)]
     if mirror:
         variants.append((True, mirror_features(query.F), mirror_detail(query.detail, query.mirror_perm)))
-    qz = [(mir, _z(F, stats, w), D) for mir, F, D in variants]
+    qz = [(mir, _center_posture(_z(F, stats, w)), D) for mir, F, D in variants]
     qsum = [(mir, _seg_summary(*_prefix(Z), [0], m)[0]) for mir, Z, _ in qz]
     scales = sorted(set(max(6, int(round(m * s))) for s in np.linspace(speed_range[0], speed_range[1], 5)))
     stride = max(1, m // 8)
@@ -871,7 +970,7 @@ def search_similar(index, query, top=20, weights=None, speed_range=(0.7, 1.4), m
     # 1段目: 要約ベクトルで候補を集める
     cands = []
     for c in _filter_clips(index, query, same_skeleton, exclude, include):
-        Z = _z(c.F, stats, w)
+        Z = _center_posture(_z(c.F, stats, w))
         T = len(Z)
         cs, cs2 = _prefix(Z)
         found = []
@@ -904,12 +1003,12 @@ def search_similar(index, query, top=20, weights=None, speed_range=(0.7, 1.4), m
     # 2段目: DTW で並べ替え
     results = []
     for d0, c, s, mm, mir in cands:
+        same = c.signature == query.signature
         Zq, Dq = next((Z, D) for mi, Z, D in qz if mi == mir)
         pad = max(m // 4, 2)
         a, b = max(0, s - pad), min(len(c), s + mm + pad)
-        Zc = _z(c.F[a:b], stats, w)
+        Zc = _center_posture(_z(c.F, stats, w))[a:b]
         cost = _pair_cost(Zq, Zc)
-        same = c.signature == query.signature
         if same and detail_weight > 0 and Dq.shape[1] == c.detail.shape[1] and Dq.shape[1] > 0:
             cost = cost + detail_weight * _pair_cost(Dq.astype(float), c.detail[a:b].astype(float)) / 0.3
         score, js, je = subseq_dtw(cost)
@@ -1192,7 +1291,7 @@ def tag_index_auto(index, rules=None):
     return store
 
 
-def suggest_tags(index, min_confidence=0.5, max_per_example=None):
+def suggest_tags(index, min_confidence=0.7, max_per_example=None):
     """人が付けたタグ（user）を、似た動きの区間に広げて提案（suggested）を作る。
     タグの付いた区間をそれぞれクエリにして「似た動きの検索」を行い（短い動作もそのままの長さで比べる）、
       信頼度 = 1 - (その区間のスコア / 全クリップのスコアの中央値)
@@ -1310,7 +1409,7 @@ def main(argv=None):
     p.add_argument("action", choices=["auto", "add", "remove", "suggest", "accept", "find", "list"])
     p.add_argument("index")
     p.add_argument("args", nargs="*")
-    p.add_argument("--min-confidence", type=float, default=0.5, help="提案に出す信頼度の下限（0〜1）")
+    p.add_argument("--min-confidence", type=float, default=0.7, help="提案に出す信頼度の下限（0〜1）")
     a = ap.parse_args(argv)
 
     if a.cmd == "build":

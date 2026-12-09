@@ -671,7 +671,13 @@ def _strip_ns(name):
 
 
 def skeleton_models(scene, prefix=None, types=JOINT_TYPES):
-    """骨の Model のうち、一番大きくつながったまとまりを返す（[id], {id: 親 id or None}）。"""
+    """骨の Model のうち、一番大きくつながったまとまりを返す（[id], {id: 親 id or None}）。
+    骨の根元が複数あり、同じ Null（Blender のアーマチュアなど）の下に並んでいるときは、その Null を根元の骨として1つにまとめる。"""
+    cache = scene.__dict__.setdefault("_skeleton_cache", {})
+    key = (prefix, tuple(types))
+    if key in cache:
+        ids, jp = cache[key]
+        return list(ids), dict(jp)
     joints = {m["id"]: m for m in scene.joints(types)}
     if prefix:
         pl = prefix.lower()
@@ -694,10 +700,32 @@ def skeleton_models(scene, prefix=None, types=JOINT_TYPES):
     groups = {}
     for k, r in root_of.items():
         groups.setdefault(r, []).append(k)
-    best = max(groups.values(), key=len)
-    if len(groups) > 1:
+    # 同じ Null の真下にある根元どうしをまとめた候補
+    under = {}
+    for r in groups:
+        a = joints[r]["parent"]
+        if a is not None and scene.models[a]["type"] == "Null":
+            under.setdefault(a, []).append(r)
+    best_root = max(groups, key=lambda r: len(groups[r]))
+    best = groups[best_root]
+    anchor = None
+    for a, rs in under.items():
+        if len(rs) > 1 and sum(len(groups[r]) for r in rs) + 1 > len(best):
+            anchor = a
+            best = [a] + [k for r in rs for k in groups[r]]
+    out = {k: jparent.get(k) for k in best}
+    if anchor is not None:
+        out[anchor] = None
+        for r in under[anchor]:
+            out[r] = anchor
+        rest = len(groups) - len(under[anchor])
+        if rest:
+            scene._warn("骨のまとまりが %d 個あります。'%s' の下の %d 個をまとめて使います（%d 本）。"
+                        % (len(groups), scene.models[anchor]["name"], len(under[anchor]), len(best)))
+    elif len(groups) > 1:
         scene._warn("骨のまとまりが %d 個あります。一番大きいもの（%d 本）を使います。" % (len(groups), len(best)))
-    return best, {k: jparent[k] for k in best}
+    cache[key] = (list(best), dict(out))
+    return list(best), out
 
 
 def sample_skeleton(scene, take=0, fps=30.0, prefix=None, start=None, stop=None):

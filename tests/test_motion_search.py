@@ -85,6 +85,44 @@ def test_body():
     check(len(c2.body.effectors) >= 1 and np.isfinite(c2.F).all(), "脚の無い骨格（ヘビ）でも特徴量を作れる")
 
 
+def test_real_world(root):
+    """公開データで見つかった、実データによくある形"""
+    print("[実データによくある形]")
+    sk = synth.biped_motion("walk", synth.BIPED_B)
+    # 1) Blender の書き出し: アーマチュアの Null の下に、根元の骨が複数並ぶ
+    split = synth.edit_skeleton(sk, drop=["root", "jnt_pelvis"])
+    p = os.path.join(root, "split.fbx")
+    synth.write_ascii_fbx(p, split, armature="Armature")
+    sc = fbx_reader.load_fbx(p)
+    ids, _ = fbx_reader.skeleton_models(sc)
+    check(len(ids) == len(split["names"]) + 1, "Null の下に分かれた骨を1つにまとめる（%d 本 / %d 本 + Null）"
+          % (len(ids), len(split["names"])))
+    c = ms.clip_from_fbx(p)
+    check(sum(c.meta["lower"]) == 2 and len(c.meta["effectors"]) == 5, "まとめた骨格で脚2本・末端5個（%d・%d）"
+          % (sum(c.meta["lower"]), len(c.meta["effectors"])))
+    # 2) 短いテイク・骨の動かないテイクは、そのテイクだけ飛ばす
+    sc.takes.append({"name": "Pose", "start": 0.0, "stop": 1 / 30.0, "channels": sc.takes[0]["channels"]})
+    sc.takes.append({"name": "MeshOnly", "start": 0.0, "stop": 1.0, "channels": {-1: {}}})
+    check(ms.usable_takes(sc) == [0], "短いテイク・骨の動かないテイクを外す（%s）" % ms.usable_takes(sc))
+    # 3) IK・コントロール用の骨は名前で外す（メッシュが無くても）
+    ik = synth.edit_skeleton(sk, add={"IK_foot_l": ("root", (10.0, 0.0, 20.0)), "foot_ctrl_r": ("root", (-10.0, 0.0, 20.0))})
+    c = ms.extract_clip(dict(ik, src_frames=np.arange(len(ik["P"])), src_fps=24.0, up=np.array([0, 1.0, 0]),
+                             front=np.array([0, 0, 1.0])), "ik")
+    check(not any(k in c.body.keys for k in ("IK_foot_l", "foot_ctrl_r")), "IK・コントロールの骨を外す")
+    # 4) つま先の骨が無く、その場で足踏みする歩きも「歩き」になり、前へ進む速さが出る
+    ref = ms.extract_clip(dict(sk, src_frames=np.arange(len(sk["P"])), src_fps=24.0, up=np.array([0, 1.0, 0]),
+                               front=np.array([0, 0, 1.0])), "ref")
+    ank = synth.edit_skeleton(sk, drop=["l_ball", "l_toe_end", "r_ball", "r_toe_end"], in_place=True)
+    c = ms.extract_clip(dict(ank, src_frames=np.arange(len(ank["P"])), src_fps=24.0, up=np.array([0, 1.0, 0]),
+                             front=np.array([0, 0, 1.0])), "ankle")
+    tags = {t["tag"] for t in ms.auto_tags(c)}
+    check("歩き" in tags and "ジャンプ" not in tags, "足首だけ・その場の歩き →「歩き」（%s）" % sorted(tags))
+    v0, v1 = float(np.median(ref.F[:, 0])), float(np.median(c.F[:, 0]))
+    check(abs(v1 - v0) < 0.25 * v0, "その場の歩きの前への速さが、進む歩きと近い（%.2f / %.2f）" % (v1, v0))
+    check(abs(ref.meta["L"] - c.meta["L"]) < 0.1 * ref.meta["L"], "つま先の有無で体格 L がほぼ変わらない（%.1f / %.1f）"
+          % (c.meta["L"], ref.meta["L"]))
+
+
 def top_names(res, n):
     return [r["clip"] for r in res[:n]]
 
@@ -95,7 +133,9 @@ def test_search(idx):
     res = ms.search_similar(idx, q, top=10)
     for i, r in enumerate(res[:6]):
         print("   " + ms._fmt(r, i))
-    check(top_names(res, 1)[0].startswith("heroA/walk"), "同じクリップの別の区間か、速い歩きが1位")
+    # 脚の長さでそろえた物差しでは、人型B の同じ速さの歩きは、人型A の速い歩きより近い
+    check(top_names(res, 1)[0] in ("heroA/walk.fbx", "heroB/walk.fbx"), "歩き（同じクリップの別の区間か人型B）が1位")
+    check(set(top_names(res, 3)) == {"heroA/walk.fbx", "heroB/walk.fbx"}, "上位3つが人型A・B の歩き（速い歩きより上）")
     res_o = ms.search_similar(idx, q, top=10, same_skeleton=False)
     for i, r in enumerate(res_o[:5]):
         print("   " + ms._fmt(r, i))
@@ -183,6 +223,7 @@ def main():
     try:
         test_reader(root)
         test_body()
+        test_real_world(root)
         data = make_data(root)
         print("[インデックス作成]")
         idx = ms.build_index(data, os.path.join(root, "index"))

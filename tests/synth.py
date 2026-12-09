@@ -304,8 +304,9 @@ def snake_motion(dur=4.0, fps=30.0):
 
 
 # ---------------------------------------------------------------- ASCII FBX の書き出し
-def write_ascii_fbx(path, sk, take="Take 001", up_axis=1):
-    """位置だけのアニメーション（回転 0、Lcl Translation = 親との差）を ASCII FBX に書く。"""
+def write_ascii_fbx(path, sk, take="Take 001", up_axis=1, armature=None):
+    """位置だけのアニメーション（回転 0、Lcl Translation = 親との差）を ASCII FBX に書く。
+    armature: 名前を渡すと、その名前の Null を原点に置き、根元の骨をすべてその下に入れる（Blender の書き出しと同じ形）。"""
     names, parent, P, fps = sk["names"], sk["parent_of"], sk["P"], sk["fps"]
     T = len(P)
     ix = {n: i for i, n in enumerate(names)}
@@ -327,13 +328,18 @@ def write_ascii_fbx(path, sk, take="Take 001", up_axis=1):
         return nid[0]
 
     mid = {n: new_id() for n in names}
+    arm_id = 0
+    if armature:
+        arm_id = new_id()
+        out += ['\tModel: %d, "Model::%s", "Null" {' % (arm_id, armature), "\t\tVersion: 232", "\t}"]
+        conns.append('\tC: "OO",%d,0' % arm_id)
     for n in names:
         p = parent[n]
         rel = P[0, ix[n]] - (P[0, ix[p]] if p else 0)
         out += ['\tModel: %d, "Model::%s", "LimbNode" {' % (mid[n], n), "\t\tVersion: 232", "\t\tProperties70:  {",
                 '\t\tP: "Lcl Translation", "Lcl Translation", "", "A",%r,%r,%r' % tuple(float(x) for x in rel),
                 "\t\t}", "\t}"]
-        conns.append('\tC: "OO",%d,%d' % (mid[n], mid[p] if p else 0))
+        conns.append('\tC: "OO",%d,%d' % (mid[n], mid[p] if p else arm_id))
     sid, lid = new_id(), new_id()
     out += ['\tAnimationStack: %d, "AnimStack::%s", "" {' % (sid, take), "\t\tProperties70:  {",
             '\t\t\tP: "LocalStart", "KTime", "Time", "",0',
@@ -362,3 +368,28 @@ def write_ascii_fbx(path, sk, take="Take 001", up_axis=1):
     out += ["}", "Connections:  {"] + conns + ["}"]
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(out) + "\n")
+
+
+def edit_skeleton(sk, drop=(), add=None, in_place=False):
+    """合成モーションを、実データでよくある形に変える（テスト用）。
+    drop: 外す骨（子は外した骨の親へつなぐ）。add: {名前: (親, 親からのずれ)} 骨を足す。
+    in_place: ハブの水平の移動を全体から引く（その場で足踏みするゲーム用のアニメ）。"""
+    names = [n for n in sk["names"] if n not in drop]
+    par = {}
+    for n in names:
+        q = sk["parent_of"][n]
+        while q is not None and q in drop:
+            q = sk["parent_of"][q]
+        par[n] = q
+    P = sk["P"][:, [sk["names"].index(n) for n in names]].copy()
+    if in_place:
+        root = P[:, 0].copy()
+        root[:, 1] = 0.0
+        P -= root[:, None, :] - root[:1, None, :]
+    for n, (p, off) in (add or {}).items():
+        P = np.concatenate([P, P[:, names.index(p)][:, None] + np.asarray(off, dtype=float)], axis=1)
+        names.append(n)
+        par[n] = p
+    out = dict(sk)
+    out.update(names=names, parent_of=par, P=P)
+    return out
