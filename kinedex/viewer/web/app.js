@@ -1169,7 +1169,7 @@ async function browse(path) {
   const items = [...r.drives.map((d) => `<li data-dir="${esc(d)}">${icon('build')} ${esc(d)}</li>`),
     ...r.dirs.map((d) => `<li data-dir="${esc(d)}">${icon('folder')} ${esc(d)}</li>`),
     ...(D.mode === 'index' || D.mode === 'wssave' ? r.workspaces.map((f) => `<li data-file="${esc(f)}" title="ワークスペース">${icon('stack')} ${esc(f)}</li>`) : []),
-    ...(D.mode === 'fbx' ? r.files.map((f) => `<li data-file="${esc(f)}">${icon('file')} ${esc(f)}</li>`) : r.files.length ? [`<li class="muted">FBX ${r.files.length} 個</li>`] : [])];
+    ...(D.mode === 'fbx' || D.mode === 'ref' ? r.files.map((f) => `<li data-file="${esc(f)}">${icon('file')} ${esc(f)}</li>`) : r.files.length ? [`<li class="muted">FBX ${r.files.length} 個</li>`] : [])];
   $('dlgList').innerHTML = items.join('') || '<li class="muted">（空）</li>';
   $('dlgMsg').textContent = r.is_index ? '✓ インデックスのフォルダです' : '';
   $('dlgOk').disabled = D.mode === 'add' && !r.is_index;
@@ -1189,7 +1189,7 @@ function commonDir(paths) {
 function openDialog(mode) {
   D.mode = mode;
   const st = S.state || {};
-  const titles = { index: 'インデックス・ワークスペースを開く', build: 'インデックスを作る・更新する', fbx: 'FBX を開く', add: 'インデックスを足す', wssave: 'ワークスペースを保存' };
+  const titles = { ref: '参考の FBX で似た動きを探す', index: 'インデックス・ワークスペースを開く', build: 'インデックスを作る・更新する', fbx: 'FBX を開く', add: 'インデックスを足す', wssave: 'ワークスペースを保存' };
   $('dlgTitle').textContent = titles[mode];
   $('dlgExtra').innerHTML = mode === 'build' ? `
     <div class="field" title="下の一覧で選ぶ（サブフォルダも読みます）"><span class="fl">FBX のフォルダ</span><input id="bFolder" class="grow"></div>
@@ -1257,6 +1257,10 @@ $('dlgOk').onclick = () => guard(async () => {
   } else if (D.mode === 'build') {
     const folder = $('bFolder').value.trim(), idx = $('bIndex').value.trim() || join(folder, '_motion_index');
     renderJob(await api('build', { folder, index_dir: idx, force: $('bForce').checked }));
+  } else if (D.mode === 'ref') {
+    if (!D.sel) throw new Error('FBX を選んでください');
+    $('dlg').classList.add('hidden');
+    await searchByReference(await api('load_fbx', { path: D.sel }));
   } else {
     if (!D.sel) throw new Error('FBX を選んでください');
     const r = await api('load_fbx', { path: D.sel });
@@ -1310,6 +1314,41 @@ $('wsSave').onclick = () => openDialog('wssave');
 $('wsClose').onclick = () => $('wsDlg').classList.add('hidden');
 $('btnBuild').onclick = () => openDialog('build');
 $('btnOpenFbx').onclick = () => openDialog('fbx');
+$('btnRefFbx').onclick = () => openDialog('ref');
+
+// ---------------------------------------------------------------------------
+//  参考の FBX で探す（ドロップ・Ctrl+O・上のアイコン）: クリップ全体をクエリにして、似た動きを探す
+// ---------------------------------------------------------------------------
+async function searchByReference(r) {
+  if (!S.state?.has_index) { await refreshState(); await openClip(r.name); throw new Error('インデックスを開くと、似た動きを探せます'); }
+  S.motions.delete(r.name); PV.delete(r.name);
+  await refreshState();
+  await openClip(r.name);
+  document.querySelector('input[name=mode][value=similar]').checked = true;
+  await onModeChanged();
+  setRange(null);
+  await runSearch();
+}
+let dragDepth = 0;
+const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
+window.addEventListener('dragenter', (e) => { if (!hasFiles(e)) return; e.preventDefault(); dragDepth++; $('dropzone').classList.remove('hidden'); });
+window.addEventListener('dragover', (e) => { if (hasFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
+window.addEventListener('dragleave', (e) => { if (!hasFiles(e)) return; if (--dragDepth <= 0) { dragDepth = 0; $('dropzone').classList.add('hidden'); } });
+window.addEventListener('drop', (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault(); dragDepth = 0; $('dropzone').classList.add('hidden');
+  const files = [...e.dataTransfer.files].filter((f) => /\.fbx$/i.test(f.name));
+  if (!files.length) return toast('FBX をドロップしてください', true);
+  if (files.length > 1) toast(`${files.length} 個のうち、最初の ${files[0].name} で探します`, false, 4000);
+  guard(async () => {
+    toast(`${files[0].name} を読んでいます…`, false, 60000);
+    const res = await fetch('/api/upload_fbx?' + qs({ name: files[0].name }), { method: 'POST', body: files[0] });
+    const r = await res.json();
+    if (!res.ok || r.error) throw new Error(r.error || res.statusText);
+    $('toast').classList.add('hidden');
+    await searchByReference(r);
+  });
+});
 
 // ---------------------------------------------------------------------------
 //  そのほかの操作
@@ -1338,6 +1377,7 @@ window.addEventListener('keydown', (e) => {
   const tag = e.target.tagName;
   if (e.key === 'F1') { e.preventDefault(); $('help').classList.remove('hidden'); return; }
   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); runSearch(); return; }
+  if (e.key.toLowerCase() === 'o' && (e.ctrlKey || e.metaKey) && !e.shiftKey) { e.preventDefault(); openDialog('ref'); return; }
   if (S.view === 'doll' && !(tag === 'INPUT' && e.target.type !== 'checkbox' && e.target.type !== 'radio') && tag !== 'SELECT') {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); dollUndo(); return; }
     if (e.key === 'Enter') { e.preventDefault(); addDollPose(); return; }

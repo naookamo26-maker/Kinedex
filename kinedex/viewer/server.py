@@ -18,6 +18,7 @@ import mimetypes
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -397,6 +398,29 @@ class App(object):
             self.preview_cache.pop(name, None)
         return {"name": name}
 
+    UPLOAD_LIMIT = 2 << 30                 # ドロップで受け取る FBX の大きさの上限（2GB）
+
+    @classmethod
+    def save_upload(cls, name, stream, size):
+        """ドロップした FBX を一時フォルダに書く（同じ名前は上書き）。戻り値: 書いたパス"""
+        base = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", os.path.basename(str(name))).strip(" .") or "drop.fbx"
+        if not base.lower().endswith(".fbx"):
+            raise ValueError("FBX ではありません: %s" % base)
+        if size <= 0 or size > cls.UPLOAD_LIMIT:
+            raise ValueError("ファイルの大きさが正しくありません")
+        d = os.path.join(tempfile.gettempdir(), "kinedex_drop")
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, base)
+        left = size
+        with open(path, "wb") as f:
+            while left > 0:
+                chunk = stream.read(min(left, 1 << 20))
+                if not chunk:
+                    raise ValueError("ファイルを最後まで受け取れませんでした")
+                f.write(chunk)
+                left -= len(chunk)
+        return path
+
     # ---- 動き（再生用の骨の位置）------------------------------------------
     def _sample(self, clip):
         """クリップの元の FBX を読み、骨の位置をサンプリングする。戻り値: (sample_skeleton の結果, extract_clip の結果)"""
@@ -741,11 +765,25 @@ class Handler(BaseHTTPRequestHandler):
         with open(full, "rb") as f:
             self._send(200, f.read(), ctype)
 
+    def _origin_ok(self):
+        """ほかのサイトのページから送られた POST は断る（Origin が付いていれば、このサーバーのものだけ）"""
+        o = self.headers.get("Origin")
+        if not o:
+            return True
+        return (urllib.parse.urlparse(o).hostname or "") in ("127.0.0.1", "localhost")
+
     def do_POST(self):
-        if not self._host_ok():
+        if not self._host_ok() or not self._origin_ok():
             return self._send(403, "forbidden", "text/plain")
         u = urllib.parse.urlparse(self.path)
         n = int(self.headers.get("Content-Length") or 0)
+        if u.path == "/api/upload_fbx":       # 画面にドロップした FBX（中身をそのまま送ってくる）
+            q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+            try:
+                path = self.app.save_upload(q.get("name") or "drop.fbx", self.rfile, n)
+                return self._api("POST", "load_fbx", {"path": path})
+            except (ValueError, OSError) as e:
+                return self._json({"error": str(e)}, 400)
         try:
             body = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
         except ValueError:

@@ -290,6 +290,9 @@ table.keys { border-collapse: collapse; font-size: 12px; }
 table.keys th { text-align: left; white-space: nowrap; padding: 5px 14px 5px 0; color: var(--text-muted); vertical-align: top; font-weight: 600; }
 table.keys td { padding: 5px 0; }
 .sw { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin: 0 3px 0 8px; vertical-align: -1px; }
+#dropzone { position: fixed; inset: 0; z-index: 30; display: grid; place-items: center; pointer-events: none;
+  background: color-mix(in srgb, var(--accent) 14%, rgba(0,0,0,.55)); border: 3px dashed var(--accent); color: var(--text); font-size: 15px; text-align: center; }
+#dropzone svg.i.big { color: var(--accent); margin-bottom: 8px; }
 .toast { position: fixed; bottom: 130px; left: 50%; transform: translateX(-50%); background: var(--surface-2); border: 1px solid var(--border-strong);
   padding: 7px 16px; border-radius: 999px; z-index: 20; max-width: 70vw; box-shadow: var(--shadow); font-size: 12px; }
 .toast.err { border-color: color-mix(in srgb, var(--danger) 60%, var(--border)); color: var(--danger); }

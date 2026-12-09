@@ -178,6 +178,32 @@ class ViewerApiTest(unittest.TestCase):
         err = self.api("tags/add", {"clip": r["name"], "tag": "x", "start": 0, "end": 10}, ok=False)
         self.assertIn("error", err)
 
+    def test_upload_fbx(self):
+        """0.7.0: 画面にドロップした FBX を受け取り、参考にして似た動きを探せる"""
+        with open(os.path.join(self.anims, "heroB", "punch.fbx"), "rb") as f:
+            data = f.read()
+
+        def post(name, body, origin=None):
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
+            hdr = {"Host": "127.0.0.1:%d" % self.port, "Content-Type": "application/octet-stream"}
+            if origin:
+                hdr["Origin"] = origin
+            c.request("POST", "/api/upload_fbx?name=" + urllib.parse.quote(name), body, hdr)
+            r = c.getresponse()
+            out = (r.status, json.loads(r.read().decode("utf-8") or "{}") if r.status != 403 else None)
+            c.close()
+            return out
+
+        st, r = post("参考 punch.fbx", data, origin="http://127.0.0.1:%d" % self.port)
+        self.assertEqual(st, 200, r)
+        self.assertTrue(r["name"].startswith(server.EXTERNAL_PREFIX))
+        res = self.api("search/similar", {"clip": r["name"], "top": 5})
+        self.assertIn(res["results"][0]["clip"], ("heroA/punch.fbx", "heroB/punch.fbx"))
+        self.assertEqual(post("x.txt", b"abc")[0], 400)                        # FBX でないもの
+        self.assertEqual(post("../../evil.fbx", data)[0], 200)                  # 名前のフォルダは捨てる
+        self.assertFalse(os.path.exists(os.path.join(tempfile.gettempdir(), "..", "evil.fbx")))
+        self.assertEqual(post("a.fbx", data, origin="https://evil.example")[0], 403)   # ほかのサイトから
+
     def test_ls_and_errors(self):
         ls = self.api("ls?path=" + self.tmp.replace("\\", "/"))
         self.assertIn("index", ls["dirs"])
