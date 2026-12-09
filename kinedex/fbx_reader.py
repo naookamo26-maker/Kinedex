@@ -86,9 +86,23 @@ class Node(object):
 _ARRAY_TYPES = {"f": ("<f4", 4), "d": ("<f8", 8), "l": ("<i8", 8), "i": ("<i4", 4), "b": ("u1", 1)}
 
 
+# 骨の動きに使わない、大きくなりやすいオブジェクト（メッシュの頂点・スキンの重み・埋め込みの画像）。
+# バイナリでは、中身（子のノード）を展開せずに飛ばす（名前などのプロパティは残す）
+SKIP_OBJECTS = ("Geometry", "Deformer", "Video")
+
+
 def _parse_binary(data):
     if len(data) < 27:
         raise FbxError("ファイルが短すぎます")
+    try:
+        return _parse_binary_body(data)
+    except FbxError:
+        raise
+    except (struct.error, IndexError, ValueError, zlib.error, RecursionError) as e:
+        raise FbxError("バイナリ FBX が壊れているか、途中で切れています（%s）" % e)
+
+
+def _parse_binary_body(data):
     version = struct.unpack_from("<I", data, 23)[0]
     wide = version >= 7500
     head = struct.Struct("<QQQ" if wide else "<III")
@@ -117,17 +131,21 @@ def _parse_binary(data):
             n, enc, clen = struct.unpack_from("<III", data, pos)
             pos += 12
             raw = bytes(data[pos:pos + clen])
+            if len(raw) != clen:
+                raise FbxError("配列の途中でファイルが終わっています（位置 %d）" % pos)
             if enc == 1:
                 raw = zlib.decompress(raw)
             dt, _ = _ARRAY_TYPES[t]
             return np.frombuffer(raw, dtype=dt, count=n).copy(), pos + clen
         raise FbxError("不明なプロパティの型 '%s'（位置 %d）" % (t, pos - 1))
 
-    def read_node(pos):
+    def read_node(pos, parent=""):
         end, nprops, _plen = head.unpack_from(data, pos)
         pos += hsize
         if end == 0:
             return None, pos + 1
+        if end > len(data) or end < pos:
+            raise FbxError("ノードがファイルの外を指しています（位置 %d）" % (pos - hsize))
         nlen = data[pos]
         pos += 1
         name = bytes(data[pos:pos + nlen]).decode("ascii", "replace")
@@ -137,8 +155,10 @@ def _parse_binary(data):
             v, pos = read_prop(pos)
             props.append(v)
         children = []
+        if parent == "Objects" and name in SKIP_OBJECTS:
+            return Node(name, props, children), end
         while pos < end:
-            child, pos = read_node(pos)
+            child, pos = read_node(pos, name)
             if child is None:
                 break
             children.append(child)
@@ -151,6 +171,8 @@ def _parse_binary(data):
         if node is None:
             break
         top.append(node)
+    if not any(n.name == "Objects" for n in top):
+        raise FbxError("Objects がありません（ファイルが途中で切れている可能性があります）")
     return Node("", [], top), version
 
 

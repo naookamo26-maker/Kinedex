@@ -1,3 +1,3 @@
 # -*- coding: utf-8 -*-
 """Kinedex のバージョン（セマンティック バージョニング。上げ方は CLAUDE.md）。"""
-__version__ = "0.8.2"
+__version__ = "0.9.0"

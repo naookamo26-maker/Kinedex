@@ -4,6 +4,7 @@ import * as THREE from './vendor/three.module.min.js';
 const $ = (id) => document.getElementById(id);
 const SIDE_COLOR = { L: 0x4aa3ff, R: 0xff5a5a, C: 0xffd24a };
 const ACTOR_COLOR = { single: 0xd8d8d8, q: 0x7fc0ff, r: 0xffb366 };
+const SCORE_TIP = 'スコア（小さいほど似ている。物差しは検索の種類とクエリごとに違うので、同じ検索の結果どうしでだけ比べられます）';
 
 // ---------------------------------------------------------------------------
 //  API
@@ -896,10 +897,10 @@ async function openReview() {
 }
 function renderReview() {
   RV.obs?.disconnect(); RV.tiles = [];
-  $('reviewInfo').textContent = RV.list.length ? `${RV.list.length} 件・信頼度の高い順` : '';
+  $('reviewInfo').textContent = RV.list.length ? `${RV.list.length} 件・一致度の高い順` : '';
   $('reviewGrid').innerHTML = RV.list.map((t, i) => `<div class="tile" data-i="${i}" title="${esc(t.clip)} ${fmtF(t.start)}–${fmtF(t.end)}（例 ${t.examples || 1} 件から）">
     <canvas></canvas><div class="cap"><div class="top"><span class="chip sug">${esc(t.tag)}</span>${srcChip(t.source)}<span class="name">${esc(shortName(t))}</span></div>
-    <div class="sub"><span>${fmtF(t.start)}–${fmtF(t.end)}</span><span title="信頼度">${((t.confidence ?? 0) * 100).toFixed(0)}%</span></div>
+    <div class="sub"><span>${fmtF(t.start)}–${fmtF(t.end)}</span><span title="一致度（ほかのクリップと比べた近さ。正しい確率ではありません）">${((t.confidence ?? 0) * 100).toFixed(0)}%</span></div>
     <div class="verdict"><button class="btn ok" data-v="accept" title="採用（人のタグにする）">${icon('check')}採用</button><button class="btn ng" data-v="reject" title="却下（次に提案を作っても出さない）">${icon('x')}却下</button></div></div></div>`).join('') ||
     '<div class="muted center" style="grid-column:1/-1;padding:30px">確認する提案はありません。［提案を作る］で作ります</div>';
   RV.obs = new IntersectionObserver((ents) => ents.forEach((en) => {
@@ -1080,14 +1081,14 @@ function renderResults() {
       return `<li data-i="${i}" class="${i === S.selResult ? 'sel' : ''}">
         <div class="top"><span class="rank">${i + 1}</span>${srcChip(r.q.source)}<span class="name" style="color:var(--q)" title="${esc(r.q.file || '')}">${esc(shortName(r.q))}</span></div>
         <div class="top"><span class="rank">↔</span>${srcChip(r.source)}<span class="name" title="${esc(r.file || '')}">${esc(shortName(r))}</span>${badges}<span class="rowacts">${resultActs()}</span></div>
-        <div class="sub"><span>${(r.end_sec - r.start_sec).toFixed(2)}s</span><span title="スコア（小さいほど似ている）">${r.score.toFixed(3)}</span></div></li>`;
+        <div class="sub"><span>${(r.end_sec - r.start_sec).toFixed(2)}s</span><span title="${SCORE_TIP}">${r.score.toFixed(3)}</span></div></li>`;
     }).join('') || '<li class="muted">重複は見つかりませんでした</li>';
     return;
   }
   const qd = q.mode === 'trajectory' ? `描いた軌跡（${esc(q.partLabel)}）` : q.motion ? `人形のポーズ ${q.pins.length} 個`
     : `<span style="color:var(--q)">${esc(q.clip)}</span> ` + (q.mode === 'poses' ? `ポーズ ${q.pins.map(fmtF).join(', ')}` : `${fmtF(q.start)}〜${fmtF(q.end)}`);
   $('resultHead').innerHTML = qd;
-  $('resultHead').title = 'スコアは小さいほど似ています。クリックで並べて再生、ダブルクリックでそのクリップだけを開きます。';
+  $('resultHead').title = 'スコアは小さいほど似ています（同じ検索の結果どうしでだけ比べられます）。クリックで並べて再生、ダブルクリックでそのクリップだけを開きます。';
   const sc = S.results.map((r) => r.score);
   const lo = Math.min(...sc), hi = Math.max(...sc);
   $('resultList').innerHTML = S.results.map((r, i) => {
@@ -1095,7 +1096,7 @@ function renderResults() {
     const badges = [r.mirrored ? '<span class="chip" title="左右反転で見つかった">反転</span>' : '', r.same_skeleton || q.mode === 'trajectory' ? '' : '<span class="chip" title="骨格の違うキャラクター">別骨格</span>'].join('');
     return `<li data-i="${i}" class="${i === S.selResult ? 'sel' : ''}">
       <div class="top"><span class="rank">${i + 1}</span>${srcChip(r.source)}<span class="name" title="${esc(r.file || '')}">${esc(shortName(r))}</span>${badges}<span class="rowacts">${resultActs()}</span></div>
-      <div class="sub"><span>${fmtF(r.start)}–${fmtF(r.end)}</span><span>${(r.end_sec - r.start_sec).toFixed(2)}s</span><span title="スコア（小さいほど似ている）">${r.score.toFixed(3)}</span>${r.effector ? `<span>${esc(r.effector)}</span>` : ''}${r.pose_frames ? `<span title="ポーズのフレーム">${icon('pin')}${r.pose_frames.map(fmtF).join(' · ')}</span>` : ''}</div>
+      <div class="sub"><span>${fmtF(r.start)}–${fmtF(r.end)}</span><span>${(r.end_sec - r.start_sec).toFixed(2)}s</span><span title="${SCORE_TIP}">${r.score.toFixed(3)}</span>${r.effector ? `<span>${esc(r.effector)}</span>` : ''}${r.pose_frames ? `<span title="ポーズのフレーム">${icon('pin')}${r.pose_frames.map(fmtF).join(' · ')}</span>` : ''}</div>
       <div class="bar"><div style="width:${w}%"></div></div></li>`;
   }).join('');
 }
@@ -1187,7 +1188,7 @@ function renderTiles() {
   const q = S.query, mir = $('optMirror').checked;
   $('tiles').innerHTML = S.results.map((r, i) => `<div class="tile ${i === S.selResult ? 'sel' : ''}" data-i="${i}" title="${esc(r.clip)} ${fmtF(r.start)}–${fmtF(r.end)}">
     <canvas></canvas><div class="cap"><div class="top"><span class="rank">${i + 1}</span>${srcChip(r.source)}<span class="name">${q.mode === 'dupes' ? `${esc(shortName(r.q))} ↔ ` : ''}${esc(shortName(r))}</span><span class="rowacts">${resultActs()}</span></div>
-    <div class="sub"><span>${(r.end_sec - r.start_sec).toFixed(2)}s</span>${r.score != null ? `<span title="スコア（小さいほど似ている）">${r.score.toFixed(3)}</span>` : ''}${r.mirrored ? '<span>反転</span>' : ''}${q.mode !== 'trajectory' && q.mode !== 'filter' && !r.same_skeleton ? '<span>別骨格</span>' : ''}</div></div></div>`).join('');
+    <div class="sub"><span>${(r.end_sec - r.start_sec).toFixed(2)}s</span>${r.score != null ? `<span title="${SCORE_TIP}">${r.score.toFixed(3)}</span>` : ''}${r.mirrored ? '<span>反転</span>' : ''}${q.mode !== 'trajectory' && q.mode !== 'filter' && !r.same_skeleton ? '<span>別骨格</span>' : ''}</div></div></div>`).join('');
   tileState.obs = new IntersectionObserver((ents) => ents.forEach((en) => {
     if (!en.isIntersecting) return;
     tileState.obs.unobserve(en.target);
@@ -1305,7 +1306,7 @@ async function loadTags() {
 }
 function tagRow(t, src) {
   const sw = { user: 'var(--user)', auto: 'var(--auto)', suggested: 'var(--sug)' }[src];
-  const conf = t.confidence != null ? ` · ${(t.confidence * 100).toFixed(0)}%` : '';
+  const conf = t.confidence != null ? ` · <span title="一致度（ほかのクリップと比べた近さ。正しい確率ではありません）">${(t.confidence * 100).toFixed(0)}%</span>` : '';
   const b = (op, ic, tt) => `<button class="icon-btn xs" data-op="${op}" title="${tt}">${icon(ic)}</button>`;
   const btn = src === 'user' ? b('remove', 'erase', '消す')
     : src === 'auto' ? b('accept_auto', 'check', '人のタグとして残す')

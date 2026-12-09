@@ -79,6 +79,7 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 
 import numpy as np
@@ -1099,6 +1100,15 @@ def _read_file(path, rel, prefix, fps, ignore, all_takes, mtime, size):
     return out, warns
 
 
+def _can_spawn():
+    """子プロセス（spawn）で Python を起こせるか。Maya などに組み込まれた Python では、sys.executable が
+    Python ではない（maya.exe など）ので、並べて読まない（mayapy は Python として起こせる）。"""
+    if getattr(sys, "frozen", False):        # exe（PyInstaller）は自分を子プロセスとして起こす
+        return True
+    exe = os.path.basename(sys.executable or "").lower()
+    return exe.startswith("python") or exe.startswith("mayapy") or exe.startswith("pypy")
+
+
 def default_workers():
     """インデックス作成で FBX を読むプロセスの数（CPU のコア数。多すぎるとメモリを使うので 8 まで）"""
     return max(1, min(os.cpu_count() or 1, 8))
@@ -1124,7 +1134,7 @@ def build_index(folder, index_dir, patterns=("*.fbx",), recursive=True, prefix=N
     has_preview = idx.preview_names()
     n_new = n_skip = n_fail = 0
     t_start = time.time()
-    todo = []                                       # (番号, パス, 相対パス, stat)
+    todo = []                                       # (番号, パス, 相対パス, stat, 前のクリップ名)
     for i, path in enumerate(files):
         rel = os.path.relpath(path, folder).replace("\\", "/")
         st = os.stat(path)
@@ -1135,27 +1145,31 @@ def build_index(folder, index_dir, patterns=("*.fbx",), recursive=True, prefix=N
             seen.update(prev)
             n_skip += 1
             continue
-        for n in prev:
-            idx.remove(n)
-        todo.append((i, path, rel, st))
+        # 前のクリップは、新しく読めたときだけ置き換える（読めなければ前のまま残す）
+        todo.append((i, path, rel, st, prev))
 
     def args(t):
-        i, path, rel, st = t
+        i, path, rel, st, _prev = t
         return (path, rel, prefix, fps, ignore, all_takes, st.st_mtime, st.st_size)
 
     t_saved = [time.time()]
 
     def done(t, res, err):
         nonlocal n_new, n_fail
-        i, path, rel, st = t
+        i, path, rel, st, prev = t
         head = "(%d/%d) %s" % (i + 1, len(files), rel)
         if err is not None:
             n_fail += 1
-            _log("%s: スキップ (%s)" % (head, err))
+            seen.update(prev)                       # 前のクリップは残す（次の作成で読み直す）
+            _log("%s: スキップ (%s)%s" % (head, err, "。前のクリップを残します" if prev else ""))
         else:
             clips, warns = res
             for w in warns:
                 _log("%s: %s" % (head, w))
+            new_names = set(c[0] for c in clips)
+            for n in prev:
+                if n not in new_names:              # テイクが減った・名前が変わった
+                    idx.remove(n)
             for name, meta, F, D, C, S, pv in clips:
                 c = Clip(name, meta, F, D, C, S)
                 c.preview = pv
@@ -1170,11 +1184,17 @@ def build_index(folder, index_dir, patterns=("*.fbx",), recursive=True, prefix=N
 
     workers = default_workers() if workers is None else max(1, int(workers))
     workers = min(workers, len(todo))
+    if workers > 1 and not _can_spawn():
+        _log("子プロセスを起こせない環境（%s）なので、1 つずつ読みます" % os.path.basename(sys.executable or "?"))
+        workers = 1
     pool = None
     if workers > 1:
         try:
             import concurrent.futures as cf
-            pool = cf.ProcessPoolExecutor(max_workers=workers)
+            import multiprocessing
+            # spawn に決める（Linux の既定の fork は、ビューアのようにスレッドのあるプロセスを写すと止まることがある。
+            # Windows・macOS はもともと spawn）
+            pool = cf.ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn"))
         except Exception as e:  # プロセスを作れない環境では、1 つずつ読む
             _log("並べて読めないので、1 つずつ読みます (%s)" % e)
     if pool is not None:
@@ -1201,7 +1221,9 @@ def build_index(folder, index_dir, patterns=("*.fbx",), recursive=True, prefix=N
             continue
         done(t, res, None)
     if prune:
-        for n in [n for n in idx.clips if n not in seen and str(idx.clips[n].get("file", "")).startswith(folder)]:
+        # フォルダの中のファイルだけ（/a/b を作り直すときに /a/bc のクリップを消さない）
+        inside = folder.rstrip("\\/") + os.sep
+        for n in [n for n in idx.clips if n not in seen and str(idx.clips[n].get("file", "")).startswith(inside)]:
             idx.remove(n)
     idx.save()
     _log("完了: 追加・更新 %d / 変更なし %d / 失敗 %d（%.1f 秒）" % (n_new, n_skip, n_fail, time.time() - t_start))
@@ -1808,6 +1830,23 @@ def auto_tags(clip, rules=None):
     return out
 
 
+# tags.json を「読み直す → 一部を変える → 保存する」までを 1 つにまとめるロック。
+# ビューアの手動編集と、裏で動く自動タグ・提案が、互いの変更を古い中身で上書きしないようにする。
+TAG_LOCK = threading.RLock()
+
+
+def _write_json(path, data):
+    """JSON を一時ファイルに書いてから置き換える（一時ファイルは書く人ごとに別の名前にする）。"""
+    tmp = "%s.%d.%d.tmp" % (path, os.getpid(), threading.get_ident())
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
 class TagStore(object):
     """インデックスのフォルダの tags.json。user = 人が付けたタグ、auto = ルール、suggested = 提案。"""
 
@@ -1819,10 +1858,7 @@ class TagStore(object):
                 self.data.update(json.load(f))
 
     def save(self):
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.data, f, ensure_ascii=False, indent=1)
-        os.replace(tmp, self.path)
+        _write_json(self.path, self.data)
 
     def add(self, clip, start, end, tag):
         self.data["user"].setdefault(clip, []).append({"tag": tag, "start": float(start), "end": float(end),
@@ -1865,30 +1901,36 @@ def tag_store(index):
     return f() if callable(f) else TagStore(index.dir)
 
 
+def save_tag_section(index, src, value):
+    """tags.json の src（"auto"・"suggested" など）だけを value にして保存する。
+    ほかの領域（人が付けたタグなど）は、保存の直前に読み直した最新の中身を残す。"""
+    with TAG_LOCK:
+        store = tag_store(index)
+        store.data[src] = value
+        store.save()
+        return store
+
+
 def tag_index_auto(index, rules=None):
-    store = tag_store(index)
-    store.data["auto"] = {}
-    for c in index.all():
+    auto = {}
+    for c in index.all():                    # 重い計算はロックの外で行う
         tags = auto_tags(c, rules)
         if tags:
-            store.data["auto"][c.name] = tags
-    store.save()
-    return store
+            auto[c.name] = tags
+    return save_tag_section(index, "auto", auto)
 
 
 def suggest_tags(index, min_confidence=0.7, max_per_example=None):
     """人が付けたタグ（user）を、似た動きの区間に広げて提案（suggested）を作る。
     タグの付いた区間をそれぞれクエリにして「似た動きの検索」を行い（短い動作もそのままの長さで比べる）、
-      信頼度 = 1 - (その区間のスコア / 全クリップのスコアの中央値)
-    とする（ふつうの動きと比べて、どれだけ近いか）。同じタグの例が複数あれば、一番高い信頼度を使う。"""
-    store = tag_store(index)
-    user = store.data["user"]
-    store.data["suggested"] = {}
+      一致度（confidence） = 1 - (その区間のスコア / 全クリップのスコアの中央値)
+    とする（ふつうの動きと比べて、どれだけ近いか）。同じタグの例が複数あれば、一番高い一致度を使う。
+    一致度は相対的な値で、正しい確率として校正したものではない。"""
+    user = tag_store(index).data["user"]      # 計算に使う人のタグ（保存のときは読み直す）
     examples = [(cn, t) for cn, lst in user.items() for t in lst if cn in index.clips]
     if not examples:
-        store.save()
         _log("人が付けたタグがありません。先に tag add でタグを付けてください。")
-        return store
+        return save_tag_section(index, "suggested", {})
     n_clips = len(index.clips)
     hits = {}                                # (tag, clip) → [[start, end, conf, n]]
     for cn, t in examples:
@@ -1927,13 +1969,14 @@ def suggest_tags(index, min_confidence=0.7, max_per_example=None):
             else:
                 lst.append([r["start"], r["end"], conf, 1])
     n_sug = 0
+    sug = {}
     for (tag, cn), lst in sorted(hits.items()):
         for s0, e0, conf, cnt in lst:
-            store.data["suggested"].setdefault(cn, []).append(
+            sug.setdefault(cn, []).append(
                 {"tag": tag, "start": float(s0), "end": float(e0), "source": "suggested",
                  "confidence": round(float(conf), 3), "examples": int(cnt)})
             n_sug += 1
-    store.save()
+    store = save_tag_section(index, "suggested", sug)
     _log("提案 %d 件（タグの例 %d 件から）" % (n_sug, len(examples)))
     return store
 
@@ -1996,7 +2039,8 @@ def main(argv=None):
     p.add_argument("action", choices=["auto", "add", "remove", "suggest", "accept", "find", "list"])
     p.add_argument("index")
     p.add_argument("args", nargs="*")
-    p.add_argument("--min-confidence", type=float, default=0.7, help="提案に出す信頼度の下限（0〜1）")
+    p.add_argument("--min-confidence", type=float, default=0.7,
+                   help="提案に出す一致度の下限（0〜1。ほかのクリップと比べた相対的な近さで、確率ではない）")
     a = ap.parse_args(argv)
 
     if a.cmd == "build":
@@ -2049,7 +2093,7 @@ def main(argv=None):
         elif a.action == "find":
             for t in store.find(a.args[0]):
                 print("%-9s %s  %.0f〜%.0f%s" % (t.get("source"), t["clip"], t["start"], t["end"],
-                                                 "  信頼度 %.2f" % t["confidence"] if "confidence" in t else ""))
+                                                 "  一致度 %.2f" % t["confidence"] if "confidence" in t else ""))
         elif a.action == "list":
             for t in store.tag_names():
                 print("%s  %d 件" % (t, len(store.find(t))))

@@ -215,10 +215,7 @@ class CollectionStore(object):
         return self.data["collections"]
 
     def save(self):
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.data, f, ensure_ascii=False, indent=1)
-        os.replace(tmp, self.path)
+        ms._write_json(self.path, self.data)
 
     def add(self, name, clip, start, end):
         lst = self.collections.setdefault(name, [])

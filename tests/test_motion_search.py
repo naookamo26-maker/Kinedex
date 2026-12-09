@@ -4,6 +4,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 
 import numpy as np
 
@@ -232,6 +233,29 @@ def test_tags(idx):
     check(not bad, "的外れな提案が無い（%s）" % bad)
     store.accept("heroB/wave.fbx", "手を振る")
     check(any(t["tag"] == "手を振る" for t in store.data["user"].get("heroB/wave.fbx", [])), "提案を採用できる")
+    store.save()
+    # 自動タグの計算の途中で人がタグを付けても、自動タグの保存で消えない（0.9.0）
+    orig = ms.auto_tags
+    edited = []
+
+    def auto_tags_with_edit(c, rules=None):
+        if not edited:
+            st = ms.TagStore(idx.dir)
+            st.add("heroA/idle.fbx", 0, 10, "途中で付けた")
+            st.save()
+            edited.append(1)
+        return orig(c, rules)
+
+    ms.auto_tags = auto_tags_with_edit
+    try:
+        ms.tag_index_auto(idx)
+    finally:
+        ms.auto_tags = orig
+    st = ms.TagStore(idx.dir)
+    check(any(t["tag"] == "途中で付けた" for t in st.data["user"].get("heroA/idle.fbx", [])) and st.data["auto"],
+          "自動タグの途中で付けた人のタグが残る")
+    check(any(t["tag"] == "手を振る" for t in st.data["user"].get("heroB/wave.fbx", [])), "採用したタグも残る")
+    check(not [f for f in os.listdir(idx.dir) if f.endswith(".tmp")], "一時ファイルが残らない")
 
 
 def test_storage(root, index_dir):
@@ -337,6 +361,68 @@ def test_window_min():
     check(ok, "クリップをまたがず、同じ値なら近いほうを選ぶ（ループで求めた値と同じ）")
 
 
+def test_binary(root):
+    print("[バイナリ FBX]")
+    sk = synth.biped_motion("walk", synth.BIPED_B)
+    p = os.path.join(root, "bin.fbx")
+    for ver, comp in ((7400, True), (7400, False), (7500, True), (7700, True)):
+        synth.write_binary_fbx(p, sk, version=ver, compress=comp, geometry=2000)
+        sc = fbx_reader.load_fbx(p)
+        out = fbx_reader.sample_skeleton(sc, 0, fps=24.0)
+        order = [sk["names"].index(n) for n in out["names"]]
+        err = np.abs(out["P"] - sk["P"][:, order]).max()
+        check(sc.version == ver and err < 1e-3, "バイナリ %d（%s）の位置が元と一致（最大誤差 %.2e）"
+              % (ver, "配列を圧縮" if comp else "圧縮なし", err))
+    root_node, _ = fbx_reader.parse_file(p)
+    geo = [n for n in root_node.find("Objects").children if n.name == "Geometry"]
+    check(len(geo) == 1 and not geo[0].children and geo[0].props[2] == "Mesh",
+          "メッシュ（Geometry）の頂点の配列は展開しない")
+    with open(p, "rb") as f:
+        data = f.read()
+    bad = os.path.join(root, "bad.fbx")
+    for label, b in (("途中で切れた（半分）", data[:len(data) // 2]), ("途中で切れた（終わり近く）", data[:len(data) - 400]),
+                     ("ヘッダーだけ", data[:27]), ("ノードの位置が壊れた", data[:27] + b"\xff" * 12 + data[39:])):
+        with open(bad, "wb") as f:
+            f.write(b)
+        try:
+            fbx_reader.load_fbx(bad)
+            check(False, "%s FBX はエラーにする" % label)
+        except fbx_reader.FbxError as e:
+            check(True, "%s FBX はわかるエラーにする（%s）" % (label, e))
+        except Exception as e:
+            check(False, "%s FBX は FbxError にする（%s: %s）" % (label, type(e).__name__, e))
+
+
+def test_rebuild_failure(root):
+    print("[インデックスの更新の失敗]")
+    d = os.path.join(root, "upd")
+    os.makedirs(os.path.join(d, "a"))
+    os.makedirs(os.path.join(root, "upd2"))
+    good = os.path.join(d, "a", "walk.fbx")
+    synth.write_ascii_fbx(good, synth.biped_motion("walk", synth.BIPED_A))
+    synth.write_ascii_fbx(os.path.join(d, "a", "run.fbx"), synth.biped_motion("run", synth.BIPED_A))
+    synth.write_ascii_fbx(os.path.join(root, "upd2", "jump.fbx"), synth.biped_motion("jump", synth.BIPED_A))
+    ix = os.path.join(root, "upd_index")
+    ms.build_index(os.path.join(root, "upd2"), ix, workers=1)
+    ms.build_index(d, ix, workers=1)
+    before = ms.MotionIndex(ix).get("a/walk.fbx").F.copy()
+    for name in ("walk.fbx", "run.fbx"):              # 同じパスを壊れたファイルで置き換える
+        p = os.path.join(d, "a", name)
+        with open(p, "wb") as f:
+            f.write(b"Kaydara FBX Binary  \x00\x1a\x00" + b"\xe8\x1c\x00\x00" + b"\x00" * 40)
+        os.utime(p, (time.time() + 5, time.time() + 5))
+    for workers in (1, 2):
+        ms.build_index(d, ix, workers=workers)
+        idx = ms.MotionIndex(ix)
+        check("a/walk.fbx" in idx.clips and "a/run.fbx" in idx.clips and np.array_equal(idx.get("a/walk.fbx").F, before),
+              "読めなくなったファイルの前のクリップは残す（%d プロセス）" % workers)
+    check("jump.fbx" in idx.clips, "名前の似た別のフォルダ（upd2）のクリップは消さない")
+    synth.write_ascii_fbx(good, synth.biped_motion("run", synth.BIPED_A))   # 直したら置き換わる
+    os.utime(good, (time.time() + 10, time.time() + 10))
+    idx = ms.build_index(d, ix, workers=1)
+    check(not np.array_equal(idx.get("a/walk.fbx").F, before), "読めるファイルに直すと新しい中身に置き換わる")
+
+
 def main():
     root = tempfile.mkdtemp(prefix="ms_test_")
     try:
@@ -344,6 +430,8 @@ def main():
         test_body()
         test_real_world(root)
         test_flight()
+        test_binary(root)
+        test_rebuild_failure(root)
         data = make_data(root)
         print("[インデックス作成]")
         idx = ms.build_index(data, os.path.join(root, "index"))

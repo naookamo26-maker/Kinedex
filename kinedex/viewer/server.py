@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import mimetypes
 import os
 import re
+import shutil
 import socket
 import sys
 import tempfile
@@ -456,10 +458,17 @@ class App(object):
     def load_external(self, path, take=0):
         path = os.path.abspath(os.path.expanduser(path))
         clip = ms.clip_from_fbx(path, take=take)
-        name = EXTERNAL_PREFIX + os.path.basename(path) + ("" if not take else "::%s" % clip.meta.get("take"))
-        clip.name = name
+        base = EXTERNAL_PREFIX + os.path.basename(path) + ("" if not take else "::%s" % clip.meta.get("take"))
         clip.meta["take_index"] = take
         with self.lock:
+            # 同じ名前の別のファイル（A/attack.fbx と B/attack.fbx など）は「(2)」を付けて分ける。同じファイルは読み直す
+            name, k = base, 1
+            while name in self.external and (os.path.normcase(self.external[name].meta.get("file") or "")
+                                             != os.path.normcase(path)
+                                             or self.external[name].meta.get("take_index") != take):
+                k += 1
+                name = "%s (%d)" % (base, k)
+            clip.name = name
             self.external[name] = clip
             self.motion_cache.pop(name, None)
             self.preview_cache.pop(name, None)
@@ -467,26 +476,56 @@ class App(object):
 
     UPLOAD_LIMIT = 2 << 30                 # ドロップで受け取る FBX の大きさの上限（2GB）
 
+    UPLOAD_KEEP_SEC = 24 * 3600            # ドロップした FBX の一時ファイルを残す時間
+
     @classmethod
     def save_upload(cls, name, stream, size):
-        """ドロップした FBX を一時フォルダに書く（同じ名前は上書き）。戻り値: 書いたパス"""
+        """ドロップした FBX を一時フォルダに書く。戻り値: 書いたパス
+        中身ごとに別のフォルダ（kinedex_drop/<中身のハッシュ>/<名前>）に置き、同じ名前の別のファイルを上書きしない。
+        古い一時ファイル（UPLOAD_KEEP_SEC より前のもの）は、ここで消す。"""
         base = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", os.path.basename(str(name))).strip(" .") or "drop.fbx"
         if not base.lower().endswith(".fbx"):
             raise ValueError("FBX ではありません: %s" % base)
         if size <= 0 or size > cls.UPLOAD_LIMIT:
             raise ValueError("ファイルの大きさが正しくありません")
-        d = os.path.join(tempfile.gettempdir(), "kinedex_drop")
-        os.makedirs(d, exist_ok=True)
-        path = os.path.join(d, base)
-        left = size
-        with open(path, "wb") as f:
-            while left > 0:
-                chunk = stream.read(min(left, 1 << 20))
-                if not chunk:
-                    raise ValueError("ファイルを最後まで受け取れませんでした")
-                f.write(chunk)
-                left -= len(chunk)
+        root = os.path.join(tempfile.gettempdir(), "kinedex_drop")
+        os.makedirs(root, exist_ok=True)
+        cls._clean_uploads(root)
+        fd, tmp = tempfile.mkstemp(prefix=".recv_", dir=root)
+        h = hashlib.sha1()
+        try:
+            left = size
+            with os.fdopen(fd, "wb") as f:
+                while left > 0:
+                    chunk = stream.read(min(left, 1 << 20))
+                    if not chunk:
+                        raise ValueError("ファイルを最後まで受け取れませんでした")
+                    f.write(chunk)
+                    h.update(chunk)
+                    left -= len(chunk)
+            d = os.path.join(root, h.hexdigest()[:16])
+            os.makedirs(d, exist_ok=True)
+            path = os.path.join(d, base)
+            os.replace(tmp, path)
+            os.utime(d)                    # 使ったフォルダは消すまでの時間を延ばす
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
         return path
+
+    @classmethod
+    def _clean_uploads(cls, root):
+        limit = time.time() - cls.UPLOAD_KEEP_SEC
+        for n in os.listdir(root):
+            p = os.path.join(root, n)
+            try:
+                if os.path.getmtime(p) < limit:
+                    if os.path.isdir(p):
+                        shutil.rmtree(p, ignore_errors=True)
+                    else:
+                        os.remove(p)
+            except OSError:
+                pass
 
     # ---- 動き（再生用の骨の位置）------------------------------------------
     def _sample(self, clip):
@@ -708,7 +747,7 @@ class App(object):
         clip = p["clip"]
         if clip.startswith(EXTERNAL_PREFIX):
             raise ValueError("インデックスの外のクリップにはタグを付けられません")
-        with self.lock:
+        with self.lock, ms.TAG_LOCK:       # 裏の自動タグ・提案の保存と重ならないように
             st = self.store()
             added = None
             if op == "add":
@@ -753,7 +792,7 @@ class App(object):
         return r
 
     def suggestions(self, tag=None):
-        """まだ採用・却下していない提案の一覧（信頼度の高い順）。一括の確認画面用"""
+        """まだ採用・却下していない提案の一覧（一致度の高い順）。一括の確認画面用"""
         idx = self._need_index()
         st = self.store()
         out = []
@@ -780,7 +819,7 @@ class App(object):
 
     def tags_bulk(self, ops):
         """提案をまとめて採用・却下する。ops: [{"op": "accept"|"reject", "clip", "tag", "start"}]"""
-        with self.lock:
+        with self.lock, ms.TAG_LOCK:
             st = self.store()
             n = 0
             for o in ops:
@@ -934,22 +973,39 @@ class Handler(BaseHTTPRequestHandler):
 
     def _origin_ok(self):
         """ほかのサイトのページから送られた POST は断る（Origin が付いていれば、このサーバーのものだけ）。
-        同じ PC のほかのアプリ（別のポートのページ）からも受け付けない。"""
+        同じ PC のほかのアプリ（別のポートのページ）からも受け付けない。スキーム・ホスト・ポートがすべて合うものだけ通す。
+        Origin の無い POST は、ブラウザ以外（スクリプトやテスト）からのものとして通す。ブラウザはページからの POST に
+        Origin を付けるので、ほかのページからは届かない（念のため Sec-Fetch-Site が別のサイトを示すものは断る）。
+        同じ PC で動くプログラムはヘッダーを自由に作れるので、それを防ぐことはここでは目指さない。"""
         o = self.headers.get("Origin")
         if not o:
-            return True
+            return (self.headers.get("Sec-Fetch-Site") or "same-origin") in ("same-origin", "none")
         u = urllib.parse.urlparse(o)
         try:
             port = u.port or (443 if u.scheme == "https" else 80)
         except ValueError:
             return False
-        return (u.hostname or "") in ("127.0.0.1", "localhost") and port == self.server.server_address[1]
+        return (u.scheme == "http" and (u.hostname or "") in ("127.0.0.1", "localhost")
+                and port == self.server.server_address[1])
+
+    def _discard(self, n, limit=64 << 20):
+        """断る POST の本文を読み捨てる。読まずに閉じると、Windows では送っている側の接続が切られ、403 が届かない。
+        大きすぎるものは読まずに接続を閉じる。"""
+        if 0 < n <= limit:
+            while n > 0:
+                chunk = self.rfile.read(min(n, 1 << 20))
+                if not chunk:
+                    break
+                n -= len(chunk)
+        elif n > limit:
+            self.close_connection = True
 
     def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
         if not self._host_ok() or not self._origin_ok():
+            self._discard(n)
             return self._send(403, "forbidden", "text/plain")
         u = urllib.parse.urlparse(self.path)
-        n = int(self.headers.get("Content-Length") or 0)
         if u.path == "/api/upload_fbx":       # 画面にドロップした FBX（中身をそのまま送ってくる）
             q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
             try:
