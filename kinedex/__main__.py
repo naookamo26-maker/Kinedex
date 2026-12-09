@@ -28,4 +28,6 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.freeze_support()     # exe にしたときの子プロセス（インデックス作成の並列読み込み）のため
     sys.exit(main())
