@@ -209,6 +209,15 @@ details summary svg.i { width: 14px; height: 14px; }
 /* 結果 */
 .resulthead { font-size: 12px; padding: 0 2px 6px; }
 .resulttools { align-items: flex-start; }
+.rowacts { display: inline-flex; gap: 2px; opacity: 0; transition: opacity .12s; }
+.results li:hover .rowacts, .tile:hover .rowacts { opacity: 1; }
+#searchBox { margin-top: 10px; }
+#searchBox summary { cursor: pointer; display: flex; align-items: center; gap: 6px; color: var(--text-muted); font-size: 12px; }
+.searches li { display: flex; align-items: center; gap: 4px; padding: 3px 6px; border-radius: 6px; cursor: pointer; font-size: 12px; }
+.searches li:hover { background: var(--hover); }
+.searches li .icon-btn { opacity: 0; }
+.searches li:hover .icon-btn { opacity: 1; }
+.searches li.sep { height: 1px; padding: 0; margin: 4px 0; background: var(--border); cursor: default; }
 .tilegrid { position: absolute; inset: 0; z-index: 3; overflow-y: auto; background: var(--bg); padding: 10px;
   display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); grid-auto-rows: min-content; gap: 8px; }
 .tile { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; cursor: pointer; transition: border-color .12s; }
@@ -221,6 +230,14 @@ details summary svg.i { width: 14px; height: 14px; }
 .tile .cap .sub { color: var(--text-muted); display: flex; gap: 8px; font-variant-numeric: tabular-nums; }
 .tile .cap .chips { display: flex; gap: 3px; flex-wrap: wrap; margin-top: 2px; }
 #skels .tile canvas { aspect-ratio: 1 / 1; }
+#review { display: block; padding: 0; }
+#review:not(.hidden) { display: block; }
+.gridhead { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 8px; padding: 8px 10px; background: var(--surface); border-bottom: 1px solid var(--border); }
+.subgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px; padding: 10px; }
+.tile .verdict { display: flex; gap: 4px; margin-top: 4px; }
+.tile .verdict .btn { flex: 1; height: 26px; padding: 0 6px; font-size: 12px; }
+.tile .verdict .ok:hover { border-color: var(--user); color: var(--user); }
+.tile .verdict .ng:hover { border-color: var(--danger); color: var(--danger); }
 .tile .rank { color: var(--text-faint); font-variant-numeric: tabular-nums; }
 .results li { padding: 7px 8px; border-radius: 8px; cursor: pointer; margin-bottom: 2px; }
 .results li:hover { background: var(--hover); }

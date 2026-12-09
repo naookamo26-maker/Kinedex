@@ -169,6 +169,61 @@ class ViewerApiTest(unittest.TestCase):
         t = self.api("tags/accept_auto", {"clip": "heroA/walk.fbx", "tag": a["tag"], "start": a["start"]})
         self.assertEqual(t["user"][0]["tag"], a["tag"])
 
+    def test_dupes(self):
+        self.assertIsNone(self.api("dupes")["results"])         # まだ探していない
+        self.api("dupes", {})
+        self.assertIsNone(self.wait_job()["error"])
+        r = self.api("dupes")
+        self.assertEqual(r["total"], 8)
+        pairs = {frozenset((x["q"]["clip"], x["clip"])): x for x in r["results"]}
+        w = pairs.get(frozenset(("heroA/walk.fbx", "heroB/walk.fbx")))
+        self.assertTrue(w, "同じ歩きを別の骨格に移したものが重複の候補に出ていない")
+        self.assertFalse(w["same_skeleton"])
+        self.assertGreater(w["end_sec"], 1.0)                  # 行はクリップ全体
+        # 絞り込んだクリップの中だけで探す
+        self.api("dupes", {"names": ["heroA/walk.fbx", "heroA/run.fbx"]})
+        self.wait_job()
+        r = self.api("dupes")
+        self.assertEqual(r["total"], 2)
+        self.assertFalse(r["results"])
+
+    def test_prefs(self):
+        v = {"history": [{"route": "search/similar", "body": {"clip": "x"}, "label": "x"}], "saved": []}
+        self.api("prefs", {"key": "searches", "value": v})
+        self.assertEqual(self.api("prefs?key=searches")["value"], v)
+        self.api("prefs", {"key": "other", "value": 1}, ok=False)
+
+    def test_collections(self):
+        c = self.api("collections/add", {"clip": "heroA/punch.fbx", "start": 10, "end": 30})
+        fav = c["collections"][0]
+        self.assertEqual(fav["name"], "お気に入り")
+        self.assertEqual([(x["clip"], x["start"]) for x in fav["items"]], [("heroA/punch.fbx", 10.0)])
+        self.api("collections/create", {"name": "蹴り候補"})
+        self.api("collections/add", {"name": "蹴り候補", "clip": "heroB/walk.fbx", "start": 0, "end": 20})
+        c = self.api("collections/rename", {"name": "蹴り候補", "new": "歩き"})
+        self.assertEqual(sorted(x["name"] for x in c["collections"]), ["お気に入り", "歩き"])
+        c = self.api("collections/remove", {"clip": "heroA/punch.fbx", "start": 10})
+        self.assertFalse(c["collections"][0]["items"])
+        c = self.api("collections/delete", {"name": "歩き"})
+        self.assertEqual([x["name"] for x in c["collections"]], ["お気に入り"])
+        self.api("collections/add", {"clip": "ext:nothing", "start": 0, "end": 1}, ok=False)
+
+    def test_suggestions_bulk(self):
+        self.api("tags/add", {"clip": "heroA/nothing.fbx", "tag": "walk", "start": 0, "end": 120}, ok=False)
+        self.api("tags/add", {"clip": "heroA/walk.fbx", "tag": "walk", "start": 0, "end": 120})
+        self.api("tags/suggest", {"min_confidence": 0.3})
+        self.assertIsNone(self.wait_job()["error"])
+        s = self.api("suggestions")
+        self.assertTrue(s["results"])
+        self.assertEqual(sum(s["counts"].values()), len(s["results"]))
+        a, rest = s["results"][0], s["results"][1:]
+        self.api("tags/bulk", {"ops": [{"op": "accept", "clip": a["clip"], "tag": a["tag"], "start": a["start"]}] +
+                               [{"op": "reject", "clip": t["clip"], "tag": t["tag"], "start": t["start"]} for t in rest]})
+        self.assertFalse(self.api("suggestions")["results"])
+        self.assertIn(a["tag"], [t["tag"] for t in self.api("tags?" + urllib.parse.urlencode({"clip": a["clip"]}))["user"]])
+        for c in ("heroA/walk.fbx", a["clip"]):
+            self.api("tags/remove", {"clip": c, "tag": "walk"})
+
     def test_external_fbx(self):
         r = self.api("load_fbx", {"path": os.path.join(self.anims, "heroA", "run.fbx")})
         self.assertTrue(r["name"].startswith(server.EXTERNAL_PREFIX))

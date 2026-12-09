@@ -108,6 +108,7 @@ class App(object):
         self.preview_cache = {}            # 名前 → プレビュー（make_preview の形）
         self.stats_cache = {}              # 名前 → クリップの数値（数値の条件で絞るとき）
         self.job = {"running": False, "kind": None, "log": [], "error": None, "done_at": None}
+        self.dupe_result = None            # 重複の検出の結果（最後の 1 回ぶん）
         self.tags_md = _find_tags_md()
         self.settings = self._load_settings()
         self.ws = wsp.Workspace()           # 開いているインデックスの一覧（1 つだけのときも）
@@ -152,6 +153,23 @@ class App(object):
                 json.dump(self.settings, f, ensure_ascii=False, indent=1)
         except Exception:
             pass
+
+    PREF_KEYS = ("searches",)              # 画面が保存する設定（検索の履歴・保存した検索）
+
+    def get_pref(self, key):
+        if key not in self.PREF_KEYS:
+            raise ValueError("不明な設定: %s" % key)
+        return {"key": key, "value": self.settings.get("prefs", {}).get(key)}
+
+    def set_pref(self, key, value):
+        if key not in self.PREF_KEYS:
+            raise ValueError("不明な設定: %s" % key)
+        if len(json.dumps(value)) > 4 << 20:
+            raise ValueError("設定が大きすぎます")
+        with self.lock:
+            self.settings.setdefault("prefs", {})[key] = value
+            self._save_settings()
+        return {"ok": True}
 
     def _remember(self, key, path):
         lst = [p for p in self.settings.get(key, []) if p != path]
@@ -395,6 +413,43 @@ class App(object):
     def run_suggest(self, min_confidence=0.7):
         idx = self._need_index()
         return self.start_job("タグの提案", lambda: ms.suggest_tags(idx, min_confidence=min_confidence))
+
+    def run_dupes(self, p):
+        """重複・ほぼ同じ動きのクリップの組を探す（裏の処理）。結果は dupes() で受け取る"""
+        idx = self._need_index()
+        names = [n for n in (p.get("names") or idx.names()) if n in idx.clips]
+        max_score = float(p.get("max_score", 0.12))
+
+        def fn():
+            self.dupe_result = None
+            ms._log("%d 本のクリップを比べています…" % len(names))
+            res = qy.find_duplicates(idx, max_score=max_score, names=names, mirror=bool(p.get("mirror", True)),
+                                     progress=lambda i, n: ms._log("候補を集めています %d / %d" % (i, n)))
+            self.dupe_result = {"index": id(idx), "results": res, "total": len(names), "max_score": max_score}
+            ms._log("%d 組見つかりました" % len(res))
+
+        return self.start_job("重複の検出", fn)
+
+    def dupes(self):
+        """重複の組を、結果の一覧の形で返す。行は b のクリップ全体、クエリ（q）は a のクリップ全体"""
+        idx = self._need_index()
+        d = self.dupe_result
+        if not d or d["index"] != id(idx):
+            return {"results": None}
+        out = []
+        for x in d["results"]:
+            if x["a"] not in idx.clips or x["b"] not in idx.clips:
+                continue
+            ma, mb = idx.clips[x["a"]], idx.clips[x["b"]]
+            r = {"clip": x["b"], "file": mb.get("file"), "start": mb.get("start"), "end": mb.get("end"),
+                 "start_sec": 0.0, "end_sec": (mb.get("frames", 1) - 1) / max(mb.get("fps", 30.0), 1e-9),
+                 "score": x["score"], "mirrored": x["mirrored"], "identical": x["identical"],
+                 "same_skeleton": x["same_skeleton"],
+                 "q": {"clip": x["a"], "start": ma.get("start"), "end": ma.get("end"), "file": ma.get("file")}}
+            r["source"], r["local"] = self._source(x["b"])
+            r["q"]["source"], r["q"]["local"] = self._source(x["a"])
+            out.append(r)
+        return {"results": out, "total": d["total"], "max_score": d["max_score"]}
 
     # ---- 外部の FBX ------------------------------------------------------
     def load_external(self, path, take=0):
@@ -656,6 +711,8 @@ class App(object):
             st = self.store()
             added = None
             if op == "add":
+                if clip not in self._need_index().clips:
+                    raise ValueError("クリップがありません: %s" % clip)
                 tag = str(p["tag"]).strip()
                 if not tag:
                     raise ValueError("タグの名前が空です")
@@ -694,6 +751,55 @@ class App(object):
             r["added"] = added
         return r
 
+    def suggestions(self, tag=None):
+        """まだ採用・却下していない提案の一覧（信頼度の高い順）。一括の確認画面用"""
+        idx = self._need_index()
+        st = self.store()
+        out = []
+        for cn, lst in st.data.get("suggested", {}).items():
+            if cn not in idx.clips:
+                continue
+            c = None
+            for t in self._visible(st, cn, lst):
+                if tag and t["tag"] != tag:
+                    continue
+                c = c or idx.get(cn)
+                fps = float(c.meta.get("fps", ms.SAMPLE_FPS))
+                r = dict(t, clip=cn, file=c.meta.get("file"), start_sec=c.frame_to_index(t["start"]) / fps,
+                         end_sec=c.frame_to_index(t["end"]) / fps, same_skeleton=True)
+                r["source"], r["local"] = self._source(cn)
+                out.append(r)
+        out.sort(key=lambda r: (-r.get("confidence", 0), r["clip"], r["start"]))
+        counts = {}
+        for cn, lst in st.data.get("suggested", {}).items():
+            if cn in idx.clips:
+                for t in self._visible(st, cn, lst):
+                    counts[t["tag"]] = counts.get(t["tag"], 0) + 1
+        return {"results": out, "counts": counts}
+
+    def tags_bulk(self, ops):
+        """提案をまとめて採用・却下する。ops: [{"op": "accept"|"reject", "clip", "tag", "start"}]"""
+        with self.lock:
+            st = self.store()
+            n = 0
+            for o in ops:
+                clip, tag, start = o["clip"], o["tag"], float(o["start"])
+                sug = st.data["suggested"].get(clip, [])
+                hit = [t for t in sug if t["tag"] == tag and abs(t["start"] - start) < 1e-6]
+                if not hit:
+                    continue
+                if o["op"] == "accept":
+                    st.accept(clip, tag, start)
+                elif o["op"] == "reject":
+                    st.data["suggested"][clip] = [t for t in sug if t not in hit]
+                    rej = st.data.setdefault("rejected", {}).setdefault(clip, [])
+                    rej += [{"tag": t["tag"], "start": t["start"], "end": t["end"], "at": time.time()} for t in hit]
+                else:
+                    raise ValueError("不明な操作: %s" % o["op"])
+                n += 1
+            st.save()
+        return {"done": n}
+
     def find_tag(self, tag):
         st = self.store()
         res = st.find(tag)
@@ -703,6 +809,55 @@ class App(object):
             for t in res:
                 t["index"] = self.index.source_of(t["clip"])[0]
         return {"results": res}
+
+    # ---- コレクション ----------------------------------------------------
+    def collections(self):
+        idx = self._need_index()
+        st = wsp.collection_store(idx)
+        cols = dict(st.collections)
+        cols.setdefault(wsp.FAVORITES, [])
+        out = []
+        for name in [wsp.FAVORITES] + sorted(n for n in cols if n != wsp.FAVORITES):
+            items = []
+            for x in cols[name]:
+                if x["clip"] not in idx.clips:
+                    continue
+                c = idx.get(x["clip"])
+                fps = float(c.meta.get("fps", ms.SAMPLE_FPS))
+                it = dict(x, file=c.meta.get("file"), start_sec=c.frame_to_index(x["start"]) / fps,
+                          end_sec=c.frame_to_index(x["end"]) / fps, same_skeleton=True)
+                it["source"], it["local"] = self._source(x["clip"])
+                items.append(it)
+            out.append({"name": name, "items": items})
+        return {"collections": out}
+
+    def collection_op(self, op, p):
+        with self.lock:
+            st = wsp.collection_store(self._need_index())
+            name = str(p.get("name") or wsp.FAVORITES).strip()
+            if not name:
+                raise ValueError("コレクションの名前が空です")
+            if op in ("add", "remove") and str(p.get("clip", "")).startswith(EXTERNAL_PREFIX):
+                raise ValueError("インデックスの外のクリップはコレクションに入れられません")
+            if op == "add":
+                if p["clip"] not in self.index.clips:
+                    raise ValueError("クリップがありません: %s" % p["clip"])
+                st.add(name, p["clip"], p["start"], p["end"])
+            elif op == "remove":
+                st.remove(name, p["clip"], p.get("start"))
+            elif op == "create":
+                st.create(name)
+            elif op == "delete":
+                st.delete(name)
+            elif op == "rename":
+                new = str(p.get("new") or "").strip()
+                if not new:
+                    raise ValueError("新しい名前が空です")
+                st.rename(name, new)
+            else:
+                raise ValueError("不明な操作: %s" % op)
+            st.save()
+        return self.collections()
 
     # ---- フォルダの中を見る（パスの入力の手助け）---------------------------
     @staticmethod
@@ -818,6 +973,14 @@ class Handler(BaseHTTPRequestHandler):
                 r = a.find_tag(p["tag"])
             elif route == "ls":
                 r = a.list_dir(p.get("path"))
+            elif route == "suggestions":
+                r = a.suggestions(p.get("tag") or None)
+            elif route == "dupes" and method == "GET":
+                r = a.dupes()
+            elif route == "collections" and method == "GET":
+                r = a.collections()
+            elif route == "prefs" and method == "GET":
+                r = a.get_pref(p.get("key"))
             elif method != "POST":
                 return self._json({"error": "不明な API: %s" % route}, 404)
             elif route == "open":
@@ -826,6 +989,10 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     a.open_index(p["index_dir"])
                     r = a.state()
+            elif route == "prefs":
+                r = a.set_pref(p["key"], p.get("value"))
+            elif route.startswith("collections/"):
+                r = a.collection_op(route[12:], p)
             elif route == "workspace/add":
                 r = a.ws_add(p["index_dir"])
             elif route == "workspace/remove":
@@ -858,6 +1025,10 @@ class Handler(BaseHTTPRequestHandler):
                 r = a.run_auto_tags()
             elif route == "tags/suggest":
                 r = a.run_suggest(float(p.get("min_confidence", 0.7)))
+            elif route == "dupes":
+                r = a.run_dupes(p)
+            elif route == "tags/bulk":
+                r = a.tags_bulk(p.get("ops") or [])
             elif route.startswith("tags/"):
                 r = a.tag_op(route[5:], p)
             else:

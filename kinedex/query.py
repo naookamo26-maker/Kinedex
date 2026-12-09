@@ -403,3 +403,78 @@ def trajectory_of(clip, effector, start=None, end=None):
     a = 0 if start is None else clip.frame_to_index(start)
     b = len(clip) if end is None else clip.frame_to_index(end) + 1
     return D[a:b, e].astype(float)
+
+
+# =============================================================================
+#  4. 重複・よく似たクリップ（データの整理に使う）
+# =============================================================================
+DUP_MAX_FRAMES = 90         # DTW で比べるときに間引くフレーム数の上限
+
+
+DUP_SAMPLES = 16           # 候補しぼり込みで、クリップを時間方向にそろえて取る点の数
+
+
+def _clip_summary(Z):
+    """クリップを長さ DUP_SAMPLES に伸び縮みさせて並べたベクトル（速さだけ違う同じ動きは近くなる）"""
+    idx = np.linspace(0, len(Z) - 1, DUP_SAMPLES).round().astype(int)
+    return Z[idx].ravel()
+
+
+def find_duplicates(index, max_score=0.12, names=None, length_ratio=1.25, mirror=True, max_pairs=500,
+                    progress=None):
+    """ほぼ同じ動きのクリップの組を探す（コピー・書き出し直し・左右反転したもの・速さだけ違うものなど）。
+    1. 時間をそろえた要約ベクトルが近く、長さの比が length_ratio 以内の組を候補にする
+    2. 候補を DTW（クリップ全体どうし）で比べ、平均コストが max_score 以下の組を返す
+    戻り値: [{"a", "b", "score", "mirrored", "identical", "same_skeleton"}]（score の小さい順）"""
+    names = list(names if names is not None else index.names())
+    if len(names) < 2:
+        return []
+    stats = index.stats()
+    w = np.ones(ms.NF)
+    w[ms.UPPER_POSITION_DIMS] = 0.0
+    clips = [index.get(n) for n in names]
+    Zs = [ms._center_posture(ms._z(c.F, stats, w)) for c in clips]
+    S0 = np.stack([_clip_summary(Z) for Z in Zs])
+    S1 = np.stack([_clip_summary(ms._center_posture(ms._z(ms.mirror_features(c.F), stats, w))) for c in clips]) \
+        if mirror else None
+    dur = np.array([len(c) / float(c.meta["fps"]) for c in clips])
+    # 要約が近い組（要約の距離は、時間をそのまま対応させたときの 1 フレームあたりの距離。DTW はこれより小さくなりうるので 2 倍までゆとりを持たせる）
+    cand = []
+    n = len(clips)
+    for a in range(0, n, 1000):
+        A = S0[a:a + 1000]
+        for mir, B in ((False, S0), (True, S1)) if mirror else ((False, S0),):
+            d = np.sqrt(np.maximum((A * A).sum(1)[:, None] + (B * B).sum(1)[None, :] - 2 * A @ B.T, 0) / S0.shape[1])  # = 1 フレームあたりの RMS 距離 / sqrt(D)
+            i, j = np.nonzero(d < 2.0 * max_score)
+            i = i + a
+            keep = j > i                                  # 組を 1 回だけ（mir のときも a < b にそろえる）
+            for ii, jj, dd in zip(i[keep], j[keep], d[i[keep] - a, j[keep]]):
+                r = dur[ii] / max(dur[jj], 1e-9)
+                if 1.0 / length_ratio <= r <= length_ratio:
+                    cand.append((float(dd), int(ii), int(jj), mir))
+        if progress:
+            progress(min(n, a + 1000), n)
+    cand.sort()
+    best = {}
+    for _, i, j, mir in cand:
+        ci, cj = clips[i], clips[j]
+        if (not mir and len(ci) == len(cj) and np.array_equal(ci.F, cj.F)):
+            best[(i, j)] = (0.0, False, True)
+            continue
+        def thin(Z):
+            k = max(1, int(math.ceil(len(Z) / float(DUP_MAX_FRAMES))))
+            return Z[::k]
+        Zi = thin(Zs[i])
+        Zj = thin(ms._center_posture(ms._z(ms.mirror_features(cj.F), stats, w)) if mir else Zs[j])
+        # 短いほうをクエリにして、長いほうの中で全体に近い区間を探す（前後に少し余りがあってもよい）
+        q, t = (Zi, Zj) if len(Zi) <= len(Zj) else (Zj, Zi)
+        score, s, e = ms.subseq_dtw(ms._pair_cost(q, t))
+        if (e - s + 1) < 0.8 * len(t):                   # 長いほうの大部分が対応しないものは重複としない
+            continue
+        if score <= max_score and score < best.get((i, j), (np.inf,))[0]:
+            best[(i, j)] = (score, mir, False)
+    out = [{"a": names[i], "b": names[j], "score": round(float(sc), 4), "mirrored": bool(mir), "identical": bool(ident),
+            "same_skeleton": clips[i].signature == clips[j].signature}
+           for (i, j), (sc, mir, ident) in best.items()]
+    out.sort(key=lambda r: (r["score"], r["a"], r["b"]))
+    return out[:max_pairs]

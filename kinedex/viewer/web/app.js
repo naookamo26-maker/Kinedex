@@ -596,9 +596,10 @@ async function openClip(name, opts = {}) {
 async function openResult(i) {
   const r = S.results[i], q = S.query;
   if (!r || !q) return;
-  if (q.mode === 'filter') {
+  if (q.mode === 'dupes') Object.assign(q, { clip: r.q.clip, start: r.q.start, end: r.q.end });   // 組ごとに a をクエリにする
+  if (q.mode === 'filter' || q.mode === 'collection') {
     S.selResult = i;
-    await openClip(r.clip, { keepResult: true });
+    await openClip(r.clip, { keepResult: true, range: q.mode === 'collection' ? [r.start, r.end] : undefined });
     return;
   }
   const traj = q.mode === 'trajectory';
@@ -684,6 +685,8 @@ async function refreshState() {
   S.state.tag_presets.forEach((g) => g.tags.forEach((t) => opts.add(t.tag)));
   $('tagOptions').innerHTML = [...opts].sort().map((t) => `<option value="${esc(t)}">`).join('');
   renderPresets();
+  const nsug = S.state.clips.reduce((a, c) => a + (c.suggested || 0), 0);
+  $('sugCount').textContent = nsug || '';
   renderClipList();
   renderJob(S.state.job);
 }
@@ -701,6 +704,7 @@ function renderClipList() {
     if (tag && !c.user_tags.includes(tag) && !c.auto_tags.includes(tag)) return false;
     return true;
   });
+  S.visibleClips = list;
   $('clipCount').textContent = `${list.length} / ${S.state.clips.length} 本`;
   const qn = S.query?.clip;
   const LIMIT = 3000;
@@ -779,54 +783,277 @@ function addPin() {
   toast(`ポーズ ${S.pins.length}: フレーム ${fmtF(f)}`, false, 1500);
 }
 
-async function runSearch() {
-  if (!S.state?.has_index) return toast('インデックスを開いてください', true);
+// 検索の指定 {route, body, q, label, doll?, dollPoses?} を今の画面の入力から作る
+function searchCommon() {
+  return { clip: S.cur?.name, top: +$('optTop').value || 20, skeleton: $('optSkeleton').value, mirror: $('optSearchMirror').checked, weights: weights(), filter: getFilter(), sources: isMulti() && $('optSources').value ? [$('optSources').value] : [] };
+}
+const clipLabel = (name) => { const c = S.clipsByName.get(name); return c ? shortName(c) : String(name).replace(/^外部:/, ''); };
+function buildSearchSpec() {
   const md = mode(), src = poseSrc();
   const needClip = md === 'similar' || (md === 'poses' && src === 'clip');
-  if (needClip && !S.cur) return toast('クリップを選んでください', true);
-  const common = { clip: S.cur?.name, top: +$('optTop').value || 20, skeleton: $('optSkeleton').value, mirror: $('optSearchMirror').checked, weights: weights(), filter: getFilter(), sources: isMulti() && $('optSources').value ? [$('optSources').value] : [] };
+  if (needClip && !S.cur) throw new Error('クリップを選んでください');
+  const common = searchCommon();
+  if (md === 'filter') {
+    const f = getFilter(true);
+    return { route: 'search/filter', body: { filter: f, sources: common.sources }, q: { mode: 'filter', desc: filterDesc(f) }, label: `条件: ${filterDesc(f)}` };
+  }
+  if (md === 'trajectory') {
+    const pts = trajQueryPoints();
+    const [part, side] = $('trajPart').value.split(':');
+    const partLabel = $('trajPart').selectedOptions[0].textContent;
+    return { route: 'search/trajectory', body: { ...common, points: pts, part, side, view: $('trajView').value, duration: [+$('trajDurMin').value, +$('trajDurMax').value], position: $('trajPos').checked },
+      q: { mode: 'trajectory', clip: '<軌跡>', points: pts, partLabel, view: $('trajView').value }, label: `軌跡: ${partLabel}（${$('trajView').selectedOptions[0].textContent}）` };
+  }
+  if (md === 'poses' && src === 'doll') {
+    if (!S.doll) throw new Error('人形を作ってください');
+    if (!S.dollPoses.length) throw new Error('人形のポーズを足してください（＋ 今の姿勢をポーズに足す）');
+    const d = S.doll, n = S.dollPoses.length;
+    return { route: 'search/doll', body: { ...common, doll: { joints: d.joints, parents: d.parents, rest: nest(d.rest) }, poses: S.dollPoses.map(nest), min_gap: +$('minGap').value, max_gap: +$('maxGap').value },
+      q: { clip: '<人形>', mode: 'poses', pins: [...Array(n).keys()], start: 0, end: n - 1 },
+      doll: { joints: d.joints, parents: d.parents, role: d.role, effectors: d.effectors, effector_of: d.effector_of, hub: d.hub, L: d.L },
+      dollPoses: S.dollPoses.map((p) => Array.from(p)), label: `人形のポーズ ${n} 個（${d.label || ''}）` };
+  }
+  if (md === 'poses') {
+    const pins = S.pinsClip === S.cur.name ? S.pins.slice() : [];
+    if (!pins.length) throw new Error('ポーズをピン留めしてください（P キー）');
+    return { route: 'search/poses', body: { ...common, frames: pins, min_gap: +$('minGap').value, max_gap: +$('maxGap').value, velocity_weight: +$('velW').value },
+      q: { clip: S.cur.name, mode: 'poses', pins, start: Math.min(...pins), end: Math.max(...pins) }, label: `ポーズ ${pins.length} 個: ${clipLabel(S.cur.name)}` };
+  }
+  const rg = S.range || [S.cur.src[0], S.cur.src[S.cur.T - 1]];
+  return similarSpec(S.cur.name, rg[0], rg[1], common);
+}
+function similarSpec(clip, start, end, common = searchCommon()) {
+  return { route: 'search/similar', body: { ...common, clip, start, end }, q: { clip, mode: 'similar', start, end }, label: `似た動き: ${clipLabel(clip)} ${fmtF(start)}〜${fmtF(end)}` };
+}
+async function runSearch() {
+  if (!S.state?.has_index) return toast('インデックスを開いてください', true);
+  let spec;
+  try { spec = buildSearchSpec(); } catch (e) { return toast(e.message, true, 6000); }
+  await execSearch(spec);
+}
+// 検索を実行して結果を出す（履歴からの再実行・「これに似たもの」も同じ）
+async function execSearch(spec, { record = true } = {}) {
   $('btnSearch').disabled = true; $('searchMsg').textContent = '検索中…';
   try {
-    let res, q;
-    if (md === 'filter') {
-      const f = getFilter(true);
-      res = await api('search/filter', { filter: f, sources: common.sources });
+    const res = await api(spec.route, spec.body);
+    const q = { ...spec.q };
+    if (spec.route === 'search/filter') {
       res.results = res.results.map((x) => {
         const c = S.clipsByName.get(x.clip) || {};
         return { clip: x.clip, source: x.source, local: x.local, file: c.file, start: c.start ?? 0, end: c.end ?? 0, start_sec: 0, end_sec: c.duration ?? x.stats.duration, score: null, stats: x.stats, tags: x.tags, same_skeleton: true };
       });
-      q = { mode: 'filter', desc: filterDesc(f), total: res.total };
-    } else if (md === 'trajectory') {
-      const pts = trajQueryPoints();
-      const [part, side] = $('trajPart').value.split(':');
-      res = await api('search/trajectory', { ...common, points: pts, part, side, view: $('trajView').value, duration: [+$('trajDurMin').value, +$('trajDurMax').value], position: $('trajPos').checked });
-      q = { mode: 'trajectory', clip: '<軌跡>', points: pts, partLabel: $('trajPart').selectedOptions[0].textContent, view: $('trajView').value };
-    } else if (md === 'poses' && src === 'doll') {
-      if (!S.doll) throw new Error('人形を作ってください');
-      if (!S.dollPoses.length) throw new Error('人形のポーズを足してください（＋ 今の姿勢をポーズに足す）');
-      const d = S.doll;
-      res = await api('search/doll', { ...common, doll: { joints: d.joints, parents: d.parents, rest: nest(d.rest) }, poses: S.dollPoses.map(nest), min_gap: +$('minGap').value, max_gap: +$('maxGap').value });
-      const n = S.dollPoses.length;
-      q = { clip: '<人形>', mode: 'poses', pins: [...Array(n).keys()], start: 0, end: n - 1, motion: dollMotion(S.dollPoses) };
-    } else if (md === 'poses') {
-      const pins = S.pinsClip === S.cur.name ? S.pins.slice() : [];
-      if (!pins.length) throw new Error('ポーズをピン留めしてください（P キー）');
-      res = await api('search/poses', { ...common, frames: pins, min_gap: +$('minGap').value, max_gap: +$('maxGap').value, velocity_weight: +$('velW').value });
-      q = { clip: S.cur.name, mode: 'poses', pins, start: Math.min(...pins), end: Math.max(...pins) };
-    } else {
-      const rg = S.range || [S.cur.src[0], S.cur.src[S.cur.T - 1]];
-      res = await api('search/similar', { ...common, start: rg[0], end: rg[1] });
-      q = { clip: S.cur.name, mode: 'similar', start: rg[0], end: rg[1] };
+      q.total = res.total;
     }
+    if (spec.doll) q.motion = motionFromDoll(spec.doll, spec.dollPoses.map((p) => Float32Array.from(p)));
     S.query = q; S.results = res.results; S.selResult = -1;
-    $('searchMsg').textContent = `${res.results.length} 件（${res.seconds.toFixed(2)} 秒）` + (common.filter.conds || common.filter.tags ? '・絞り込みあり' : '');
+    const f = spec.body.filter || {};
+    $('searchMsg').textContent = `${res.results.length} 件（${res.seconds.toFixed(2)} 秒）` + (spec.route !== 'search/filter' && (f.conds || f.tags) ? '・絞り込みあり' : '');
+    if (record) recordSearch(spec);
     renderResults(); renderClipList(); renderTiles();
     showTab('results');
-    if (S.results.length) await openResult(0);
+    if (S.results.length && !$('optTiles').checked) await openResult(0);
   } catch (e) {
     $('searchMsg').textContent = ''; toast(e.message, true, 6000);
   } finally { $('btnSearch').disabled = false; }
 }
+// 結果から「これに似たもの」を探す（その区間をクエリにする）
+function searchFromResult(i) {
+  const r = S.results[i]; if (!r) return;
+  return execSearch(similarSpec(r.clip, r.start, r.end));
+}
+
+// ---------------------------------------------------------------------------
+//  重複・ほぼ同じ動きのクリップ（左の一覧で絞り込んでいれば、その中から探す）
+// ---------------------------------------------------------------------------
+$('btnDupes').onclick = () => guard(async () => {
+  const vis = (S.visibleClips || []).filter((c) => !c.external);
+  const all = vis.length === S.state.clips.filter((c) => !c.external).length;
+  if (vis.length < 2) return toast('比べるクリップが 2 本以上必要です');
+  renderJob(await api('dupes', all ? {} : { names: vis.map((c) => c.name) }));
+});
+async function showDupes() {
+  const r = await api('dupes');
+  if (!r.results) return;
+  S.query = { mode: 'dupes', total: r.total }; S.results = r.results; S.selResult = -1;
+  renderResults(); renderTiles(); showTab('results');
+  toast(r.results.length ? `重複の候補が ${r.results.length} 組見つかりました` : '重複は見つかりませんでした', false, 2500);
+}
+
+// ---------------------------------------------------------------------------
+//  提案タグの一括確認（タイルで並べ、採用・却下する）
+// ---------------------------------------------------------------------------
+const RV = { list: [], tiles: [], obs: null };
+async function openReview() {
+  const tag = $('reviewTag').value || '';
+  const r = await api('suggestions?' + qs({ tag }));
+  RV.list = r.results;
+  const total = Object.values(r.counts).reduce((a, b) => a + b, 0);
+  $('reviewTag').innerHTML = `<option value="">すべてのタグ（${total}）</option>` +
+    Object.entries(r.counts).sort((a, b) => b[1] - a[1]).map(([t, n]) => `<option value="${esc(t)}">${esc(t)}（${n}）</option>`).join('');
+  $('reviewTag').value = r.counts[tag] ? tag : '';
+  $('review').classList.remove('hidden');
+  renderReview();
+}
+function renderReview() {
+  RV.obs?.disconnect(); RV.tiles = [];
+  $('reviewInfo').textContent = RV.list.length ? `${RV.list.length} 件・信頼度の高い順` : '';
+  $('reviewGrid').innerHTML = RV.list.map((t, i) => `<div class="tile" data-i="${i}" title="${esc(t.clip)} ${fmtF(t.start)}–${fmtF(t.end)}（例 ${t.examples || 1} 件から）">
+    <canvas></canvas><div class="cap"><div class="top"><span class="chip sug">${esc(t.tag)}</span>${srcChip(t.source)}<span class="name">${esc(shortName(t))}</span></div>
+    <div class="sub"><span>${fmtF(t.start)}–${fmtF(t.end)}</span><span title="信頼度">${((t.confidence ?? 0) * 100).toFixed(0)}%</span></div>
+    <div class="verdict"><button class="btn ok" data-v="accept" title="採用（人のタグにする）">${icon('check')}採用</button><button class="btn ng" data-v="reject" title="却下（次に提案を作っても出さない）">${icon('x')}却下</button></div></div></div>`).join('') ||
+    '<div class="muted center" style="grid-column:1/-1;padding:30px">確認する提案はありません。［提案を作る］で作ります</div>';
+  RV.obs = new IntersectionObserver((ents) => ents.forEach((en) => {
+    if (!en.isIntersecting) return;
+    RV.obs.unobserve(en.target);
+    const t = RV.list[+en.target.dataset.i];
+    const tl = { el: en.target, cv: en.target.querySelector('canvas'), t0: t.start_sec, t1: Math.max(t.end_sec, t.start_sec + 1e-3), pv: null };
+    RV.tiles[+en.target.dataset.i] = tl;
+    getPreview(t.clip).then((pv) => { tl.pv = pv; drawTile(tl); }).catch(() => {});
+  }), { root: $('review') });
+  $('reviewGrid').querySelectorAll('.tile').forEach((el) => RV.obs.observe(el));
+}
+async function reviewOps(items, op) {
+  if (!items.length) return;
+  await api('tags/bulk', { ops: items.map((t) => ({ op, clip: t.clip, tag: t.tag, start: t.start })) });
+  const gone = new Set(items);
+  RV.list = RV.list.filter((t) => !gone.has(t));
+  renderReview(); refreshState(); loadTags();
+  toast(`${items.length} 件を${op === 'accept' ? '採用' : '却下'}しました`, false, 2000);
+}
+function closeReview() { $('review').classList.add('hidden'); RV.obs?.disconnect(); tileState.hover = null; }
+$('btnReview').onclick = () => guard(openReview);
+$('reviewTag').addEventListener('change', () => guard(openReview));
+$('reviewClose').onclick = closeReview;
+$('reviewAcceptAll').onclick = () => guard(() => reviewOps(RV.list.slice(), 'accept'));
+$('reviewRejectAll').onclick = () => guard(() => reviewOps(RV.list.slice(), 'reject'));
+$('reviewGrid').addEventListener('click', (e) => {
+  const el = e.target.closest('.tile'); if (!el) return;
+  const t = RV.list[+el.dataset.i];
+  const v = e.target.closest('[data-v]')?.dataset.v;
+  if (v) return guard(() => reviewOps([t], v));
+  closeReview();
+  guard(async () => { await openClip(t.clip, { range: [t.start, t.end] }); showTab('tags'); });
+});
+$('reviewGrid').addEventListener('mouseover', (e) => {
+  const el = e.target.closest('.tile'); const tl = el && RV.tiles[+el.dataset.i];
+  if (tl === tileState.hover) return;
+  if (tileState.hover) drawTile(tileState.hover);
+  tileState.hover = tl || null;
+  if (tl) { tl.start = performance.now(); requestAnimationFrame(animTile); }
+});
+$('reviewGrid').addEventListener('mouseleave', () => { if (tileState.hover) drawTile(tileState.hover); tileState.hover = null; });
+
+// ---------------------------------------------------------------------------
+//  コレクション（見つけたクリップの区間を名前を付けた箱にまとめる。インデックスのフォルダに保存）
+// ---------------------------------------------------------------------------
+const CL = { list: [], sel: 'お気に入り', naming: null };
+async function loadCollections(data) {
+  if (!data && !S.state?.has_index) { CL.list = []; renderCollections(); return; }
+  CL.list = (data || await api('collections')).collections;
+  if (!CL.list.some((c) => c.name === CL.sel)) CL.sel = CL.list[0]?.name || 'お気に入り';
+  renderCollections();
+}
+const curCol = () => CL.list.find((c) => c.name === CL.sel) || { name: CL.sel, items: [] };
+function renderCollections() {
+  $('colSel').innerHTML = CL.list.map((c) => `<option value="${esc(c.name)}">${esc(c.name)}（${c.items.length}）</option>`).join('');
+  $('colSel').value = CL.sel;
+  const items = curCol().items;
+  $('colList').innerHTML = items.map((x, i) => `<li data-i="${i}">
+    <div class="top">${srcChip(x.source)}<span class="name" title="${esc(x.file || '')}">${esc(shortName(x))}</span>
+      <span class="rowacts"><button class="icon-btn xs" data-op="remove" title="コレクションから外す">${icon('x')}</button></span></div>
+    <div class="sub"><span>${fmtF(x.start)}–${fmtF(x.end)}</span><span>${(x.end_sec - x.start_sec).toFixed(2)}s</span></div></li>`).join('') ||
+    `<li class="muted small">結果の ${icon('star')} か［今の範囲を足す］で加えます</li>`;
+  $('colCount').textContent = items.length || '';
+  $('btnColDel').disabled = $('btnColRename').disabled = CL.sel === 'お気に入り';
+}
+async function addToCollection(clip, start, end) {
+  await loadCollections(await api('collections/add', { name: CL.sel, clip, start, end }));
+  toast(`「${CL.sel}」に足しました`, false, 1800);
+}
+$('colSel').addEventListener('change', () => { CL.sel = $('colSel').value; renderCollections(); renderResults(); });
+$('colList').addEventListener('click', (e) => {
+  const li = e.target.closest('li[data-i]'); if (!li) return;
+  const x = curCol().items[+li.dataset.i];
+  if (e.target.closest('[data-op=remove]')) return guard(async () => loadCollections(await api('collections/remove', { name: CL.sel, clip: x.clip, start: x.start })));
+  guard(() => openClip(x.clip, { range: [x.start, x.end] }));
+});
+$('btnColAdd').onclick = () => guard(async () => {
+  if (!S.cur || S.cur.name.startsWith('外部:')) throw new Error('インデックスのクリップを開いてください');
+  const rg = S.range || [S.cur.src[0], S.cur.src[S.cur.T - 1]];
+  await addToCollection(S.cur.name, rg[0], rg[1]);
+});
+function askColName(mode) {
+  CL.naming = mode;
+  $('colNameRow').classList.remove('hidden');
+  $('colName').value = mode === 'rename' ? CL.sel : ''; $('colName').focus(); $('colName').select();
+}
+async function colNameOk() {
+  const name = $('colName').value.trim(); if (!name) return;
+  if (CL.naming === 'rename') await loadCollections(await api('collections/rename', { name: CL.sel, new: name }));
+  else await loadCollections(await api('collections/create', { name }));
+  CL.sel = name; $('colNameRow').classList.add('hidden'); renderCollections();
+}
+$('btnColNew').onclick = () => askColName('new');
+$('btnColRename').onclick = () => askColName('rename');
+$('colNameOk').onclick = () => guard(colNameOk);
+$('colName').addEventListener('keydown', (e) => { if (e.key === 'Enter') guard(colNameOk); if (e.key === 'Escape') $('colNameRow').classList.add('hidden'); });
+$('btnColDel').onclick = () => guard(async () => {
+  if (curCol().items.length && $('btnColDel').dataset.armed !== '1') {   // 中身があるときは 2 回押しで消す
+    $('btnColDel').dataset.armed = '1'; toast(`もう一度押すと「${CL.sel}」を消します（クリップは消えません）`, false, 3000);
+    setTimeout(() => { $('btnColDel').dataset.armed = ''; }, 3000); return;
+  }
+  $('btnColDel').dataset.armed = '';
+  await loadCollections(await api('collections/delete', { name: CL.sel }));
+});
+$('btnColTiles').onclick = () => {
+  const c = curCol(); if (!c.items.length) return toast('コレクションが空です');
+  S.query = { mode: 'collection', desc: c.name }; S.results = c.items.map((x) => ({ ...x })); S.selResult = -1;
+  $('optTiles').checked = true; renderResults(); renderTiles(); showTab('results');
+};
+
+// ---------------------------------------------------------------------------
+//  検索の履歴と保存（ホームフォルダの設定に残す）
+// ---------------------------------------------------------------------------
+const HIST_MAX = 30;
+const SH = { history: [], saved: [] };
+async function loadSearches() {
+  const v = (await api('prefs?' + qs({ key: 'searches' }))).value || {};
+  SH.history = v.history || []; SH.saved = v.saved || [];
+  renderSearches();
+}
+const saveSearches = () => api('prefs', { key: 'searches', value: { history: SH.history, saved: SH.saved } }).catch(() => {});
+const specKey = (sp) => JSON.stringify([sp.route, sp.body]);
+function recordSearch(spec) {
+  const k = specKey(spec);
+  SH.history = [{ ...spec, at: Date.now() }, ...SH.history.filter((h) => specKey(h) !== k)].slice(0, HIST_MAX);
+  saveSearches(); renderSearches();
+}
+function renderSearches() {
+  const row = (h, i, kind) => `<li data-kind="${kind}" data-i="${i}" title="${esc(h.label)}">
+    <span class="grow ellipsis">${kind === 'saved' ? `<b>${esc(h.name || h.label)}</b>` : esc(h.label)}</span>
+    ${kind === 'history' ? `<button class="icon-btn xs" data-op="save" title="名前を付けて保存">${icon('plus')}</button>` : ''}
+    <button class="icon-btn xs" data-op="del" title="消す">${icon('x')}</button></li>`;
+  $('searchList').innerHTML = SH.saved.map((h, i) => row(h, i, 'saved')).join('') +
+    (SH.saved.length && SH.history.length ? '<li class="sep"></li>' : '') + SH.history.map((h, i) => row(h, i, 'history')).join('') ||
+    '<li class="muted">まだありません</li>';
+  $('searchCount').textContent = SH.saved.length || '';
+}
+$('searchList').addEventListener('click', (e) => {
+  const li = e.target.closest('li[data-kind]'); if (!li) return;
+  const list = li.dataset.kind === 'saved' ? SH.saved : SH.history, i = +li.dataset.i, h = list[i];
+  const op = e.target.closest('[data-op]')?.dataset.op;
+  if (op === 'del') { list.splice(i, 1); saveSearches(); renderSearches(); return; }
+  if (op === 'save') {
+    li.innerHTML = `<input class="grow" value="${esc(h.label)}" placeholder="名前"><button class="btn" data-op="ok">保存</button>`;
+    const inp = li.querySelector('input'); inp.focus(); inp.select();
+    const done = () => { const name = inp.value.trim() || h.label; SH.saved.push({ ...h, name }); saveSearches(); renderSearches(); toast(`「${name}」を保存しました`, false, 2000); };
+    inp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') done(); if (ev.key === 'Escape') renderSearches(); });
+    li.querySelector('[data-op=ok]').onclick = (ev) => { ev.stopPropagation(); done(); };
+    return;
+  }
+  if (op || e.target.tagName === 'INPUT') return;
+  guard(() => execSearch(h));
+});
 $('btnSearch').onclick = runSearch;
 
 // ---------------------------------------------------------------------------
@@ -836,11 +1063,25 @@ function renderResults() {
   $('resultCount').textContent = S.results.length || '';
   const q = S.query;
   if (!q) return;
-  if (q.mode === 'filter') {
-    $('resultHead').innerHTML = `${icon('filter')} ${esc(q.desc)} ・ ${S.results.length} / ${q.total} 本`;
+  if (q.mode === 'filter' || q.mode === 'collection') {
+    const col = q.mode === 'collection';
+    $('resultHead').innerHTML = col ? `${icon('star')} ${esc(q.desc)} ・ ${S.results.length} 件` : `${icon('filter')} ${esc(q.desc)} ・ ${S.results.length} / ${q.total} 本`;
     $('resultList').innerHTML = S.results.map((r, i) => `<li data-i="${i}" class="${i === S.selResult ? 'sel' : ''}">
-      <div class="top"><span class="rank">${i + 1}</span>${srcChip(r.source)}<span class="name" title="${esc(r.file || '')}">${esc(shortName(r))}</span></div>
-      <div class="sub stats">${statSummary(r.stats)}</div></li>`).join('');
+      <div class="top"><span class="rank">${i + 1}</span>${srcChip(r.source)}<span class="name" title="${esc(r.file || '')}">${esc(shortName(r))}</span><span class="rowacts">${resultActs()}</span></div>
+      <div class="sub ${col ? '' : 'stats'}">${col ? `<span>${fmtF(r.start)}–${fmtF(r.end)}</span><span>${(r.end_sec - r.start_sec).toFixed(2)}s</span>` : statSummary(r.stats)}</div></li>`).join('');
+    return;
+  }
+  if (q.mode === 'dupes') {
+    $('resultHead').innerHTML = `${icon('copy')} 重複の候補 ${S.results.length} 組 ・ ${q.total} 本から`;
+    $('resultHead').title = '左のクリップ（青）と右のクリップ（橙）がほぼ同じ動きの組です。クリックで並べて再生します。スコアは小さいほど似ています。';
+    $('resultList').innerHTML = S.results.map((r, i) => {
+      const badges = [r.identical ? '<span class="chip" title="中身がまったく同じ">同一</span>' : '', r.mirrored ? '<span class="chip" title="左右反転で同じ">反転</span>' : '',
+        r.same_skeleton ? '' : '<span class="chip" title="骨格の違うキャラクター">別骨格</span>'].join('');
+      return `<li data-i="${i}" class="${i === S.selResult ? 'sel' : ''}">
+        <div class="top"><span class="rank">${i + 1}</span>${srcChip(r.q.source)}<span class="name" style="color:var(--q)" title="${esc(r.q.file || '')}">${esc(shortName(r.q))}</span></div>
+        <div class="top"><span class="rank">↔</span>${srcChip(r.source)}<span class="name" title="${esc(r.file || '')}">${esc(shortName(r))}</span>${badges}<span class="rowacts">${resultActs()}</span></div>
+        <div class="sub"><span>${(r.end_sec - r.start_sec).toFixed(2)}s</span><span title="スコア（小さいほど似ている）">${r.score.toFixed(3)}</span></div></li>`;
+    }).join('') || '<li class="muted">重複は見つかりませんでした</li>';
     return;
   }
   const qd = q.mode === 'trajectory' ? `描いた軌跡（${esc(q.partLabel)}）` : q.motion ? `人形のポーズ ${q.pins.length} 個`
@@ -853,7 +1094,7 @@ function renderResults() {
     const w = hi > lo ? 100 - 85 * (r.score - lo) / (hi - lo) : 100;
     const badges = [r.mirrored ? '<span class="chip" title="左右反転で見つかった">反転</span>' : '', r.same_skeleton || q.mode === 'trajectory' ? '' : '<span class="chip" title="骨格の違うキャラクター">別骨格</span>'].join('');
     return `<li data-i="${i}" class="${i === S.selResult ? 'sel' : ''}">
-      <div class="top"><span class="rank">${i + 1}</span>${srcChip(r.source)}<span class="name" title="${esc(r.file || '')}">${esc(shortName(r))}</span>${badges}</div>
+      <div class="top"><span class="rank">${i + 1}</span>${srcChip(r.source)}<span class="name" title="${esc(r.file || '')}">${esc(shortName(r))}</span>${badges}<span class="rowacts">${resultActs()}</span></div>
       <div class="sub"><span>${fmtF(r.start)}–${fmtF(r.end)}</span><span>${(r.end_sec - r.start_sec).toFixed(2)}s</span><span title="スコア（小さいほど似ている）">${r.score.toFixed(3)}</span>${r.effector ? `<span>${esc(r.effector)}</span>` : ''}${r.pose_frames ? `<span title="ポーズのフレーム">${icon('pin')}${r.pose_frames.map(fmtF).join(' · ')}</span>` : ''}</div>
       <div class="bar"><div style="width:${w}%"></div></div></li>`;
   }).join('');
@@ -945,7 +1186,7 @@ function renderTiles() {
   if (!on) return;
   const q = S.query, mir = $('optMirror').checked;
   $('tiles').innerHTML = S.results.map((r, i) => `<div class="tile ${i === S.selResult ? 'sel' : ''}" data-i="${i}" title="${esc(r.clip)} ${fmtF(r.start)}–${fmtF(r.end)}">
-    <canvas></canvas><div class="cap"><div class="top"><span class="rank">${i + 1}</span>${srcChip(r.source)}<span class="name">${esc(shortName(r))}</span></div>
+    <canvas></canvas><div class="cap"><div class="top"><span class="rank">${i + 1}</span>${srcChip(r.source)}<span class="name">${q.mode === 'dupes' ? `${esc(shortName(r.q))} ↔ ` : ''}${esc(shortName(r))}</span><span class="rowacts">${resultActs()}</span></div>
     <div class="sub"><span>${(r.end_sec - r.start_sec).toFixed(2)}s</span>${r.score != null ? `<span title="スコア（小さいほど似ている）">${r.score.toFixed(3)}</span>` : ''}${r.mirrored ? '<span>反転</span>' : ''}${q.mode !== 'trajectory' && q.mode !== 'filter' && !r.same_skeleton ? '<span>別骨格</span>' : ''}</div></div></div>`).join('');
   tileState.obs = new IntersectionObserver((ents) => ents.forEach((en) => {
     if (!en.isIntersecting) return;
@@ -973,6 +1214,7 @@ function animTile(now) {
   requestAnimationFrame(animTile);
 }
 $('tiles').addEventListener('click', (e) => {
+  if (resultAct(e)) return;
   const el = e.target.closest('.tile'); if (!el) return;
   $('optTiles').checked = false;
   guard(async () => { renderTiles(); await openResult(+el.dataset.i); });
@@ -1034,7 +1276,18 @@ $('skels').addEventListener('click', (e) => {
 });
 window.addEventListener('resize', () => tileState.list.forEach((tl) => tl && drawTile(tl)));
 
-$('resultList').addEventListener('click', (e) => { const li = e.target.closest('li[data-i]'); if (li) guard(() => openResult(+li.dataset.i)); });
+// 結果の行・タイルのボタン（これに似たもの）
+const resultActs = () => `<button class="icon-btn xs" data-act="similar" title="これに似たものを探す（この区間をクエリに）">${icon('search')}</button>` +
+  `<button class="icon-btn xs" data-act="collect" title="コレクション「${esc(CL.sel)}」に足す">${icon('star')}</button>`;
+function resultAct(e) {
+  const b = e.target.closest('[data-act]'); if (!b) return false;
+  e.stopPropagation();
+  const i = +b.closest('[data-i]').dataset.i;
+  if (b.dataset.act === 'similar') guard(() => searchFromResult(i));
+  if (b.dataset.act === 'collect') { const r = S.results[i]; guard(() => addToCollection(r.clip, r.start, r.end)); }
+  return true;
+}
+$('resultList').addEventListener('click', (e) => { if (resultAct(e)) return; const li = e.target.closest('li[data-i]'); if (li) guard(() => openResult(+li.dataset.i)); });
 $('resultList').addEventListener('dblclick', (e) => {
   const li = e.target.closest('li[data-i]'); if (!li) return;
   const r = S.results[+li.dataset.i];
@@ -1153,6 +1406,7 @@ function renderJob(j) {
     renderJob(nj);
     if (!nj.running) {
       await refreshState(); await loadTags();
+      if (nj.kind === '重複の検出' && !nj.error) return showDupes();
       toast(nj.error ? `${nj.kind}に失敗しました: ${nj.error}` : `${nj.kind}が終わりました`, !!nj.error);
     }
   }), 700);
@@ -1225,9 +1479,10 @@ $('dlgPath').addEventListener('keydown', (e) => { if (e.key === 'Enter') guard((
 $('dlgCancel').onclick = () => $('dlg').classList.add('hidden');
 // 開いているインデックスが変わったら、表示をはじめに戻す（クリップの名前が変わることがあるため）
 async function afterIndexChange() {
-  S.motions.clear(); PV.clear(); S.results = []; S.query = null; S.selResult = -1; renderTiles(); showSkels(false);
+  S.motions.clear(); PV.clear(); S.results = []; S.query = null; S.selResult = -1; renderTiles(); showSkels(false); closeReview();
   leaveDoll(); clearActors(); S.cur = null; $('vpEmpty').classList.remove('hidden'); $('vpTitle').textContent = '';
   await refreshState(); renderResults(); renderTags(); drawTimeline();
+  await loadCollections();
 }
 async function openIndex(path) {
   await api('open', { index_dir: path });
@@ -1387,6 +1642,7 @@ window.addEventListener('keydown', (e) => {
   if (tag === 'INPUT' && e.target.type !== 'checkbox' && e.target.type !== 'radio' || tag === 'SELECT' || tag === 'TEXTAREA') return;
   if (e.key === 'Escape') {
     if (!$('dlg').classList.contains('hidden')) $('dlg').classList.add('hidden');
+    else if (!$('review').classList.contains('hidden')) closeReview();
     else if (!$('skels').classList.contains('hidden')) showSkels(false);
     else if (!$('tiles').classList.contains('hidden')) { $('optTiles').checked = false; renderTiles(); }
     else if (!$('help').classList.contains('hidden')) $('help').classList.add('hidden');
@@ -1404,6 +1660,7 @@ window.addEventListener('keydown', (e) => {
   else if (k === 'i') setRange([curFrame(), S.range ? S.range[1] : S.cur.src[S.cur.T - 1]]);
   else if (k === 'o') setRange([S.range ? S.range[0] : S.cur.src[0], curFrame()]);
   else if (k === 'p') addPin();
+  else if (k === 'b') $('btnColAdd').click();
 });
 window.addEventListener('keydown', (e) => {
   const tag = e.target.tagName;
@@ -1513,8 +1770,9 @@ function renderDollSources() {
   if (v) sel.value = v;
 }
 // 人形のポーズの並び → Actor に渡す「動き」の形（live なら 1 姿勢を S.doll.pos のまま参照）
-function dollMotion(list, live = false) {
-  const d = S.doll, J = d.joints.length, T = list.length;
+function dollMotion(list, live = false) { return motionFromDoll(S.doll, list, live); }
+function motionFromDoll(d, list, live = false) {
+  const J = d.joints.length, T = list.length;
   const pos = live && T === 1 ? list[0] : new Float32Array(T * J * 3);
   if (!(live && T === 1)) list.forEach((p, t) => pos.set(p, t * J * 3));
   const fwd = new Float32Array(T * 2); for (let t = 0; t < T; t++) fwd[t * 2 + 1] = 1;
@@ -1826,6 +2084,8 @@ guard(async () => {
   renderDollSources();
   updateModeUI();
   renderPins();
+  loadSearches();
+  loadCollections();
   if (!S.state.has_index) toast('［インデックスを開く…］か［作成・更新…］から始めてください', false, 6000);
 });
 requestAnimationFrame(tick);
