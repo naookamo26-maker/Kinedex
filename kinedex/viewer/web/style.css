@@ -10,6 +10,7 @@
   /* 分布マップの点の色（区別する色 8 つ・それ以外・長さの濃淡） */
   --map-1: #338ced; --map-2: #e76624; --map-3: #00a888; --map-4: #d28e05; --map-5: #e24d8b; --map-6: #0aac23; --map-7: #9887ef; --map-8: #eb6263;
   --map-other: #6b737d; --map-dim: #3a4049; --map-seq-lo: #1b3f6e; --map-seq-hi: #9dc8f7;
+  --part-pose: #5b9bff; --part-velocity: #e5884a; --part-root: #4fc29a; --part-contact: #c58be8;
   --danger: #ff8a80; --ok: #5fd08f; --warn: #f0b356;
   --radius: 10px; --radius-sm: 6px;
   --shadow: 0 12px 32px rgba(0, 0, 0, .55), 0 2px 6px rgba(0, 0, 0, .4);
@@ -179,6 +180,7 @@ input[type=radio] { accent-color: var(--accent); }
 /* セグメント（ラジオボタンを隠す） */
 .seg4, .seg2 { display: grid; gap: 2px; padding: 3px; background: var(--field); border: 1px solid var(--border); border-radius: 10px; margin-bottom: 8px; }
 .seg4 { grid-template-columns: repeat(4, 1fr); }
+.seg4.seg5 { grid-template-columns: repeat(5, 1fr); }
 .seg2 { grid-template-columns: repeat(2, 1fr); margin-bottom: 6px; }
 .seg4 label, .seg2 label { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 5px 2px; border-radius: 7px; cursor: pointer; color: var(--text-muted); font-size: 11px; user-select: none; }
 .seg2 label { flex-direction: row; justify-content: center; padding: 3px 2px; }
@@ -335,3 +337,10 @@ table.keys td { padding: 5px 0; }
 #mapLegend .ramp { height: 8px; width: 140px; border-radius: 4px; background: linear-gradient(90deg, var(--map-seq-lo), var(--map-seq-hi)); margin: 3px 0; }
 #mapHover { position: absolute; width: 180px; pointer-events: none; z-index: 2; box-shadow: var(--shadow); }
 #mapHover canvas { aspect-ratio: 1 / 1; }
+
+/* 接続の候補: 項目ごとの内訳の帯 */
+.tbar { display: flex; height: 4px; margin-top: 3px; border-radius: 2px; overflow: hidden; background: var(--field); }
+.tbar .tp-pose { background: var(--part-pose); }
+.tbar .tp-velocity { background: var(--part-velocity); }
+.tbar .tp-root { background: var(--part-root); }
+.tbar .tp-contact { background: var(--part-contact); }

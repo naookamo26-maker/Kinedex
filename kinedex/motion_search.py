@@ -34,7 +34,7 @@ AI にデータを渡さず、手作りの特徴量と近傍検索・DTW・DP �
 ■ 「似ている」の定義（骨格をまたぐ共通の特徴量）
   骨の名前には頼らず、骨の木の形と位置から次を自動で決める。
   - 末端（エフェクター）: 「小さくまとまった枝」の根元（手首・足首・頭・尾の先など）。指や顔の骨はまとめて1つの末端になる。
-  - ハブ: すべての末端への骨の道のりの合計が最小の骨（腰〜胸のあたり）。体の中心として使う。
+  - ハブ: すべての末端への骨の道のりの合計が最小の骨（腰〜胸のあたり。同じ合計の骨が並ぶときは根元に近いほう）。体の中心として使う。
   - 体格 L: ハブから脚の先までの骨の道のりの中央値（脚 = 最初の姿勢で体の下のほうにある末端。脚が無ければ全末端の中央値）。
     速さ・高さはすべて L で割る（体の大きさをそろえる。腕・首・耳の数で物差しが変わらないよう、脚を基準にする）。
   - 左右: 名前（_L/_R など）→ 無ければ「同じ形の枝の組」から推定。左右の組から正面方向を毎フレーム求める。
@@ -94,7 +94,7 @@ except ImportError:
         import fbx_reader
 
 INDEX_VERSION = 2          # 2: 特徴量を features.npz の 1 ファイルにまとめる（1: clips/*.npz も読める）
-FEATURE_VERSION = 3
+FEATURE_VERSION = 4          # 4: ハブの選び方（道のりの合計が同じ骨は根元に近いほう）
 SAMPLE_FPS = 30.0
 PREVIEW_TOL = 0.02         # プレビューの骨の位置を間引くときの許す誤差（×L）。速い動きほどキーが多く残る
 BUILD_SAVE_SEC = 30.0
@@ -329,7 +329,11 @@ class Body(object):
     def _hub(self, effs):
         inside = set(m for e in effs for m in self.desc[e])
         cand = [k for k in self.keys if k not in inside] or [self.keys[0]]
-        best = min(cand, key=lambda k: (sum(self.pathdist(k, e) for e in effs), k))
+        # 道のりの合計が同じ骨（脚 2 本・腕 2 本だけの骨格では、背骨の上の骨がみな同じ）が並ぶときは、根元に近い骨にする。
+        # 位置の丸めの差で選ばれる骨が変わらないよう、少しの差は同じとみなす
+        tot = {k: sum(self.pathdist(k, e) for e in effs) for k in cand}
+        m = min(tot.values())
+        best = min((k for k in cand if tot[k] <= m + 1e-4 * self.size), key=lambda k: (len(self.anc[k]), k))
         L = float(np.median([self.pathdist(best, e) for e in effs])) if effs else self.size
         return best, max(L, 1e-6)
 

@@ -20,6 +20,7 @@
     <symbol id="i-pause" viewBox="0 0 24 24"><path d="M7 4v16M17 4v16"/></symbol>
     <symbol id="i-prev" viewBox="0 0 24 24"><path d="M18 5l-9 7 9 7zM6 5v14"/></symbol>
     <symbol id="i-next" viewBox="0 0 24 24"><path d="M6 5l9 7-9 7zM18 5v14"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M3 17c3 0 4-10 8-10M13 17c4 0 5-10 8-10M9 12h6"/></symbol>
     <symbol id="i-first" viewBox="0 0 24 24"><path d="M5 5v14M19 5l-7 7 7 7M12 5l-7 7 7 7"/></symbol>
     <symbol id="i-last" viewBox="0 0 24 24"><path d="M19 5v14M5 5l7 7-7 7M12 5l7 7-7 7"/></symbol>
     <symbol id="i-loop" viewBox="0 0 24 24"><path d="M17 2l3 3-3 3M4 11V9a4 4 0 014-4h12M7 22l-3-3 3-3M20 13v2a4 4 0 01-4 4H4"/></symbol>
@@ -185,10 +186,11 @@
     </nav>
 
     <div class="tab active" id="tab-search">
-      <div class="seg4" role="radiogroup">
+      <div class="seg4 seg5" role="radiogroup">
         <label title="範囲を選んで、似た動きを探す"><input type="radio" name="mode" value="similar" checked><svg class="i"><use href="#i-range"/></svg><span>似た動き</span></label>
         <label title="ポーズを順番どおりに満たす動きを探す"><input type="radio" name="mode" value="poses"><svg class="i"><use href="#i-poses"/></svg><span>ポーズ</span></label>
         <label title="手先・足先などの通り道を描いて探す"><input type="radio" name="mode" value="trajectory"><svg class="i"><use href="#i-curve"/></svg><span>軌跡</span></label>
+        <label title="開いているクリップの末尾（冒頭）に自然につながるクリップを探す"><input type="radio" name="mode" value="transition"><svg class="i"><use href="#i-link"/></svg><span>接続</span></label>
         <label title="タグと数値の条件だけで探す"><input type="radio" name="mode" value="filter"><svg class="i"><use href="#i-filter"/></svg><span>条件</span></label>
       </div>
 
@@ -213,6 +215,26 @@
         <div class="field" id="velWRow" title="速さをどれだけ比べるか（0 で形だけ）">
           <span class="fl">速さの重み</span><input id="velW" type="number" step="0.1" value="0.3" min="0">
         </div>
+      </section>
+
+      <section class="card" id="transBox">
+        <div class="seg2" role="radiogroup">
+          <label title="このクリップの末尾 → 候補の冒頭"><input type="radio" name="transDir" value="next" checked><span>後につなぐ</span></label>
+          <label title="候補の末尾 → このクリップの冒頭"><input type="radio" name="transDir" value="prev"><span>前につなぐ</span></label>
+        </div>
+        <div class="field" title="つないだプレビューで、つなぎ目の前後をどれだけ再生するか"><span class="fl">再生</span>
+          <input id="transLead" type="number" step="0.5" value="2" min="0.5"><span class="unit">秒前から</span>
+        </div>
+        <div class="field" title="つなぎ目の段差を、つないだ後のこの時間で少しずつ消す（プレビューだけ。順位には使いません）"><span class="fl">ブレンド</span>
+          <select id="transBlend" class="grow">
+            <option value="0">なし（そのまま）</option><option value="0.1">0.1 秒</option><option value="0.2" selected>0.2 秒</option><option value="0.4">0.4 秒</option><option value="0.8">0.8 秒</option>
+          </select>
+        </div>
+        <label class="switch" title="つなぐ先の位置と向きを、つなぐ元の端にそろえる"><input type="checkbox" id="transAlign" checked>位置と向きをそろえる</label>
+        <details>
+          <summary><svg class="i"><use href="#i-sliders"/></svg>重み</summary>
+          <div id="transWeights"></div>
+        </details>
       </section>
 
       <section class="card" id="dollBox">
@@ -405,6 +427,7 @@
       <tr><th>人形</th><td>末端・関節をドラッグ ・ 白い球（ハブ）で全体 ・ Enter ポーズに足す ・ Ctrl+Z 戻す</td></tr>
       <tr><th>軌跡</th><td>［描く］で人形の前をドラッグ（描いた順が時間の順）。結果では描いた線＝紫、実際の通り道＝橙</td></tr>
       <tr><th>色</th><td><span class="sw" style="background:#4aa3ff"></span>左 <span class="sw" style="background:#ff5a5a"></span>右 <span class="sw" style="background:#ffd24a"></span>中央 <span class="sw" style="background:#fff"></span>ハブ ・ クエリ<span class="sw" style="background:#7fc0ff"></span> 結果<span class="sw" style="background:#ffb366"></span> ・ タグ 人<span class="sw" style="background:#49b36b"></span> 自動<span class="sw" style="background:#6f6f6f"></span> 提案<span class="sw" style="background:#9168cc"></span></td></tr>
+      <tr><th>接続</th><td>［検索］の［接続］で、開いているクリップの末尾（［前につなぐ］なら冒頭）に自然につながるクリップを探します。順位は姿勢・速さ（末端の動きの向き）・移動（進む速さ・旋回・加速）・接地の差の合計で、つなぎ目の補正をしない相性で決めます。結果をクリックすると、同じ骨格ならつないで再生し（つなぎ目の前後を色分け。タイムラインの帯がブレンドの区間）、違う骨格なら並べて再生します。ブレンドと位置合わせはプレビューだけの補正で、元のクリップは変えません。</td></tr>
       <tr><th>箱</th><td>結果の ☆ か B キーで、クリップの区間をコレクション（箱）に入れます。インデックスのフォルダに保存するので、フォルダごと共有できます。</td></tr>
       <tr><th>続ける</th><td>結果の虫めがねで、その区間に似たものを続けて探します。［検索］の「履歴・保存した検索」で前の検索をもう一度（＋で保存）。</td></tr>
       <tr><th>整理</th><td>［タグ］の［提案をまとめて確認］で提案をタイルで並べて採用・却下します。左の一覧の重ねた四角のアイコンで、ほぼ同じ動きのクリップの組を探します（絞り込んでいればその中から）。</td></tr>

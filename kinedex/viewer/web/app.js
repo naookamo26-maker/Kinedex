@@ -65,6 +65,7 @@ const S = {
   traj: { points: [] },   // 描いた軌跡（ビューアの座標）
   drawMode: false,
   statCache: null,
+  joined: null,           // つないだプレビュー {seam: つなぎ目（元の最後のフレーム）, blend: [開始, 終了]}
 };
 
 function decodeMotion(m) {
@@ -278,6 +279,7 @@ class Actor {
 let actors = { main: null, q: null };
 function clearActors() {
   for (const k of Object.keys(actors)) { actors[k]?.dispose(); actors[k] = null; }
+  S.joined = null;
 }
 
 // クエリのフレーム（結果のフレームから、アンカーで区分線形に写す）
@@ -309,6 +311,7 @@ function layoutActors() {
     addTrajOverlay(actors.main, r);
   } else {
     actors.main.place(0, false, 0, false);
+    actors.a?.place(0, false, 0, false);
   }
   const rg = S.range || [S.cur.src[0], S.cur.src[S.cur.T - 1]];
   actors.main.setHighlight(srcToIdx(S.cur, rg[0]), S.range ? srcToIdx(S.cur, rg[1]) : -1);
@@ -318,6 +321,11 @@ function layoutActors() {
 function applyFrame() {
   if (!actors.main) return;
   actors.main.setFrame(S.t);
+  if (S.joined && actors.a) {          // つないだプレビュー: つなぎ目までは元（青）、後は先（橙）
+    const inA = S.t < S.joined.seam + 0.5;
+    actors.a.setFrame(S.t);
+    actors.a.outer.visible = inA; actors.main.outer.visible = !inA;
+  }
   if (S.compare && actors.q) actors.q.setFrame(srcToIdx(S.compare.qm, mapToQuery(idxToSrc(S.cur, S.t))));
   updateFrameUI();
 }
@@ -603,6 +611,7 @@ async function openResult(i) {
     await openClip(r.clip, { keepResult: true, range: q.mode === 'collection' ? [r.start, r.end] : undefined });
     return;
   }
+  if (q.mode === 'transition') return openTransition(i);
   const traj = q.mode === 'trajectory';
   const [rm, qm] = await Promise.all([getMotion(r.clip), traj ? null : q.motion || getMotion(q.clip)]);
   leaveDoll();
@@ -634,6 +643,104 @@ async function openResult(i) {
   setPlaying(true);
   await loadTags();
   renderInfo();
+}
+
+// 接続の候補を開く: 同じ骨格ならつないだ動きを作って再生、違う骨格なら並べて再生
+async function openTransition(i) {
+  const r = S.results[i], q = S.query;
+  const [qm, rm] = await Promise.all([getMotion(q.clip), getMotion(r.clip)]);
+  const next = q.direction === 'next';
+  const [A, ai, B, bi] = next ? [qm, r.query_frame, rm, r.frame] : [rm, r.frame, qm, r.query_frame];
+  leaveDoll();
+  clearActors();
+  S.selResult = i;
+  $('vpEmpty').classList.add('hidden');
+  $('btnEndCompare').classList.add('hidden');
+  const head = `<span class="q">${esc(clipLabel(A.name))}（末尾 ${fmtF(A.src[Math.min(ai, A.T - 1)])}）</span> → <span class="r">${esc(clipLabel(B.name))}（冒頭 ${fmtF(B.src[Math.min(bi, B.T - 1)])}）</span>`;
+  if (!sameRig(A, B)) {       // 骨格が違う: 元を末尾で止め、先を冒頭から並べて再生
+    const ri = Math.round(srcToIdx(rm, r.src_frame)), n2 = Math.round(2 * rm.fps);
+    S.cur = rm; S.range = next ? [r.src_frame, rm.src[Math.min(rm.T - 1, ri + n2)]] : [rm.src[Math.max(0, ri - n2)], r.src_frame];
+    S.compare = { qm, anchors: [[r.src_frame, r.query_src_frame]] };
+    actors.q = new Actor(qm, 'q');
+    actors.main = new Actor(rm, 'r');
+    S.t = srcToIdx(rm, S.range[0]);
+    $('vpTitle').innerHTML = head + '<br><span class="muted">骨格が違うので並べて再生します</span>';
+  } else {
+    const lead = Math.max(0.5, +$('transLead').value || 2), blend = +$('transBlend').value;
+    const m = joinMotions(A, ai, B, bi, { lead, blend, align: $('transAlign').checked });
+    S.cur = m; S.range = m.blend; S.compare = null;
+    actors.main = new Actor(m, 'r');
+    actors.a = new Actor(m, 'q'); actors.a.noTrail = true;
+    S.joined = { seam: m.seam };
+    S.t = Math.max(0, m.seam - Math.round(lead * m.fps));
+    $('vpTitle').innerHTML = head + `<br><span class="muted">つないだプレビュー（${blend ? `ブレンド ${blend} 秒` : 'ブレンドなし'}${$('transAlign').checked ? '・位置と向きをそろえる' : ''}）</span>`;
+  }
+  if (S.pinsClip !== S.cur.name) { S.pins = []; S.pinsClip = S.cur.name; }
+  layoutActors(); frameActors(true);
+  onRangeChanged(true);
+  renderClipList(); renderResults(); renderPins();
+  setPlaying(true);
+  await loadTags();
+  renderInfo();
+}
+function sameRig(A, B) {
+  return A.J === B.J && A.parents.every((p, j) => p === B.parents[j]) && A.hub === B.hub;
+}
+// A のフレーム ai（末尾）の次に B のフレーム bi（冒頭）が来るようにつなぐ（つなぎ目の前後 lead 秒）。
+// align: B の位置と向きを、A の端から 1 フレーム進んだところにそろえる。blend: つなぎ目の段差（ハブに対する骨の位置の差）を
+// つないだ後の blend 秒で少しずつ消す。元のクリップは変えない（プレビューだけ）
+function joinMotions(A, ai, B, bi, { lead = 2, blend = 0.2, align = true } = {}) {
+  const J = A.J, fps = A.fps;
+  ai = Math.max(0, Math.min(A.T - 1, Math.round(ai))); bi = Math.max(0, Math.min(B.T - 1, Math.round(bi)));
+  const a0 = Math.max(0, ai - Math.round(lead * fps)), b1 = Math.min(B.T - 1, bi + Math.round(lead * fps));
+  const na = ai - a0 + 1, nb = b1 - bi + 1, T = na + nb;
+  const pos = new Float32Array(T * J * 3), fwd = new Float32Array(T * 2);
+  pos.set(A.pos.subarray(a0 * J * 3, (ai + 1) * J * 3));
+  fwd.set(A.fwd.subarray(a0 * 2, (ai + 1) * 2));
+  const hubA = (t) => [A.pos[(t * J + A.hub) * 3], A.pos[(t * J + A.hub) * 3 + 2]];
+  let rot = 0, tx = 0, tz = 0;
+  if (align) {
+    const [ax, az] = hubA(ai), [px, pz] = hubA(Math.max(0, ai - 1));
+    const hA = Math.atan2(A.fwd[ai * 2], A.fwd[ai * 2 + 1]), hB = Math.atan2(B.fwd[bi * 2], B.fwd[bi * 2 + 1]);
+    rot = hA - hB;
+    const o = (bi * J + B.hub) * 3, c = Math.cos(rot), s = Math.sin(rot);
+    const bx = B.pos[o], bz = B.pos[o + 2];
+    tx = 2 * ax - px - (c * bx + s * bz); tz = 2 * az - pz - (-s * bx + c * bz);
+  }
+  const c = Math.cos(rot), s = Math.sin(rot);
+  for (let k = 0; k < nb; k++) {
+    const src = (bi + k) * J * 3, dst = (na + k) * J * 3;
+    for (let j = 0; j < J; j++) {
+      const x = B.pos[src + j * 3], y = B.pos[src + j * 3 + 1], z = B.pos[src + j * 3 + 2];
+      pos[dst + j * 3] = c * x + s * z + tx; pos[dst + j * 3 + 1] = y; pos[dst + j * 3 + 2] = -s * x + c * z + tz;
+    }
+    const fx = B.fwd[(bi + k) * 2], fz = B.fwd[(bi + k) * 2 + 1];
+    fwd[(na + k) * 2] = c * fx + s * fz; fwd[(na + k) * 2 + 1] = -s * fx + c * fz;
+  }
+  // ブレンド: A の端を 1 フレーム先へ延ばした姿勢（ハブに対する位置）と、B の冒頭の差を、だんだん小さくして足す
+  const nbl = Math.min(nb, Math.round(blend * fps));
+  if (nbl > 0) {
+    const rel = (P, t, j, a) => P[(t * J + j) * 3 + a] - P[(t * J + A.hub) * 3 + a];
+    const d = new Float32Array(J * 3);
+    for (let j = 0; j < J; j++) for (let a = 0; a < 3; a++) {
+      const ta = na - 1, tp = Math.max(0, na - 2);
+      d[j * 3 + a] = 2 * rel(pos, ta, j, a) - rel(pos, tp, j, a) - rel(pos, na, j, a);
+    }
+    for (let k = 0; k < nbl; k++) {
+      const u = (k + 1) / (nbl + 1), w = 1 - u * u * (3 - 2 * u);     // なめらかに 1 → 0
+      const dst = (na + k) * J * 3;
+      for (let i = 0; i < J * 3; i++) pos[dst + i] += d[i] * w;
+    }
+  }
+  const E = A.E, contacts = new Uint8Array(T * E);
+  contacts.set(A.contacts.subarray(a0 * E, (ai + 1) * E));
+  if (B.E === E && B.effectors.every((e, k) => e.joint === A.effectors[k].joint)) contacts.set(B.contacts.subarray(bi * E, (b1 + 1) * E), na * E);
+  const src = Array.from({ length: T }, (_, t) => t);
+  return {
+    ...A, name: `接続: ${clipLabel(A.name)} → ${clipLabel(B.name)}`, joined: true, file: '', take: '', stats: null, describe: '',
+    T, frames: T, pos, fwd, contacts, src, src_frames: src, src_fps: fps, seam: na - 1,
+    blend: [na - 1, na - 1 + Math.max(1, nbl)],
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -742,6 +849,21 @@ function renderWeights() {
   $('weights').querySelectorAll('input').forEach((i) => i.addEventListener('input', () => { i.nextElementSibling.textContent = (+i.value).toFixed(1); }));
   $('btnResetW').onclick = () => $('weights').querySelectorAll('input').forEach((i) => { i.value = 1; i.nextElementSibling.textContent = '1.0'; });
 }
+// 接続の検索の重み（姿勢・速さ・移動・接地）
+function renderTransWeights() {
+  const parts = S.state?.transition_parts || [];
+  $('transWeights').innerHTML = parts.map((p) => `<div class="w"><span>${esc(p.label)}</span><input type="range" min="0" max="3" step="0.05" value="${p.weight}" data-k="${esc(p.key)}" data-d="${p.weight}"><span>${(+p.weight).toFixed(2)}</span></div>`).join('') +
+    '<div class="row end"><button id="btnResetTW">戻す</button></div>';
+  $('transWeights').querySelectorAll('input').forEach((i) => i.addEventListener('input', () => { i.nextElementSibling.textContent = (+i.value).toFixed(2); }));
+  $('btnResetTW').onclick = () => $('transWeights').querySelectorAll('input').forEach((i) => { i.value = i.dataset.d; i.nextElementSibling.textContent = (+i.dataset.d).toFixed(2); });
+}
+function transWeights() {
+  const w = {};
+  $('transWeights').querySelectorAll('input').forEach((i) => { w[i.dataset.k] = +i.value; });
+  return w;
+}
+const transDir = () => document.querySelector('input[name=transDir]:checked').value;
+document.querySelectorAll('input[name=transDir]').forEach((r) => r.addEventListener('change', () => renderQueryDesc()));
 function weights() {
   const w = {};
   $('weights').querySelectorAll('input').forEach((i) => { w[i.dataset.g] = +i.value; });
@@ -750,6 +872,11 @@ function weights() {
 function renderQueryDesc() {
   const d = $('queryDesc');
   if (mode() === 'filter') { d.innerHTML = `${icon('filter')} 下の条件で一覧`; return; }
+  if (mode() === 'transition') {
+    if (!S.cur || S.cur.joined) { d.innerHTML = '<span class="muted">クリップを開いてください</span>'; return; }
+    d.innerHTML = `<span class="q">${esc(S.cur.name)}</span> ・ ${transDir() === 'next' ? '末尾 → 候補の冒頭' : '候補の末尾 → 冒頭'}`;
+    return;
+  }
   if (!S.cur) { d.innerHTML = '<span class="muted">クリップを選んで範囲をドラッグ</span>'; return; }
   if (mode() === 'poses') {
     const n = S.pinsClip === S.cur.name ? S.pins.length : 0;
@@ -793,9 +920,15 @@ function searchCommon() {
 const clipLabel = (name) => { const c = S.clipsByName.get(name); return c ? shortName(c) : String(name).replace(/^外部:/, ''); };
 function buildSearchSpec() {
   const md = mode(), src = poseSrc();
-  const needClip = md === 'similar' || (md === 'poses' && src === 'clip');
+  const needClip = md === 'similar' || md === 'transition' || (md === 'poses' && src === 'clip');
   if (needClip && !S.cur) throw new Error('クリップを選んでください');
+  if (needClip && S.cur.joined) throw new Error('つないだプレビューではなく、クリップを開いてください');
   const common = searchCommon();
+  if (md === 'transition') {
+    const dir = transDir();
+    return { route: 'search/transition', body: { ...common, direction: dir, weights: transWeights() },
+      q: { mode: 'transition', clip: S.cur.name, direction: dir }, label: `接続: ${clipLabel(S.cur.name)} の${dir === 'next' ? '後' : '前'}` };
+  }
   if (md === 'filter') {
     const f = getFilter(true);
     return { route: 'search/filter', body: { filter: f, sources: common.sources }, q: { mode: 'filter', desc: filterDesc(f) }, label: `条件: ${filterDesc(f)}` };
@@ -981,7 +1114,7 @@ $('colList').addEventListener('click', (e) => {
   guard(() => openClip(x.clip, { range: [x.start, x.end] }));
 });
 $('btnColAdd').onclick = () => guard(async () => {
-  if (!S.cur || S.cur.name.startsWith('外部:')) throw new Error('インデックスのクリップを開いてください');
+  if (!S.cur || S.cur.joined || S.cur.name.startsWith('外部:')) throw new Error('インデックスのクリップを開いてください');
   const rg = S.range || [S.cur.src[0], S.cur.src[S.cur.T - 1]];
   await addToCollection(S.cur.name, rg[0], rg[1]);
 });
@@ -1085,6 +1218,23 @@ function renderResults() {
         <div class="top"><span class="rank">↔</span>${srcChip(r.source)}<span class="name" title="${esc(r.file || '')}">${esc(shortName(r))}</span>${badges}<span class="rowacts">${resultActs()}</span></div>
         <div class="sub"><span>${(r.end_sec - r.start_sec).toFixed(2)}s</span><span title="${SCORE_TIP}">${r.score.toFixed(3)}</span></div></li>`;
     }).join('') || '<li class="muted">重複は見つかりませんでした</li>';
+    return;
+  }
+  if (q.mode === 'transition') {
+    $('resultHead').innerHTML = `${icon('link')} <span style="color:var(--q)">${esc(clipLabel(q.clip))}</span> の${q.direction === 'next' ? '後' : '前'}につながる候補`;
+    $('resultHead').title = '接続コストは小さいほどつながりやすい順です（確率ではなく、同じ検索の結果どうしでだけ比べられます）。帯は項目ごとの内訳（重みを掛けた値）。クリックでつないで再生します。';
+    const parts = S.state?.transition_parts || [];
+    const hi = Math.max(...S.results.map((r) => r.cost), 1e-9);
+    $('resultList').innerHTML = S.results.map((r, i) => {
+      const badges = [r.self ? '<span class="chip" title="自分自身（ループのつながり）">自分</span>' : '', r.same_skeleton ? '' : '<span class="chip" title="骨格の違うキャラクター（つないだ再生はできず、並べて再生します）">別骨格</span>'].join('');
+      const tip = parts.map((p) => `${p.label} ${r.parts[p.key].toFixed(2)}×${(r.weighted[p.key] / Math.max(r.parts[p.key], 1e-9)).toFixed(2)}`).join('\n');
+      const bar = parts.map((p) => `<div class="tp-${p.key}" style="width:${(100 * r.weighted[p.key] / hi).toFixed(1)}%"></div>`).join('');
+      const worst = parts.reduce((a, p) => (r.weighted[p.key] > r.weighted[a.key] ? p : a), parts[0] || { key: '' });
+      return `<li data-i="${i}" class="${i === S.selResult ? 'sel' : ''}">
+        <div class="top"><span class="rank">${i + 1}</span>${srcChip(r.source)}<span class="name" title="${esc(r.file || '')}">${esc(shortName(r))}</span>${badges}<span class="rowacts">${resultActs()}</span></div>
+        <div class="sub"><span title="${q.direction === 'next' ? 'つなぐ先の冒頭' : 'つなぐ元の末尾'}（止まった余白は読み飛ばす）">${q.direction === 'next' ? '冒頭' : '末尾'} ${fmtF(r.src_frame)}</span><span title="接続コスト（小さいほどつながりやすい）">${r.cost.toFixed(2)}</span>${worst?.label ? `<span title="一番大きな差">差: ${esc(worst.label)}</span>` : ''}</div>
+        <div class="tbar" title="${esc(tip)}">${bar}</div></li>`;
+    }).join('') || '<li class="muted">候補がありません</li>';
     return;
   }
   const qd = q.mode === 'trajectory' ? `描いた軌跡（${esc(q.partLabel)}）` : q.motion ? `人形のポーズ ${q.pins.length} 個`
@@ -1514,7 +1664,7 @@ $('btnEndCompare').onclick = () => guard(() => openClip(S.cur.name, { range: S.r
 //  右: タグ
 // ---------------------------------------------------------------------------
 async function loadTags() {
-  if (!S.cur || !S.state?.has_index) { S.tags = { user: [], auto: [], suggested: [] }; renderTags(); return; }
+  if (!S.cur || !S.state?.has_index || S.cur.joined) { S.tags = { user: [], auto: [], suggested: [] }; renderTags(); return; }
   S.tags = await api('tags?' + qs({ clip: S.cur.name }));
   renderTags();
 }
@@ -1533,6 +1683,7 @@ function renderTags() {
   const T = S.tags, box = $('clipTags');
   if (!S.cur) { box.innerHTML = ''; return; }
   if (S.cur.name.startsWith('外部:')) { box.innerHTML = '<div class="muted small center">インデックスの外のクリップにはタグを付けられません</div>'; return; }
+  if (S.cur.joined) { box.innerHTML = '<div class="muted small center">つないだプレビューにはタグを付けられません</div>'; drawTimeline(); return; }
   const grp = (title, lst, src, color) => lst.length ? `<div class="grp"><div class="grp-title"><span class="dot" style="background:${color}"></span>${title}<span class="badge" style="background:var(--surface);color:var(--text-muted)">${lst.length}</span></div>${lst.map((t) => tagRow(t, src)).join('')}</div>` : '';
   box.innerHTML = grp('人のタグ', T.user, 'user', 'var(--user)') + grp('提案', T.suggested, 'suggested', 'var(--sug)') + grp('自動', T.auto, 'auto', 'var(--auto)');
   drawTimeline();
@@ -1894,7 +2045,8 @@ const needsDoll = () => mode() === 'trajectory' || (mode() === 'poses' && poseSr
 function updateModeUI() {
   const md = mode(), src = poseSrc();
   const show = (id, on) => $(id).classList.toggle('hidden', !on);
-  show('queryBox', md === 'similar' || md === 'filter' || (md === 'poses' && src === 'clip'));
+  show('queryBox', md === 'similar' || md === 'filter' || md === 'transition' || (md === 'poses' && src === 'clip'));
+  show('transBox', md === 'transition');
   show('posesBox', md === 'poses');
   show('pinsPart', src === 'clip');
   show('dollPosesPart', src === 'doll');
@@ -1902,7 +2054,8 @@ function updateModeUI() {
   show('dollBox', needsDoll());
   show('trajBox', md === 'trajectory');
   show('optsBox', md !== 'filter');
-  show('weightsBox', md !== 'trajectory');
+  show('weightsBox', md !== 'trajectory' && md !== 'transition');
+  $('optSearchMirror').closest('.switch').classList.toggle('hidden', md === 'transition');
   $('optSkeleton').closest('.field').classList.toggle('hidden', md === 'trajectory');
   $('btnSearch').querySelector('span').textContent = md === 'filter' ? '一覧' : '検索';
   trajGroup.visible = md === 'trajectory' && S.view === 'doll';
@@ -2298,6 +2451,7 @@ updateCamera();
 guard(async () => {
   await refreshState();
   renderWeights();
+  renderTransWeights();
   renderStatRows();
   renderDollSources();
   updateModeUI();

@@ -220,6 +220,10 @@ def check_exe_build(base, work):
     if "name" not in up:
         sys.exit("exe でドロップした FBX を開けませんでした: %s" % up)
     gets.append("api/upload_fbx")
+    tr = api("search/transition", {"clip": clip, "top": 3})       # 接続候補（transition.py が exe に入っているか）
+    if not tr.get("results"):
+        sys.exit("exe で接続候補を検索できませんでした: %s" % tr)
+    gets.append("api/search/transition")
     api("dupes", {})
     for _ in range(120):
         job = api("job")

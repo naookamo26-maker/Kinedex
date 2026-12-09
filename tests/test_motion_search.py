@@ -14,6 +14,7 @@ sys.path.insert(0, HERE)
 import fbx_reader  # noqa: E402
 import motion_map as mm  # noqa: E402
 import motion_search as ms  # noqa: E402
+import transition as tr  # noqa: E402
 import synth  # noqa: E402
 
 FAILS = []
@@ -85,6 +86,61 @@ def test_body():
     c2 = ms.extract_clip(dict(sn, src_frames=np.arange(len(sn["P"])), src_fps=30.0, up=np.array([0, 1.0, 0]),
                               front=np.array([0, 0, 1.0])), "snake")
     check(len(c2.body.effectors) >= 1 and np.isfinite(c2.F).all(), "脚の無い骨格（ヘビ）でも特徴量を作れる")
+
+
+def _clip(sk, name, a=0, b=None):
+    P = sk["P"][a:b]
+    return ms.extract_clip(dict(sk, P=P, src_frames=np.arange(len(P), dtype=float), src_fps=30.0,
+                                up=np.array([0, 1.0, 0]), front=np.array([0, 0, 1.0])), name)
+
+
+def test_hub_tie():
+    print("[ハブの選び方]")
+    # 頭の無い骨格（脚 2・腕 2）では、背骨の上の骨の「末端までの道のりの合計」がみな同じ。最初の姿勢が違っても同じ骨を選ぶ
+    sk = synth.edit_skeleton(synth.biped_motion("walk", synth.BIPED_A), drop=("Neck", "Head", "HeadTop_End"))
+    hubs = set(_clip(sk, "w", a).body.hub for a in range(0, 100, 7))
+    check(hubs == {"Hips"}, "ハブはどの区間でも根元に近い骨（%s）" % sorted(hubs))
+
+
+def test_transition():
+    print("[接続候補]")
+    sk = synth.biped_motion("walk", synth.BIPED_A, dur=6.0)
+    idx = ms.MotionIndex(tempfile.mkdtemp(prefix="ms_tr_"), create=True)
+    cuts = [0, 50, 100, 181]
+    for i in range(3):
+        idx.add(_clip(sk, "walk_%d" % i, cuts[i], cuts[i + 1]))
+    rev = dict(sk, P=sk["P"][cuts[0]:cuts[1]][::-1].copy())
+    idx.add(_clip(rev, "walk_0_reversed"))          # 末尾の姿勢から始まるが、動きの向きが逆
+    for k in ("idle", "run", "jump", "wave", "punch"):
+        idx.add(_clip(synth.biped_motion(k, synth.BIPED_A), k))
+    res = tr.search_transitions(idx, "walk_0", top=5, exclude_self=True)
+    names = [r["clip"] for r in res]
+    print("   walk_0 の後: " + ", ".join("%s %.2f" % (r["clip"], r["cost"]) for r in res))
+    check(names[0] == "walk_1", "末尾の後に本来つながる区間が 1 位（%s）" % names[0])
+    check(names.index("walk_0_reversed") > 0, "姿勢が同じで動きが逆の区間は 1 位にならない")
+    rr = next(r for r in res if r["clip"] == "walk_0_reversed")
+    check(rr["parts"]["velocity"] > res[0]["parts"]["velocity"] * 1.5, "逆向きの区間は速さの差が大きい（%.2f と %.2f）"
+          % (rr["parts"]["velocity"], res[0]["parts"]["velocity"]))
+    check(set(res[0]["parts"]) == set(tr.PARTS) and abs(sum(res[0]["weighted"].values()) - res[0]["cost"]) < 1e-9,
+          "内訳（姿勢・速さ・移動・接地）の合計がコスト")
+    prev = tr.search_transitions(idx, "walk_2", direction="prev", top=3, exclude_self=True)
+    check(prev[0]["clip"] == "walk_1", "前につながる区間（%s）" % prev[0]["clip"])
+    loop = tr.search_transitions(idx, "walk_1", top=50)
+    check(any(r["self"] for r in loop), "自分自身（ループ）も候補に入る")
+    # 端の止まった余白（同じキーが続く）は読み飛ばす
+    P = np.concatenate([sk["P"][:50], np.repeat(sk["P"][49:50], 20, axis=0)])
+    held = _clip(dict(sk, P=P), "held")
+    e = tr.Edge(held, True, idx.stats())
+    check(e.trimmed[1] == 20 and e.frame == 49, "末尾の止まった 20 フレームを読み飛ばす（%s, 端 %d）" % (e.trimmed, e.frame))
+    r2 = tr.search_transitions(idx, held, top=1, exclude_self=True)
+    check(r2[0]["clip"] == "walk_1", "余白の付いたクリップからも本来の続きが 1 位（%s）" % r2[0]["clip"])
+    # 骨格の違うクリップ（四足）も、骨格をまたぐ特徴で比べる
+    idx.add(_clip(synth.quad_motion("walk"), "quad_walk"))
+    allr = tr.search_transitions(idx, "walk_0", top=0)
+    q = next(r for r in allr if r["clip"] == "quad_walk")
+    check(not q["same_skeleton"] and np.isfinite(q["cost"]), "骨格の違うクリップにもコストが付く")
+    other = tr.search_transitions(idx, "walk_0", top=0, same_skeleton=False)
+    check([r["clip"] for r in other] == ["quad_walk"], "違う骨格だけに絞れる")
 
 
 def test_real_world(root):
@@ -478,6 +534,8 @@ def main():
     try:
         test_reader(root)
         test_body()
+        test_hub_tie()
+        test_transition()
         test_real_world(root)
         test_flight()
         test_binary(root)

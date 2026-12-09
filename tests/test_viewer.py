@@ -135,6 +135,29 @@ class ViewerApiTest(unittest.TestCase):
                                          "weights": {"移動": 2.0}})
         self.assertTrue(all(not x["same_skeleton"] for x in r2["results"]))
 
+    def test_search_transition(self):
+        s = self.api("state")
+        self.assertEqual([p["key"] for p in s["transition_parts"]], ["pose", "velocity", "root", "contact"])
+        r = self.api("search/transition", {"clip": "heroA/walk.fbx", "top": 5})
+        self.assertEqual(len(r["results"]), 5)
+        x = r["results"][0]
+        self.assertEqual(set(x["parts"]), {"pose", "velocity", "root", "contact"})
+        self.assertAlmostEqual(sum(x["weighted"].values()), x["cost"], places=6)
+        self.assertEqual(x["score"], x["cost"])
+        costs = [y["cost"] for y in r["results"]]
+        self.assertEqual(costs, sorted(costs))
+        # 前につなぐ・違う骨格だけ・重みの変更・絞り込み
+        r = self.api("search/transition", {"clip": "heroA/walk.fbx", "direction": "prev", "skeleton": "other",
+                                           "weights": {"pose": 0, "velocity": 0, "root": 1, "contact": 0}})
+        self.assertTrue(r["results"])
+        self.assertTrue(all(not y["same_skeleton"] for y in r["results"]))
+        self.assertTrue(all(y["weighted"]["pose"] == 0 for y in r["results"]))
+        r = self.api("search/transition", {"clip": "heroA/walk.fbx", "filter": {"conds": {"duration": [100, None]}}},
+                     ok=False)
+        self.assertIn("error", r)
+        err = self.api("search/transition", {"clip": "heroA/walk.fbx", "direction": "up"}, ok=False)
+        self.assertIn("error", err)
+
     def test_search_poses(self):
         r = self.api("search/poses", {"clip": "heroA/jump.fbx", "frames": [10, 30], "top": 5})
         self.assertTrue(r["results"])
@@ -498,6 +521,10 @@ class WorkspaceApiTest(unittest.TestCase):
         self.assertEqual((hit["source"], hit["local"]), ("charB", "punch.fbx"))
         r = self.api("search/similar", {"clip": "charA/punch.fbx", "start": 20, "end": 60, "sources": ["charB"]})
         self.assertTrue(r["results"])
+        r = self.api("search/transition", {"clip": "charA/walk.fbx", "top": 50})
+        self.assertEqual({x["source"] for x in r["results"]}, {"charA", "charB"})
+        r = self.api("search/transition", {"clip": "charA/walk.fbx", "sources": ["charB"]})
+        self.assertEqual({x["source"] for x in r["results"]}, {"charB"})
         self.assertTrue(all(x["source"] == "charB" for x in r["results"]))
         r = self.api("search/poses", {"clip": "charA/jump.fbx", "frames": [10, 30], "top": 5, "sources": ["charA"]})
         self.assertTrue(all(x["source"] == "charA" for x in r["results"]))
