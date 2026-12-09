@@ -637,11 +637,37 @@ async function openResult(i) {
 // ---------------------------------------------------------------------------
 //  左: クリップ一覧
 // ---------------------------------------------------------------------------
+// インデックス（ワークスペースの一覧）のラベル → 色
+const wsEntries = () => S.state?.workspace?.entries || [];
+const isMulti = () => !!S.state?.workspace?.multi;
+function srcChip(label) {
+  if (!label || !isMulti()) return '';
+  const k = Math.max(0, wsEntries().findIndex((e) => e.label === label)) % 6 + 1;
+  return `<span class="chip src" style="--c:var(--src-${k})" title="インデックス: ${esc(label)}">${esc(label)}</span>`;
+}
+const shortName = (c) => (isMulti() && c.local ? c.local : c.clip ?? c.name);
+function renderIndexChip() {
+  const ws = S.state.workspace, on = wsEntries().filter((e) => e.enabled);
+  const bad = wsEntries().filter((e) => e.error || e.stale);
+  const chip = $('indexPath');
+  chip.textContent = ws.multi ? `${ws.name || 'ワークスペース'}（${on.length}）` : (S.state.index_dir || 'インデックスを開く');
+  chip.title = ws.multi ? on.map((e) => `${e.label}: ${e.path}`).join('\n') : (S.state.index_dir || '');
+  if (bad.length) chip.title += '\n⚠ 作り直しが必要なインデックスがあります';
+  chip.classList.toggle('warn', bad.length > 0);
+  // 対象・絞り込みのインデックス（複数のときだけ出す）
+  for (const [id, first] of [['filterSrc', 'すべてのインデックス'], ['optSources', 'すべてのインデックス']]) {
+    const sel = $(id), v = sel.value;
+    sel.innerHTML = `<option value="">${first}</option>` + on.map((e) => `<option>${esc(e.label)}</option>`).join('');
+    sel.value = on.some((e) => e.label === v) ? v : '';
+  }
+  $('filterSrc').classList.toggle('hidden', !ws.multi);
+  $('srcRow').classList.toggle('hidden', !ws.multi);
+  if (!$('wsDlg').classList.contains('hidden')) renderWsDlg();
+}
 async function refreshState() {
   S.state = await api('state');
   S.clipsByName = new Map(S.state.clips.map((c) => [c.name, c]));
-  $('indexPath').textContent = S.state.index_dir || 'インデックスを開く';
-  $('indexPath').title = S.state.index_dir || '';
+  renderIndexChip();
   const tagSel = $('filterTag'), skSel = $('filterSkel');
   const tv = tagSel.value, sv = skSel.value;
   const used = new Set();
@@ -664,11 +690,12 @@ async function refreshState() {
 function renderClipList() {
   if (!S.state) return;
   const ft = $('filterText').value.trim().toLowerCase();
-  const tag = $('filterTag').value, sk = $('filterSkel').value;
+  const tag = $('filterTag').value, sk = $('filterSkel').value, src = isMulti() ? $('filterSrc').value : '';
   const words = ft.split(/\s+/).filter(Boolean);
   const list = S.state.clips.filter((c) => {
     if (words.length && !words.every((w) => c.name.toLowerCase().includes(w))) return false;
     if (sk && c.signature !== sk) return false;
+    if (src && c.source !== src) return false;
     if (tag === '__none') return !c.user_tags.length;
     if (tag === '__sug') return c.suggested > 0;
     if (tag && !c.user_tags.includes(tag) && !c.auto_tags.includes(tag)) return false;
@@ -686,7 +713,7 @@ function renderClipList() {
     ];
     const chips = all.slice(0, 3).join('') + (all.length > 3 ? `<span class="chip more">+${all.length - 3}</span>` : '');
     return `<li data-name="${esc(c.name)}" class="${S.cur?.name === c.name ? 'sel' : ''} ${qn === c.name ? 'query' : ''}" title="${esc(c.file || '')}">
-      <div class="name">${esc(c.name)}</div>
+      <div class="name">${srcChip(c.source)} ${esc(shortName(c))}</div>
       <div class="meta"><span class="dot" style="background:${sigColor(c.signature)}" title="骨格 ${esc(c.signature)}"></span>${c.duration.toFixed(1)}s ${chips}</div></li>`;
   }).join('') + (list.length > LIMIT ? `<li class="muted">ほか ${list.length - LIMIT} 本（絞り込んでください）</li>` : '');
 }
@@ -694,7 +721,7 @@ $('clipList').addEventListener('click', (e) => {
   const li = e.target.closest('li[data-name]');
   if (li) guard(() => openClip(li.dataset.name));
 });
-['filterText', 'filterTag', 'filterSkel'].forEach((id) => $(id).addEventListener('input', renderClipList));
+['filterText', 'filterTag', 'filterSkel', 'filterSrc'].forEach((id) => $(id).addEventListener('input', renderClipList));
 
 // ---------------------------------------------------------------------------
 //  右: 検索
@@ -753,20 +780,20 @@ function addPin() {
 }
 
 async function runSearch() {
-  if (!S.state?.index_dir) return toast('インデックスを開いてください', true);
+  if (!S.state?.has_index) return toast('インデックスを開いてください', true);
   const md = mode(), src = poseSrc();
   const needClip = md === 'similar' || (md === 'poses' && src === 'clip');
   if (needClip && !S.cur) return toast('クリップを選んでください', true);
-  const common = { clip: S.cur?.name, top: +$('optTop').value || 20, skeleton: $('optSkeleton').value, mirror: $('optSearchMirror').checked, weights: weights(), filter: getFilter() };
+  const common = { clip: S.cur?.name, top: +$('optTop').value || 20, skeleton: $('optSkeleton').value, mirror: $('optSearchMirror').checked, weights: weights(), filter: getFilter(), sources: isMulti() && $('optSources').value ? [$('optSources').value] : [] };
   $('btnSearch').disabled = true; $('searchMsg').textContent = '検索中…';
   try {
     let res, q;
     if (md === 'filter') {
       const f = getFilter(true);
-      res = await api('search/filter', { filter: f });
+      res = await api('search/filter', { filter: f, sources: common.sources });
       res.results = res.results.map((x) => {
         const c = S.clipsByName.get(x.clip) || {};
-        return { clip: x.clip, file: c.file, start: c.start ?? 0, end: c.end ?? 0, start_sec: 0, end_sec: c.duration ?? x.stats.duration, score: null, stats: x.stats, tags: x.tags, same_skeleton: true };
+        return { clip: x.clip, source: x.source, local: x.local, file: c.file, start: c.start ?? 0, end: c.end ?? 0, start_sec: 0, end_sec: c.duration ?? x.stats.duration, score: null, stats: x.stats, tags: x.tags, same_skeleton: true };
       });
       q = { mode: 'filter', desc: filterDesc(f), total: res.total };
     } else if (md === 'trajectory') {
@@ -812,7 +839,7 @@ function renderResults() {
   if (q.mode === 'filter') {
     $('resultHead').innerHTML = `${icon('filter')} ${esc(q.desc)} ・ ${S.results.length} / ${q.total} 本`;
     $('resultList').innerHTML = S.results.map((r, i) => `<li data-i="${i}" class="${i === S.selResult ? 'sel' : ''}">
-      <div class="top"><span class="rank">${i + 1}</span><span class="name" title="${esc(r.file || '')}">${esc(r.clip)}</span></div>
+      <div class="top"><span class="rank">${i + 1}</span>${srcChip(r.source)}<span class="name" title="${esc(r.file || '')}">${esc(shortName(r))}</span></div>
       <div class="sub stats">${statSummary(r.stats)}</div></li>`).join('');
     return;
   }
@@ -826,7 +853,7 @@ function renderResults() {
     const w = hi > lo ? 100 - 85 * (r.score - lo) / (hi - lo) : 100;
     const badges = [r.mirrored ? '<span class="chip" title="左右反転で見つかった">反転</span>' : '', r.same_skeleton || q.mode === 'trajectory' ? '' : '<span class="chip" title="骨格の違うキャラクター">別骨格</span>'].join('');
     return `<li data-i="${i}" class="${i === S.selResult ? 'sel' : ''}">
-      <div class="top"><span class="rank">${i + 1}</span><span class="name" title="${esc(r.file || '')}">${esc(r.clip)}</span>${badges}</div>
+      <div class="top"><span class="rank">${i + 1}</span>${srcChip(r.source)}<span class="name" title="${esc(r.file || '')}">${esc(shortName(r))}</span>${badges}</div>
       <div class="sub"><span>${fmtF(r.start)}–${fmtF(r.end)}</span><span>${(r.end_sec - r.start_sec).toFixed(2)}s</span><span title="スコア（小さいほど似ている）">${r.score.toFixed(3)}</span>${r.effector ? `<span>${esc(r.effector)}</span>` : ''}${r.pose_frames ? `<span title="ポーズのフレーム">${icon('pin')}${r.pose_frames.map(fmtF).join(' · ')}</span>` : ''}</div>
       <div class="bar"><div style="width:${w}%"></div></div></li>`;
   }).join('');
@@ -843,7 +870,7 @@ $('btnEndCompare').onclick = () => guard(() => openClip(S.cur.name, { range: S.r
 //  右: タグ
 // ---------------------------------------------------------------------------
 async function loadTags() {
-  if (!S.cur || !S.state?.index_dir) { S.tags = { user: [], auto: [], suggested: [] }; renderTags(); return; }
+  if (!S.cur || !S.state?.has_index) { S.tags = { user: [], auto: [], suggested: [] }; renderTags(); return; }
   S.tags = await api('tags?' + qs({ clip: S.cur.name }));
   renderTags();
 }
@@ -882,7 +909,8 @@ async function addTag(tag) {
   const rg = S.range || [S.cur.src[0], S.cur.src[S.cur.T - 1]];
   S.tags = await api('tags/add', { clip: S.cur.name, tag, start: rg[0], end: rg[1] });
   renderTags(); refreshState();
-  toast(`「${tag}」を ${fmtF(rg[0])}〜${fmtF(rg[1])} に付けました`, false, 2000);
+  const used = S.tags.added || tag;
+  toast(`「${used}」を ${fmtF(rg[0])}〜${fmtF(rg[1])} に付けました` + (used !== tag ? `（すでにある名前にそろえました）` : ''), false, used !== tag ? 4000 : 2000);
 }
 $('btnAddTag').onclick = () => guard(() => addTag());
 $('tagInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') guard(() => addTag()); });
@@ -901,7 +929,7 @@ async function findTag() {
   const res = await api('find_tag?' + qs({ tag }));
   const lbl = { user: '人', auto: '自動', suggested: '提案' };
   $('findTagList').innerHTML = res.results.map((t) => `<li data-clip="${esc(t.clip)}" data-s="${t.start}" data-e="${t.end}">
-    <span class="chip ${t.source === 'user' ? 'user' : t.source === 'auto' ? 'auto' : 'sug'}">${lbl[t.source] || t.source}</span><span class="grow ellipsis">${esc(t.clip)}</span><span class="muted">${fmtF(t.start)}–${fmtF(t.end)}</span></li>`).join('') ||
+    <span class="chip ${t.source === 'user' ? 'user' : t.source === 'auto' ? 'auto' : 'sug'}">${lbl[t.source] || t.source}</span>${srcChip(t.index)}<span class="grow ellipsis">${esc(isMulti() ? t.clip.slice((t.index || '').length + 1) : t.clip)}</span><span class="muted">${fmtF(t.start)}–${fmtF(t.end)}</span></li>`).join('') ||
     '<li class="muted">見つかりません</li>';
 }
 $('btnFindTag').onclick = () => guard(findTag);
@@ -919,7 +947,8 @@ function renderInfo() {
   const c = S.clipsByName.get(m.name) || {};
   const effs = m.effectors.map((e) => `<span class="chip"><span class="dot" style="background:#${(SIDE_COLOR[e.side] ?? 0xffffff).toString(16).padStart(6, '0')}"></span> ${esc(e.name)}</span>`).join(' ');
   $('infoBody').innerHTML = `<table>
-    <tr><td>クリップ</td><td>${esc(m.name)}</td></tr>
+    <tr><td>クリップ</td><td>${esc(shortName(c.name ? c : { name: m.name }))}</td></tr>
+    ${isMulti() && c.source ? `<tr><td>インデックス</td><td>${srcChip(c.source)} <span class="muted">${esc(wsEntries().find((e) => e.label === c.source)?.path || '')}</span></td></tr>` : ''}
     <tr><td>ファイル</td><td class="muted">${esc(m.file)}</td></tr>
     <tr><td>テイク</td><td>${esc(m.take)}</td></tr>
     <tr><td>長さ</td><td>${fmtSec((m.T - 1) / m.fps)} ・ ${fmtF(m.src[0])}–${fmtF(m.src[m.T - 1])} f（${m.src_fps} fps）</td></tr>
@@ -963,46 +992,92 @@ async function browse(path) {
   $('dlgPath').value = r.path;
   const items = [...r.drives.map((d) => `<li data-dir="${esc(d)}">${icon('build')} ${esc(d)}</li>`),
     ...r.dirs.map((d) => `<li data-dir="${esc(d)}">${icon('folder')} ${esc(d)}</li>`),
+    ...(D.mode === 'index' || D.mode === 'wssave' ? r.workspaces.map((f) => `<li data-file="${esc(f)}" title="ワークスペース">${icon('stack')} ${esc(f)}</li>`) : []),
     ...(D.mode === 'fbx' ? r.files.map((f) => `<li data-file="${esc(f)}">${icon('file')} ${esc(f)}</li>`) : r.files.length ? [`<li class="muted">FBX ${r.files.length} 個</li>`] : [])];
   $('dlgList').innerHTML = items.join('') || '<li class="muted">（空）</li>';
   $('dlgMsg').textContent = r.is_index ? '✓ インデックスのフォルダです' : '';
+  $('dlgOk').disabled = D.mode === 'add' && !r.is_index;
   if (D.mode === 'build') $('bFolder').value = r.path;
 }
 const sep = () => (D.path.includes('\\') ? '\\' : '/');
 function join(a, b) { return /[\\/]$/.test(a) ? a + b : a + sep() + b; }
+// インデックスのフォルダの共通の親（ワークスペースの保存先の初期値。_motion_index などの 1 つ上から）
+function commonDir(paths) {
+  const parts = paths.map((p) => p.split(/[\\/]/).slice(0, -2));
+  if (!parts.length) return '';
+  let n = Math.min(...parts.map((x) => x.length));
+  while (n > 0 && !parts.every((x) => x.slice(0, n).join('/') === parts[0].slice(0, n).join('/'))) n--;
+  const s = paths[0].includes('\\') ? '\\' : '/';
+  return n ? parts[0].slice(0, n).join(s) || s : '';
+}
 function openDialog(mode) {
   D.mode = mode;
   const st = S.state || {};
-  const titles = { index: 'インデックスを開く', build: 'インデックスを作る・更新する', fbx: 'FBX を開く' };
+  const titles = { index: 'インデックス・ワークスペースを開く', build: 'インデックスを作る・更新する', fbx: 'FBX を開く', add: 'インデックスを足す', wssave: 'ワークスペースを保存' };
   $('dlgTitle').textContent = titles[mode];
   $('dlgExtra').innerHTML = mode === 'build' ? `
     <div class="field" title="下の一覧で選ぶ（サブフォルダも読みます）"><span class="fl">FBX のフォルダ</span><input id="bFolder" class="grow"></div>
     <div class="field"><span class="fl">保存先</span><input id="bIndex" class="grow" value="${esc(st.index_dir || '')}" placeholder="（空なら FBX のフォルダの中）"></div>
-    <label class="switch" title="変更のないファイルも作り直す"><input type="checkbox" id="bForce">すべて作り直す</label>` : '';
-  const recent = mode === 'build' ? st.recent_folders : st.recent_indexes;
+    <label class="switch" title="変更のないファイルも作り直す"><input type="checkbox" id="bForce">すべて作り直す</label>`
+    : mode === 'wssave' ? `<div class="field" title="下の一覧で保存するフォルダを選ぶ"><span class="fl">名前</span><input id="wsName" class="grow" value="${esc(st.workspace?.name || '')}" placeholder="例: project_a"><span class="unit">.kinedex.json</span></div>` : '';
+  $('dlgOk').disabled = false;
+  const recent = mode === 'build' ? st.recent_folders : mode === 'index' ? [...(st.recent_workspaces || []), ...(st.recent_indexes || [])].slice(0, 12)
+    : mode === 'wssave' ? (st.recent_workspaces || []).map((p) => p.replace(/[\\/][^\\/]*$/, '')) : st.recent_indexes;
   $('dlgRecent').innerHTML = (recent || []).map((p) => `<span class="chip" data-p="${esc(p)}" title="${esc(p)}">${esc(p)}</span>`).join('');
   $('dlg').classList.remove('hidden');
-  const start = mode === 'build' ? (recent?.[0] || '') : mode === 'index' ? (st.index_dir || recent?.[0] || '') : (st.recent_folders?.[0] || '');
+  const start = mode === 'build' ? (recent?.[0] || '') : mode === 'index' || mode === 'add' ? (st.index_dir || st.recent_indexes?.[0] || '')
+    : mode === 'wssave' ? (st.workspace?.path ? st.workspace.path.replace(/[\\/][^\\/]*$/, '') : commonDir(wsEntries().map((e) => e.path)) || recent?.[0] || '') : (st.recent_folders?.[0] || '');
   guard(() => browse(start));
 }
 $('dlgList').addEventListener('click', (e) => {
   const li = e.target.closest('li'); if (!li) return;
   if (li.dataset.dir) guard(() => browse(/^[A-Z]:\\$/.test(li.dataset.dir) ? li.dataset.dir : join(D.path, li.dataset.dir)));
-  if (li.dataset.file) { $('dlgList').querySelectorAll('li').forEach((x) => x.classList.remove('sel')); li.classList.add('sel'); D.sel = join(D.path, li.dataset.file); }
+  if (li.dataset.file) {
+    $('dlgList').querySelectorAll('li').forEach((x) => x.classList.remove('sel')); li.classList.add('sel'); D.sel = join(D.path, li.dataset.file);
+    if (D.mode === 'wssave') $('wsName').value = li.dataset.file.replace(/\.kinedex\.json$/i, '');
+  }
 });
 $('dlgList').addEventListener('dblclick', (e) => { const li = e.target.closest('li[data-file]'); if (li) $('dlgOk').click(); });
-$('dlgRecent').addEventListener('click', (e) => { const c = e.target.closest('[data-p]'); if (c) guard(() => browse(c.dataset.p)); });
+$('dlgRecent').addEventListener('click', (e) => {
+  const c = e.target.closest('[data-p]'); if (!c) return;
+  if (D.mode === 'index' && /\.kinedex\.json$/i.test(c.dataset.p)) guard(async () => { await openIndex(c.dataset.p); $('dlg').classList.add('hidden'); });
+  else guard(() => browse(c.dataset.p));
+});
 $('dlgUp').onclick = () => D.parent && guard(() => browse(D.parent));
 $('dlgGo').onclick = () => guard(() => browse($('dlgPath').value));
 $('dlgPath').addEventListener('keydown', (e) => { if (e.key === 'Enter') guard(() => browse($('dlgPath').value)); });
 $('dlgCancel').onclick = () => $('dlg').classList.add('hidden');
+// 開いているインデックスが変わったら、表示をはじめに戻す（クリップの名前が変わることがあるため）
+async function afterIndexChange() {
+  S.motions.clear(); S.results = []; S.query = null; S.selResult = -1;
+  leaveDoll(); clearActors(); S.cur = null; $('vpEmpty').classList.remove('hidden'); $('vpTitle').textContent = '';
+  await refreshState(); renderResults(); renderTags(); drawTimeline();
+}
+async function openIndex(path) {
+  await api('open', { index_dir: path });
+  await afterIndexChange();
+  const ws = S.state.workspace;
+  toast(ws.multi ? `ワークスペースを開きました（インデックス ${ws.entries.length} 個・${S.state.clips.length} 本）` : `インデックスを開きました（${S.state.clips.length} 本）`);
+  warnStale();
+}
+function warnStale() {
+  const bad = wsEntries().filter((e) => e.error || e.stale);
+  if (bad.length) toast(`作り直しが必要なインデックスがあります: ${bad.map((e) => e.label).join('、')}`, true, 6000);
+}
 $('dlgOk').onclick = () => guard(async () => {
   if (D.mode === 'index') {
-    S.state = await api('open', { index_dir: D.path });
-    S.motions.clear(); S.results = []; S.query = null;
-    clearActors(); S.cur = null; $('vpEmpty').classList.remove('hidden'); $('vpTitle').textContent = '';
-    await refreshState(); renderResults(); drawTimeline();
-    toast(`インデックスを開きました（${S.state.clips.length} 本）`);
+    await openIndex(D.sel || D.path);
+  } else if (D.mode === 'add') {
+    await api('workspace/add', { index_dir: D.path });
+    await afterIndexChange();
+    toast(`インデックスを足しました（${S.state.clips.length} 本）`);
+    warnStale();
+  } else if (D.mode === 'wssave') {
+    const name = $('wsName').value.trim();
+    if (!name) throw new Error('名前を入れてください');
+    await api('workspace/save', { path: join(D.path, name) });
+    await refreshState();
+    toast(`保存しました: ${S.state.workspace.path}`);
   } else if (D.mode === 'build') {
     const folder = $('bFolder').value.trim(), idx = $('bIndex').value.trim() || join(folder, '_motion_index');
     renderJob(await api('build', { folder, index_dir: idx, force: $('bForce').checked }));
@@ -1016,7 +1091,47 @@ $('dlgOk').onclick = () => guard(async () => {
   $('dlg').classList.add('hidden');
 });
 $('btnOpenIndex').onclick = () => openDialog('index');
-$('indexPath').onclick = () => openDialog('index');
+$('indexPath').onclick = () => (S.state?.has_index || wsEntries().length ? showWsDlg() : openDialog('index'));
+$('btnWorkspace').onclick = () => showWsDlg();
+
+// ---------------------------------------------------------------------------
+//  ワークスペース（開いているインデックスの一覧）
+// ---------------------------------------------------------------------------
+function showWsDlg() { renderWsDlg(); $('wsDlg').classList.remove('hidden'); }
+function renderWsDlg() {
+  const ws = S.state?.workspace || { entries: [] };
+  $('wsTitle').textContent = ws.name ? `ワークスペース: ${ws.name}` : 'ワークスペース';
+  $('wsTitle').title = ws.path || '保存していません（次に起動したときは開き直します）';
+  $('wsList').innerHTML = ws.entries.map((e, i) => {
+    const st = e.error ? `<span class="err" title="${esc(e.error)}">${icon('warn')} 開けません</span>`
+      : e.stale ? `<span class="warn" title="${e.stale} 本が古い版の特徴量で作られています。混ぜると比べられないので、作り直すまで検索に入れません">${icon('warn')} 古い ${e.stale} 本</span>` +
+        `<button class="btn" data-op="rebuild" title="${esc(e.source || '')} から作り直す"${e.source ? '' : ' disabled'}>作り直す</button>`
+      : `<span>${e.clips} 本</span>`;
+    return `<li data-path="${esc(e.path)}" class="${e.enabled ? '' : 'off'}">
+      <label class="switch" title="検索に使う"><input type="checkbox" data-op="enabled" ${e.enabled ? 'checked' : ''}></label>
+      <span class="dot" style="background:var(--src-${i % 6 + 1})"></span>
+      <input data-op="label" value="${esc(e.label)}" title="ラベル（結果に出る名前）">
+      <span class="path" title="${esc(e.path)}"><bdi>${esc(e.path)}</bdi></span>
+      <span class="acts">${st}<button class="icon-btn xs" data-op="remove" title="一覧から外す（ファイルは消しません）">${icon('x')}</button></span></li>`;
+  }).join('') || '<li class="empty">インデックスがありません。［足す］から加えてください</li>';
+}
+$('wsList').addEventListener('change', (e) => {
+  const li = e.target.closest('li[data-path]'), op = e.target.dataset.op; if (!li || !op) return;
+  const body = { path: li.dataset.path };
+  if (op === 'enabled') body.enabled = e.target.checked;
+  else if (op === 'label') body.label = e.target.value.trim();
+  else return;
+  guard(async () => { await api('workspace/update', body); await afterIndexChange(); });
+});
+$('wsList').addEventListener('click', (e) => {
+  const li = e.target.closest('li[data-path]'), op = e.target.closest('button[data-op]')?.dataset.op; if (!li || !op) return;
+  if (op === 'remove') guard(async () => { await api('workspace/remove', { path: li.dataset.path }); await afterIndexChange(); });
+  if (op === 'rebuild') guard(async () => { renderJob(await api('workspace/rebuild', { path: li.dataset.path })); });
+});
+$('wsAdd').onclick = () => openDialog('add');
+$('wsOpen').onclick = () => openDialog('index');
+$('wsSave').onclick = () => openDialog('wssave');
+$('wsClose').onclick = () => $('wsDlg').classList.add('hidden');
 $('btnBuild').onclick = () => openDialog('build');
 $('btnOpenFbx').onclick = () => openDialog('fbx');
 
@@ -1488,7 +1603,7 @@ guard(async () => {
   renderDollSources();
   updateModeUI();
   renderPins();
-  if (!S.state.index_dir) toast('［インデックスを開く…］か［作成・更新…］から始めてください', false, 6000);
+  if (!S.state.has_index) toast('［インデックスを開く…］か［作成・更新…］から始めてください', false, 6000);
 });
 requestAnimationFrame(tick);
 window.__msv = { S, api, openClip, openResult, runSearch, setRange, addPin, screenOf: (j) => { const rc = canvas.getBoundingClientRect(); const p = dollP(j).project(camera); return [rc.left + (p.x + 1) / 2 * rc.width, rc.top + (1 - p.y) / 2 * rc.height]; } };   // 動作確認用

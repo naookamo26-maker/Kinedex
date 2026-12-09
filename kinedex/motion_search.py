@@ -1574,8 +1574,14 @@ class TagStore(object):
         return sorted({t["tag"] for _, t in self.all_tags()})
 
 
+def tag_store(index):
+    """インデックスのタグ。index に tag_store() があればそれを使う（複数のインデックスをまとめたときなど）。"""
+    f = getattr(index, "tag_store", None)
+    return f() if callable(f) else TagStore(index.dir)
+
+
 def tag_index_auto(index, rules=None):
-    store = TagStore(index.dir)
+    store = tag_store(index)
     store.data["auto"] = {}
     for c in index.all():
         tags = auto_tags(c, rules)
@@ -1590,7 +1596,7 @@ def suggest_tags(index, min_confidence=0.7, max_per_example=None):
     タグの付いた区間をそれぞれクエリにして「似た動きの検索」を行い（短い動作もそのままの長さで比べる）、
       信頼度 = 1 - (その区間のスコア / 全クリップのスコアの中央値)
     とする（ふつうの動きと比べて、どれだけ近いか）。同じタグの例が複数あれば、一番高い信頼度を使う。"""
-    store = TagStore(index.dir)
+    store = tag_store(index)
     user = store.data["user"]
     store.data["suggested"] = {}
     examples = [(cn, t) for cn, lst in user.items() for t in lst if cn in index.clips]

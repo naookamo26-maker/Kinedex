@@ -93,7 +93,7 @@ def filter_clips(index, conds=None, tags=None, tag_sources=("user", "auto"), nam
     """条件に合うクリップの一覧 [{"clip", "stats", "tags"}]。
     conds: {"speed_mean": [最小, 最大], ...}（片方は None で可）
     tags : このタグをすべて持つクリップだけ（人のタグと自動タグ）"""
-    store = ms.TagStore(index.dir) if tags else None
+    store = ms.tag_store(index) if tags else None
     out = []
     for name in (names or index.names()):
         if cache is not None and name in cache:
