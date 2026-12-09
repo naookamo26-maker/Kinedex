@@ -919,7 +919,7 @@ function drawTile(tl, t) {
   const N = 40;
   const tr = Array.from({ length: N + 1 }, (_, s) => tilePose(tl, tl.t0 + (tl.t1 - tl.t0) * s / N));
   ctx.lineWidth = 1.2 * devicePixelRatio; ctx.globalAlpha = 0.55;
-  for (const j of pv.tips) {
+  for (const j of (tl.single && t == null ? [] : pv.tips)) {
     ctx.strokeStyle = KIND_COLOR[kind[j]]; ctx.beginPath();
     tr.forEach((Q, s) => { const [x, y] = sp(Q, j); s ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
     ctx.stroke();
@@ -932,7 +932,8 @@ function drawTile(tl, t) {
       ctx.strokeStyle = KIND_COLOR[kind[j]]; ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(x, y); ctx.stroke();
     }
   };
-  if (t == null) {          // 止まっているとき: 始めと終わりを薄く、真ん中を濃く
+  if (tl.single && t == null) bones(tr[0], 1, 2);
+  else if (t == null) {          // 止まっているとき: 始めと終わりを薄く、真ん中を濃く
     bones(tr[0], 0.22, 1.5); bones(tr[N], 0.22, 1.5); bones(tr[N >> 1], 1, 2);
   } else bones(tilePose(tl, t), 1, 2);
   ctx.globalAlpha = 1;
@@ -977,6 +978,60 @@ $('tiles').addEventListener('click', (e) => {
   guard(async () => { renderTiles(); await openResult(+el.dataset.i); });
 });
 $('optTiles').addEventListener('change', renderTiles);
+
+// ---------------------------------------------------------------------------
+//  骨格の種類の一覧（同じ骨格のクリップをまとめ、代表の姿勢を描く）
+// ---------------------------------------------------------------------------
+const bodyType = (g) => (g.legs === 0 ? '脚なし' : g.legs === 2 ? '二足' : g.legs === 4 ? '四足' : `脚 ${g.legs} 本`);
+const fmtDur = (s) => (s >= 90 ? `${(s / 60).toFixed(s >= 600 ? 0 : 1)} 分` : `${s.toFixed(0)} 秒`);
+function skeletonGroups() {
+  const g = new Map();
+  for (const c of S.state?.clips || []) {
+    if (c.external) continue;
+    let x = g.get(c.signature);
+    if (!x) g.set(c.signature, (x = { sig: c.signature, clips: [], dur: 0, joints: c.joints, eff: c.effectors, legs: c.n_lower, sources: new Map() }));
+    x.clips.push(c); x.dur += c.duration;
+    if (c.source) x.sources.set(c.source, (x.sources.get(c.source) || 0) + 1);
+  }
+  for (const x of g.values()) {     // 代表のクリップ: 待機らしい名前があればそれ、無ければ最初のもの
+    x.rep = x.clips.find((c) => /idle|wait|stand|待機|立ち/i.test(c.name)) || x.clips[0];
+  }
+  return [...g.values()].sort((a, b) => b.clips.length - a.clips.length);
+}
+const skelState = { list: [], hover: null };
+function showSkels(on) {
+  $('skels').classList.toggle('hidden', !on);
+  $('btnSkels').classList.toggle('active', on);
+  skelState.list = []; skelState.hover = null;
+  if (!on) return;
+  const G = skeletonGroups(), cur = $('filterSkel').value;
+  $('skels').innerHTML = G.map((g, i) => `<div class="tile ${g.sig === cur ? 'sel' : ''}" data-i="${i}" title="例: ${esc(g.rep.name)}">
+    <canvas></canvas><div class="cap"><div class="top"><span class="dot" style="background:${sigColor(g.sig)}"></span><span class="name">${bodyType(g)}・骨 ${g.joints}</span></div>
+    <div class="sub"><span>${g.clips.length} 本</span><span>${fmtDur(g.dur)}</span><span title="末端（手先・足先・頭・尾の先など）の数">末端 ${g.eff}</span></div>
+    ${g.sources.size ? `<div class="chips">${[...g.sources.entries()].map(([s, n]) => srcChip(s).replace('</span>', ` ${n}</span>`)).join('')}</div>` : ''}</div></div>`).join('') ||
+    '<div class="muted center">クリップがありません</div>';
+  G.forEach((g, i) => {
+    const el = $('skels').querySelector(`.tile[data-i="${i}"]`);
+    const tl = { el, cv: el.querySelector('canvas'), g, t0: 0, t1: Math.min(g.rep.duration, 3), single: true, pv: null };
+    skelState.list[i] = tl;
+    getPreview(g.rep.name).then((pv) => { tl.pv = pv; drawTile(tl); }).catch(() => {});
+  });
+}
+$('btnSkels').onclick = () => showSkels($('skels').classList.contains('hidden'));
+$('skels').addEventListener('mouseover', (e) => {
+  const el = e.target.closest('.tile'); const tl = el && skelState.list[+el.dataset.i];
+  if (tl === skelState.hover) return;
+  if (skelState.hover) drawTile(skelState.hover);
+  skelState.hover = tl || null; tileState.hover = tl || null;
+  if (tl) { tl.start = performance.now(); requestAnimationFrame(animTile); }
+});
+$('skels').addEventListener('mouseleave', () => { if (skelState.hover) drawTile(skelState.hover); skelState.hover = null; tileState.hover = null; });
+$('skels').addEventListener('click', (e) => {
+  const el = e.target.closest('.tile'); if (!el) return;
+  const g = skelState.list[+el.dataset.i].g;
+  $('filterSkel').value = $('filterSkel').value === g.sig ? '' : g.sig;
+  renderClipList(); showSkels(false);
+});
 window.addEventListener('resize', () => tileState.list.forEach((tl) => tl && drawTile(tl)));
 
 $('resultList').addEventListener('click', (e) => { const li = e.target.closest('li[data-i]'); if (li) guard(() => openResult(+li.dataset.i)); });
@@ -1170,7 +1225,7 @@ $('dlgPath').addEventListener('keydown', (e) => { if (e.key === 'Enter') guard((
 $('dlgCancel').onclick = () => $('dlg').classList.add('hidden');
 // 開いているインデックスが変わったら、表示をはじめに戻す（クリップの名前が変わることがあるため）
 async function afterIndexChange() {
-  S.motions.clear(); PV.clear(); S.results = []; S.query = null; S.selResult = -1; renderTiles();
+  S.motions.clear(); PV.clear(); S.results = []; S.query = null; S.selResult = -1; renderTiles(); showSkels(false);
   leaveDoll(); clearActors(); S.cur = null; $('vpEmpty').classList.remove('hidden'); $('vpTitle').textContent = '';
   await refreshState(); renderResults(); renderTags(); drawTimeline();
 }
@@ -1292,6 +1347,8 @@ window.addEventListener('keydown', (e) => {
   if (tag === 'INPUT' && e.target.type !== 'checkbox' && e.target.type !== 'radio' || tag === 'SELECT' || tag === 'TEXTAREA') return;
   if (e.key === 'Escape') {
     if (!$('dlg').classList.contains('hidden')) $('dlg').classList.add('hidden');
+    else if (!$('skels').classList.contains('hidden')) showSkels(false);
+    else if (!$('tiles').classList.contains('hidden')) { $('optTiles').checked = false; renderTiles(); }
     else if (!$('help').classList.contains('hidden')) $('help').classList.add('hidden');
     else setRange(null);
     return;

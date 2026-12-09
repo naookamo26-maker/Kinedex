@@ -76,6 +76,7 @@
       <div class="row tight">
         <select id="filterTag" title="タグで絞り込み"><option value="">すべてのタグ</option></select>
         <select id="filterSkel" title="骨格で絞り込み"><option value="">すべての骨格</option></select>
+        <button id="btnSkels" class="icon-btn sm" title="骨格の種類の一覧（クリックでその骨格に絞り込み）"><svg class="i"><use href="#i-doll"/></svg></button>
       </div>
     </div>
     <ul id="clipList" class="list"></ul>
@@ -98,7 +99,8 @@
         <label class="tog" title="比較: 左右反転で見つかった結果を反転して表示"><input type="checkbox" id="optMirror" checked><svg class="i"><use href="#i-mirror"/></svg></label>
         <button id="btnEndCompare" class="icon-btn sm hidden" title="比較をやめる"><svg class="i"><use href="#i-x"/></svg></button>
       </div>
-      <div id="tiles" class="hidden"></div>
+      <div id="tiles" class="tilegrid hidden"></div>
+      <div id="skels" class="tilegrid hidden"></div>
       <div id="vpEmpty"><svg class="i big"><use href="#i-logo"/></svg><div>クリップを選んでください</div></div>
     </div>
     <div id="timeline">

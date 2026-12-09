@@ -72,6 +72,7 @@ input[type=radio] { accent-color: var(--accent); }
 .icon-btn { display: inline-grid; place-items: center; width: 30px; height: 30px; padding: 0; border-radius: 8px;
   background: none; border: 1px solid transparent; color: var(--text-muted); }
 .icon-btn:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.icon-btn.active { background: var(--accent-soft); color: var(--accent); }
 .icon-btn.sm { width: 26px; height: 26px; }
 .icon-btn.xs { width: 22px; height: 22px; border-radius: 6px; }
 .icon-btn.xs svg.i { width: 13px; height: 13px; }
@@ -208,7 +209,7 @@ details summary svg.i { width: 14px; height: 14px; }
 /* 結果 */
 .resulthead { font-size: 12px; padding: 0 2px 6px; }
 .resulttools { align-items: flex-start; }
-#tiles { position: absolute; inset: 0; z-index: 3; overflow-y: auto; background: var(--bg); padding: 10px;
+.tilegrid { position: absolute; inset: 0; z-index: 3; overflow-y: auto; background: var(--bg); padding: 10px;
   display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); grid-auto-rows: min-content; gap: 8px; }
 .tile { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; cursor: pointer; transition: border-color .12s; }
 .tile:hover { border-color: var(--r); }
@@ -218,6 +219,8 @@ details summary svg.i { width: 14px; height: 14px; }
 .tile .cap .top { display: flex; gap: 5px; align-items: center; }
 .tile .cap .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
 .tile .cap .sub { color: var(--text-muted); display: flex; gap: 8px; font-variant-numeric: tabular-nums; }
+.tile .cap .chips { display: flex; gap: 3px; flex-wrap: wrap; margin-top: 2px; }
+#skels .tile canvas { aspect-ratio: 1 / 1; }
 .tile .rank { color: var(--text-faint); font-variant-numeric: tabular-nums; }
 .results li { padding: 7px 8px; border-radius: 8px; cursor: pointer; margin-bottom: 2px; }
 .results li:hover { background: var(--hover); }
