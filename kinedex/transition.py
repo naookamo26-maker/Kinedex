@@ -258,9 +258,27 @@ def pair_costs(sa, ta, sb, tb, pairs="auto"):
     return {k: np.broadcast_to(v, (n,)) for k, v in out.items()}, pairs is not None
 
 
+def span_frames(c, spans, anywhere, nxt):
+    """区間 spans（元ファイルのフレーム）の中の入り口（出口）にするサンプル番号。anywhere なら区間の中の動いている
+    サンプル（無ければ区間の中のすべて）、でなければ区間ごとに頭（nxt）か終わりの 1 つ"""
+    src = np.asarray(c.src_frames, dtype=np.float64)
+    out = []
+    mv = set(int(t) for t in c.moving())
+    for a, b in spans:
+        idx = np.nonzero((src >= a - 1e-6) & (src <= b + 1e-6))[0]
+        if not len(idx):
+            continue
+        if anywhere:
+            m = [int(t) for t in idx if int(t) in mv]
+            out.extend(m or [int(t) for t in idx])
+        else:
+            out.append(int(idx[0] if nxt else idx[-1]))
+    return np.array(sorted(set(out)), dtype=np.int64)
+
+
 def search_transitions(index, clip, direction="next", top=20, weights=None, same_skeleton=None,
                        exclude_self=False, window=TRANSITION_WINDOW, names=None, frame=None, anywhere=False,
-                       per_clip=1, self_gap=SELF_GAP):
+                       per_clip=1, self_gap=SELF_GAP, spans=None):
     """clip（インデックスの中のクリップ名か Clip）の後（direction="next"）または前（"prev"）につながるクリップを探す。
     next: clip の出口 → 候補の入り口。prev: 候補の出口 → clip の入り口。
     frame   : つなぐ点（clip のサンプル番号）。None なら末尾（next）／冒頭（prev）
@@ -268,6 +286,9 @@ def search_transitions(index, clip, direction="next", top=20, weights=None, same
     same_skeleton: None=すべて / True=同じ骨格だけ / False=違う骨格だけ。names: 候補をこの名前に絞る。
     戻り値: cost の小さい順。parts は項目ごとの距離（重みを掛ける前）、weighted は重みを掛けたもの。
     matched: 末端の役割で比べたか（False なら骨格をまたぐ特徴で比べた）。
+    spans   : {クリップ名: [(最初, 最後), ...]}（元ファイルのフレーム）。あれば、そのクリップの入り口（出口）をこの区間に
+              限る（タグの区間など）。anywhere なら区間の中のどこか、でなければ区間の頭（prev なら区間の終わり）。
+              区間が無いクリップは候補にしない
     pairs: 対応した末端の番号の組 [クエリの番号, 候補の番号]"""
     if direction not in ("next", "prev"):
         raise ValueError("direction は next か prev です")
@@ -296,7 +317,10 @@ def search_transitions(index, clip, direction="next", top=20, weights=None, same
         same = c.signature == q.signature and c.P.shape[1] == q.P.shape[1]
         if same_skeleton is True and not same or same_skeleton is False and same:
             continue
-        cand = c.moving() if anywhere else np.array([c.start() if nxt else c.end()])
+        if spans is not None:
+            cand = span_frames(c, spans.get(n) or [], anywhere, nxt)
+        else:
+            cand = c.moving() if anywhere else np.array([c.start() if nxt else c.end()])
         if n == qname and anywhere:        # 同じクリップでは、つなぐ点のそば（そのまま続く所）は外す
             cand = cand[np.abs(cand - qt) >= self_gap * q.fps]
         if not len(cand):

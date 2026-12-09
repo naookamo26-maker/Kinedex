@@ -165,6 +165,17 @@ class ViewerApiTest(unittest.TestCase):
         mine = [y for y in r["results"] if y["self"]]
         self.assertTrue(all(abs(y["frame"] - 30) >= 30 for y in mine))
         self.assertIn("leg_chain", self.api("motion?clip=heroA/walk.fbx"))
+        # タグで絞ると、入り口をタグの区間に限る（区間の頭、候補の途中も入るなら区間の中）
+        self.api("tags/add", {"clip": "heroA/punch.fbx", "tag": "kougeki", "start": 20, "end": 40})
+        try:
+            r = self.api("search/transition", {"clip": "heroA/walk.fbx", "filter": {"tags": ["kougeki"]}})
+            self.assertEqual([y["clip"] for y in r["results"]], ["heroA/punch.fbx"])
+            self.assertEqual(r["results"][0]["src_frame"], 20.0)
+            r = self.api("search/transition", {"clip": "heroA/walk.fbx", "filter": {"tags": ["kougeki"]},
+                                               "anywhere": True, "direction": "prev"})
+            self.assertTrue(20.0 <= r["results"][0]["src_frame"] <= 40.0)
+        finally:
+            self.api("tags/remove", {"clip": "heroA/punch.fbx", "tag": "kougeki", "start": 20.0})
 
     def test_search_poses(self):
         r = self.api("search/poses", {"clip": "heroA/jump.fbx", "frames": [10, 30], "top": 5})

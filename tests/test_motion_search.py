@@ -179,6 +179,15 @@ def test_transition():
     check(tr.match_slots([("lower", "L", 0), ("lower", "R", 0), ("upper", "L", 0), ("upper", "R", 0)],
                          [("lower", "L", 0), ("upper", "C", 0), ("lower", "R", 0), ("upper", "L", 0), ("upper", "R", 0)])
           is not None, "頭が末端に入るかどうかの違い（4 個と 5 個）は対応させる")
+    # 入り口を区間に限る（タグの区間など）。区間の無いクリップは候補にしない
+    w1 = idx.get("walk_1")
+    f0, f1 = float(w1.src_frames[10]), float(w1.src_frames[25])
+    rs = tr.search_transitions(idx, "walk_0", top=0, spans={"walk_1": [(f0, f1)]})
+    check([r["clip"] for r in rs] == ["walk_1"] and rs[0]["frame"] == 10, "区間に限ると、区間の頭から入る")
+    rs = tr.search_transitions(idx, "walk_0", top=0, anywhere=True, spans={"walk_1": [(f0, f1)]})
+    check(10 <= rs[0]["frame"] <= 25, "区間に限って途中にも入るなら、区間の中のどこかに入る（%d）" % rs[0]["frame"])
+    rs = tr.search_transitions(idx, "walk_0", top=0, direction="prev", spans={"walk_1": [(f0, f1)]})
+    check(rs[0]["frame"] == 25, "前につなぐなら、区間の終わりから出る")
 
 
 def test_real_world(root):

@@ -745,8 +745,9 @@ function chainSpec(atCur = $('transAtCur').checked) {
     f = m.src[Math.min(m.T - 1, last.from + Math.round(S.t - L.start))];
   }
   const anywhere = $('transAnywhere').checked;
-  return { route: 'search/transition', body: { ...searchCommon(), clip: last.clip, direction: 'next', weights: transWeights(), frame: f, anywhere },
-    q: { mode: 'transition', clip: last.clip, direction: 'next', frame: f, anywhere, chain: true },
+  const common = searchCommon();
+  return { route: 'search/transition', body: { ...common, clip: last.clip, direction: 'next', weights: transWeights(), frame: f, anywhere },
+    q: { mode: 'transition', clip: last.clip, direction: 'next', frame: f, anywhere, chain: true, tags: common.filter?.tags || [] },
     label: `接続: 列（${S.chain.segs.length} 本）の後${anywhere ? '（候補の途中も）' : ''}` };
 }
 async function chainSearch(atCur) {
@@ -1108,7 +1109,7 @@ function buildSearchSpec() {
     const dir = transDir();
     const atCur = $('transAtCur').checked, anywhere = $('transAnywhere').checked, f = atCur ? curFrame() : null;
     return { route: 'search/transition', body: { ...common, direction: dir, weights: transWeights(), frame: f, anywhere },
-      q: { mode: 'transition', clip: S.cur.name, direction: dir, frame: f, anywhere },
+      q: { mode: 'transition', clip: S.cur.name, direction: dir, frame: f, anywhere, tags: common.filter?.tags || [] },
       label: `接続: ${clipLabel(S.cur.name)} の${atCur ? ` ${fmtF(f)} ` : ''}${dir === 'next' ? '後' : '前'}${anywhere ? '（候補の途中も）' : ''}` };
   }
   if (md === 'filter') {
@@ -1403,7 +1404,7 @@ function renderResults() {
     return;
   }
   if (q.mode === 'transition') {
-    $('resultHead').innerHTML = `${icon('link')} ${q.chain ? '列の最後の ' : ''}<span style="color:var(--q)">${esc(clipLabel(q.clip))}</span>${q.frame != null ? ` ${fmtF(q.frame)} f` : ''} の${q.direction === 'next' ? '後' : '前'}につながる候補${q.anywhere ? '（候補の途中も）' : ''}`;
+    $('resultHead').innerHTML = `${icon('link')} ${q.chain ? '列の最後の ' : ''}<span style="color:var(--q)">${esc(clipLabel(q.clip))}</span>${q.frame != null ? ` ${fmtF(q.frame)} f` : ''} の${q.direction === 'next' ? '後' : '前'}につながる候補${q.anywhere ? '（候補の途中も）' : ''}${q.tags?.length ? `（${q.tags.map(esc).join('・')} の区間${q.anywhere ? 'の中' : q.direction === 'next' ? 'の頭' : 'の終わり'}）` : ''}`;
     $('resultHead').title = '接続コストは小さいほどつながりやすい順です（確率ではなく、同じ検索の結果どうしでだけ比べられます）。帯は項目ごとの内訳（重みを掛けた値）。クリックでつないで再生します。';
     const parts = S.state?.transition_parts || [];
     const hi = Math.max(...S.results.map((r) => r.cost), 1e-9);

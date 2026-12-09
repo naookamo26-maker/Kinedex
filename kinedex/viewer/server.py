@@ -770,10 +770,13 @@ class App(object):
         w = {k: float(v) for k, v in (p.get("weights") or {}).items() if k in tr.PARTS}
         t0 = time.time()
         with self.lock:
+            names = self._include_names(p)
+            tags = (p.get("filter") or {}).get("tags") or []
+            spans = self._tag_spans(idx, names, tags) if tags else None     # タグで絞ったら、入り口をタグの区間に限る
             res = tr.search_transitions(idx, clip, direction=p.get("direction", "next"), top=int(p.get("top", 20)),
                                         weights=w or None, same_skeleton=self._same(p.get("skeleton")),
-                                        names=self._include_names(p), frame=frame, anywhere=bool(p.get("anywhere")),
-                                        per_clip=int(p.get("per_clip", 1)))
+                                        names=names, frame=frame, anywhere=bool(p.get("anywhere")),
+                                        per_clip=int(p.get("per_clip", 1)), spans=spans)
         for r in res:          # ほかの検索の結果と同じ形（区間・スコア）も付ける（コレクション・似た動きへ渡すため）
             c = idx.get(r["clip"])
             fr, fps = c.src_frames, float(c.meta["fps"])
@@ -781,6 +784,23 @@ class App(object):
             r.update(start=float(fr[a]), end=float(fr[b]), start_sec=a / fps, end_sec=b / fps, score=r["cost"])
         return {"results": self._with_source(res), "seconds": time.time() - t0,
                 "parts": [{"key": k, "label": tr.PART_NAMES[k], "weight": tr.DEFAULT_WEIGHTS[k]} for k in tr.PARTS]}
+
+    @staticmethod
+    def _tag_spans(idx, names, tags, sources=("user", "auto")):
+        """クリップごとに、tags のすべてが付いている区間 [(最初, 最後), ...]（元ファイルのフレーム。区間どうしの重なり）"""
+        store = ms.tag_store(idx)
+        out = {}
+        for n in (names if names is not None else idx.names()):
+            cur = None
+            for tag in tags:
+                sp = sorted((float(t["start"]), float(t["end"])) for src in sources
+                            for t in store.data.get(src, {}).get(n, []) if t["tag"] == tag)
+                if cur is None:
+                    cur = sp
+                else:
+                    cur = [(max(a, c), min(b, d)) for a, b in cur for c, d in sp if max(a, c) <= min(b, d)]
+            out[n] = cur or []
+        return out
 
     # ---- タグ ------------------------------------------------------------
     @staticmethod
