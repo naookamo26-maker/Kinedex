@@ -279,7 +279,13 @@ class Actor {
 let actors = { main: null, q: null };
 function clearActors() {
   for (const k of Object.keys(actors)) { actors[k]?.dispose(); actors[k] = null; }
+  for (const a of S.joined?.actors || []) if (a !== actors.main) a.dispose();
   S.joined = null;
+}
+// つないだプレビューで今見えている区間の動き（ほかは actors.main と actors.q）
+function liveActors() {
+  if (S.joined) return [S.joined.actors.find((a, k) => S.t < S.joined.layers[k].end + 0.5) || actors.main];
+  return [actors.main, actors.q].filter(Boolean);
 }
 
 // クエリのフレーム（結果のフレームから、アンカーで区分線形に写す）
@@ -311,7 +317,7 @@ function layoutActors() {
     addTrajOverlay(actors.main, r);
   } else {
     actors.main.place(0, false, 0, false);
-    actors.a?.place(0, false, 0, false);
+    for (const a of S.joined?.actors || []) a.place(0, false, 0, false);
   }
   const rg = S.range || [S.cur.src[0], S.cur.src[S.cur.T - 1]];
   actors.main.setHighlight(srcToIdx(S.cur, rg[0]), S.range ? srcToIdx(S.cur, rg[1]) : -1);
@@ -321,17 +327,16 @@ function layoutActors() {
 function applyFrame() {
   if (!actors.main) return;
   actors.main.setFrame(S.t);
-  if (S.joined && actors.a) {          // つないだプレビュー: つなぎ目までは元（青）、後は先（橙）
-    const inA = S.t < S.joined.seam + 0.5;
-    actors.a.setFrame(S.t);
-    actors.a.outer.visible = inA; actors.main.outer.visible = !inA;
+  if (S.joined) {          // つないだプレビュー: 区間ごとの動きを、その区間のあいだだけ見せる（青と橙が交互）
+    const live = liveActors()[0];
+    for (const a of S.joined.actors) { if (a !== actors.main) a.setFrame(S.t); a.outer.visible = a === live; }
   }
   if (S.compare && actors.q) actors.q.setFrame(srcToIdx(S.compare.qm, mapToQuery(idxToSrc(S.cur, S.t))));
   updateFrameUI();
 }
 
 function frameActors(immediate = true) {
-  const list = [actors.main, actors.q].filter(Boolean);
+  const list = liveActors();
   if (!list.length) return;
   const box = new THREE.Box3();
   for (const a of list) for (let j = 0; j < a.m.J; j++) box.expandByPoint(a.worldOf(j));
@@ -343,7 +348,7 @@ function frameActors(immediate = true) {
 
 function followCamera() {
   if (!$('optFollow').checked || S.view === 'doll') return;
-  const list = [actors.main, actors.q].filter(Boolean);
+  const list = liveActors();
   if (!list.length) return;
   const c = new THREE.Vector3();
   for (const a of list) c.add(a.worldOf(a.m.hub));
@@ -465,9 +470,15 @@ function drawTimeline() {
     g.fillStyle = S.compare ? 'rgba(255,154,60,0.7)' : 'rgba(94,160,216,0.7)';
     g.fillRect(xa, yB, xb - xa, TL.bottom);
   }
+  // つないだプレビューのブレンドの区間とつなぎ目
+  for (const [a, b] of S.joined?.bands || []) {
+    const xa = tlX(a), xb = Math.max(tlX(b), xa + 2);
+    g.fillStyle = 'rgba(255,154,60,0.16)'; g.fillRect(xa, 0, xb - xa, H);
+    g.fillStyle = 'rgba(255,154,60,0.7)'; g.fillRect(xa, yB, xb - xa, TL.bottom);
+  }
   g.fillStyle = 'rgba(255,255,255,0.04)'; g.fillRect(0, yB, W, TL.bottom);
   g.fillStyle = '#888'; g.font = '10px sans-serif'; g.textAlign = 'left';
-  if (!S.range) { g.fillStyle = '#646d78'; g.fillText('ドラッグで範囲', TL.pad + 4, yB + 12); }
+  if (!S.range && !S.joined) { g.fillStyle = '#646d78'; g.fillText('ドラッグで範囲', TL.pad + 4, yB + 12); }
   // 目盛り
   const span = f1 - f0, px = W - 2 * TL.pad;
   const steps = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000];
@@ -646,20 +657,21 @@ async function openResult(i) {
 }
 
 // 接続の候補を開く: 末端の役割が対応すればつないだ動きを作って再生（骨格が違えばつなぎ目で骨格が切り替わる）、
-// 対応しなければ（脚の数が違うなど）並べて再生
+// 対応しなければ（脚の数が違うなど）並べて再生。列の続きを探した結果なら、列の全体に候補をつないで再生する
 async function openTransition(i) {
   const r = S.results[i], q = S.query;
   const [qm, rm] = await Promise.all([getMotion(q.clip), getMotion(r.clip)]);
   const next = q.direction === 'next';
   const [A, ai, B, bi] = next ? [qm, r.query_frame, rm, r.frame] : [rm, r.frame, qm, r.query_frame];
   const pairs = (r.pairs || []).map(([x, y]) => (next ? [x, y] : [y, x]));     // [A の末端, B の末端]
+  const chain = q.chain && S.chain ? await chainSegs(r.query_frame) : null;
   leaveDoll();
   clearActors();
   S.selResult = i;
   $('vpEmpty').classList.add('hidden');
   $('btnEndCompare').classList.add('hidden');
   const at = (m, k) => fmtF(m.src[Math.max(0, Math.min(k, m.T - 1))]);
-  const head = `<span class="q">${esc(clipLabel(A.name))}（${at(A, ai)} まで）</span> → <span class="r">${esc(clipLabel(B.name))}（${at(B, bi)} から）</span>`;
+  const head = `<span class="q">${chain ? `列（${chain.length} 本）の ${esc(clipLabel(A.name))}` : esc(clipLabel(A.name))}（${at(A, ai)} まで）</span> → <span class="r">${esc(clipLabel(B.name))}（${at(B, bi)} から）</span>`;
   if (!r.matched) {           // 末端が対応しない: 元をつなぐ点で止め、先をつなぐ点から並べて再生
     const ri = Math.round(srcToIdx(rm, r.src_frame)), n2 = Math.round(2 * rm.fps);
     S.cur = rm; S.range = next ? [r.src_frame, rm.src[Math.min(rm.T - 1, ri + n2)]] : [rm.src[Math.max(0, ri - n2)], r.src_frame];
@@ -669,14 +681,12 @@ async function openTransition(i) {
     S.t = srcToIdx(rm, S.range[0]);
     $('vpTitle').innerHTML = head + '<br><span class="muted">脚の数などが違い、つないで再生できないので並べて再生します</span>';
   } else {
-    const lead = Math.max(0.5, +$('transLead').value || 2), blend = +$('transBlend').value;
-    const j = joinMotions(A, ai, B, bi, pairs, { lead, blend, align: $('transAlign').checked });
-    S.cur = j.mB; S.range = j.blend; S.compare = null;
-    actors.main = new Actor(j.mB, 'r');
-    actors.a = new Actor(j.mA, 'q'); actors.a.noTrail = true;
-    S.joined = { seam: j.seam };
-    S.t = Math.max(0, j.seam - Math.round(lead * j.mB.fps));
-    $('vpTitle').innerHTML = head + `<br><span class="muted">つないだプレビュー（${blend ? `ブレンド ${blend} 秒` : 'ブレンドなし'}${$('transAlign').checked ? '・位置と向きをそろえる' : ''}${j.sameRig ? '' : '・つなぎ目で骨格が切り替わる'}）</span>`;
+    const lead = Math.max(0.5, +$('transLead').value || 2), blend = +$('transBlend').value, n = Math.round(lead * A.fps);
+    const segs = chain ? [...chain, { m: B, from: bi, to: bi + n, pairs }]
+      : [{ m: A, from: ai - n, to: ai }, { m: B, from: bi, to: bi + n, pairs }];
+    const j = showJoined(segs, blend);
+    S.t = Math.max(0, j.seams[j.seams.length - 1] - n);
+    $('vpTitle').innerHTML = head + `<br><span class="muted">つないだプレビュー（${blend ? `ブレンド ${blend} 秒` : 'ブレンドなし'}${$('transAlign').checked ? '・位置と向きをそろえる' : ''}${j.layers[j.layers.length - 1].same ? '' : '・つなぎ目で骨格が切り替わる'}）</span>`;
   }
   if (S.pinsClip !== S.cur.name) { S.pins = []; S.pinsClip = S.cur.name; }
   layoutActors(); frameActors(true);
@@ -686,109 +696,226 @@ async function openTransition(i) {
   await loadTags();
   renderInfo();
 }
+// つないだ動きを作って、区間ごとの動きを置く（最後の区間が actors.main。青と橙が交互）
+function showJoined(segs, blend) {
+  const j = buildChain(segs, { blend, align: $('transAlign').checked });
+  const n = j.layers.length;
+  const list = j.layers.map((L, k) => { const a = new Actor(L.m, (n - 1 - k) % 2 ? 'q' : 'r'); if (k < n - 1) a.noTrail = true; return a; });
+  actors.main = list[n - 1];
+  S.cur = j.layers[n - 1].m; S.range = null; S.compare = null;
+  S.joined = { layers: j.layers, actors: list, bands: j.bands };
+  return j;
+}
+
+// ---------------------------------------------------------------------------
+//  つなぎの列: 接続の候補を順に足していき、ひと続きで再生する（プレビューだけ。元のクリップは変えない）
+//  S.chain.segs = [{clip, from, to, pairs}]（from・to はサンプル番号。to が null ならクリップの終わりまで）
+// ---------------------------------------------------------------------------
+async function chainSegs(lastTo) {
+  const segs = S.chain.segs.map((s) => ({ ...s }));
+  if (lastTo != null) segs[segs.length - 1].to = lastTo;
+  const ms = await Promise.all(segs.map((s) => getMotion(s.clip)));
+  return segs.map((s, k) => ({ ...s, m: ms[k] }));
+}
+// 結果 i を列に足し、足した候補の続きを探す
+async function chainAdd(i) {
+  const r = S.results[i], q = S.query;
+  if (!r || q?.mode !== 'transition') return;
+  if (q.direction !== 'next') return toast('列に足せるのは［後につなぐ］の結果です', true);
+  if (!r.matched) return toast('末端が対応しない候補（別骨格）は、つないで再生できないので列に足せません', true);
+  const seg = { clip: r.clip, from: r.frame, to: null, pairs: r.pairs };
+  if (q.chain && S.chain) {
+    S.chain.segs[S.chain.segs.length - 1].to = r.query_frame;
+    S.chain.segs.push(seg);
+  } else {
+    if (S.chain && S.chain.segs.length > 1) toast('新しい列を始めました（前の列は消えます）', false, 2500);
+    S.chain = { segs: [{ clip: q.clip, from: 0, to: r.query_frame }, seg] };
+  }
+  renderChain();
+  await openChain(true);
+  await chainSearch(false);
+}
+// 列の最後のクリップの続きを探す（［今のフレームでつなぐ］なら、最後の区間の今のフレームから）
+function chainSpec(atCur = $('transAtCur').checked) {
+  const last = S.chain.segs[S.chain.segs.length - 1], m = S.motions.get(last.clip);
+  let f = null;
+  if (atCur) {
+    const L = S.joined?.layers?.[S.joined.layers.length - 1];
+    if (!S.cur?.chainView || !L || S.t < L.start) throw new Error('列の最後のクリップ（橙）の中のフレームを選んでください');
+    f = m.src[Math.min(m.T - 1, last.from + Math.round(S.t - L.start))];
+  }
+  const anywhere = $('transAnywhere').checked;
+  return { route: 'search/transition', body: { ...searchCommon(), clip: last.clip, direction: 'next', weights: transWeights(), frame: f, anywhere },
+    q: { mode: 'transition', clip: last.clip, direction: 'next', frame: f, anywhere, chain: true },
+    label: `接続: 列（${S.chain.segs.length} 本）の後${anywhere ? '（候補の途中も）' : ''}` };
+}
+async function chainSearch(atCur) {
+  if (!S.chain) return;
+  document.querySelector('input[name=mode][value=transition]').checked = true;
+  document.querySelector('input[name=transDir][value=next]').checked = true;
+  updateModeUI();
+  let spec;
+  try { spec = chainSpec(atCur); } catch (e) { return toast(e.message, true, 6000); }
+  await execSearch(spec, { record: false });
+}
+// 列の全体を再生する
+async function openChain(atLast = false) {
+  if (!S.chain) return;
+  const segs = await chainSegs(null);
+  leaveDoll();
+  clearActors();
+  S.selResult = -1;
+  $('vpEmpty').classList.add('hidden');
+  $('btnEndCompare').classList.add('hidden');
+  const blend = +$('transBlend').value;
+  const j = showJoined(segs, blend);
+  S.cur.chainView = true;
+  S.t = atLast && j.seams.length ? Math.max(0, j.seams[j.seams.length - 1] - Math.round(2 * S.cur.fps)) : 0;
+  $('vpTitle').innerHTML = `つなぎの列（${segs.length} 本・${(j.T / S.cur.fps).toFixed(1)} 秒）: ` +
+    segs.map((s, k) => `<span class="${(segs.length - 1 - k) % 2 ? 'q' : 'r'}">${esc(clipLabel(s.clip))}</span>`).join(' → ');
+  layoutActors(); frameActors(true);
+  onRangeChanged(true);
+  renderClipList(); renderResults(); renderPins();
+  setPlaying(true);
+  await loadTags();
+  renderInfo();
+}
+function renderChain() {
+  const box = $('chainBox'), segs = S.chain?.segs || [];
+  box.classList.toggle('hidden', segs.length < 2);
+  if (segs.length < 2) return;
+  $('chainList').innerHTML = segs.map((s, k) => {
+    const m = S.motions.get(s.clip), f = (x) => (m ? fmtF(m.src[Math.min(m.T - 1, x)]) : x);
+    return `<li><span class="n">${k + 1}</span><span class="name" title="${esc(s.clip)}">${esc(clipLabel(s.clip))}</span>` +
+      `<span class="rng">${f(s.from)}–${s.to == null ? '終わり' : f(s.to)}</span></li>`;
+  }).join('');
+}
+$('btnChainPlay').onclick = () => guard(() => openChain());
+$('btnChainNext').onclick = () => guard(() => chainSearch());
+$('btnChainPop').onclick = () => guard(async () => {
+  if (!S.chain) return;
+  S.chain.segs.pop();
+  S.chain.segs[S.chain.segs.length - 1].to = null;
+  if (S.chain.segs.length < 2) { S.chain = null; renderChain(); return; }
+  renderChain();
+  await openChain(true);
+});
+$('btnChainClear').onclick = () => { S.chain = null; renderChain(); };
 function sameRig(A, B) {
   return A.J === B.J && A.parents.every((p, j) => p === B.parents[j]) && A.hub === B.hub;
 }
-// A のフレーム ai の次に B のフレーム bi が来るようにつなぐ（つなぎ目の前後 lead 秒）。戻り値の mA・mB は同じ長さで、
-// つなぎ目（seam）までは mA、後は mB を見せる。pairs: 対応する末端 [A の番号, B の番号]。
-// 骨格が違うときは、B の大きさを脚の長さで A にそろえる。align: B の位置と向きを、A の端から 1 フレーム進んだところに
+// 区間 segs = [{m, from, to, pairs}] を順につなぐ（区間 k の from は区間 k-1 の to の次のフレームとして続く）。
+// 戻り値の layers は区間ごとの動き（どれも同じ長さ T）で、区間 k は [start, end] のあいだだけ見せる（前は最初の姿勢、
+// 後は最後の姿勢のまま）。pairs: 前の区間と対応する末端 [前の番号, この区間の番号]。
+// 骨格が違うときは、大きさを脚の長さで前の区間にそろえる。align: 位置と向きを、前の区間の端から 1 フレーム進んだところに
 // そろえる。blend: つなぎ目の段差（脚の先の中心に対する位置の差）を、つないだ後の blend 秒で少しずつ消す。
 // 同じ骨格ならすべての骨、違う骨格なら対応した末端とその枝（体の中心の骨から末端まで、遠いほど大きく）を動かす。
 // 元のクリップは変えない（プレビューだけ）
-function joinMotions(A, ai, B, bi, pairs, { lead = 2, blend = 0.2, align = true } = {}) {
-  const fps = A.fps, JA = A.J, JB = B.J, same = sameRig(A, B);
-  ai = Math.max(0, Math.min(A.T - 1, Math.round(ai))); bi = Math.max(0, Math.min(B.T - 1, Math.round(bi)));
-  const a0 = Math.max(0, ai - Math.round(lead * fps)), b1 = Math.min(B.T - 1, bi + Math.round(lead * fps));
-  const na = ai - a0 + 1, nb = b1 - bi + 1, T = na + nb;
-  const scale = same ? 1 : (B.L / (B.leg_chain || B.L)) / (A.L / (A.leg_chain || A.L));
-  // A: つなぎ目の後は最後の姿勢のまま（見せない）
-  const posA = new Float32Array(T * JA * 3), fwdA = new Float32Array(T * 2), conA = new Uint8Array(T * A.E);
-  for (let t = 0; t < T; t++) {
-    const k = a0 + Math.min(t, na - 1);
-    posA.set(A.pos.subarray(k * JA * 3, (k + 1) * JA * 3), t * JA * 3);
-    fwdA.set(A.fwd.subarray(k * 2, k * 2 + 2), t * 2);
-    if (t < na) conA.set(A.contacts.subarray(k * A.E, (k + 1) * A.E), t * A.E);
-  }
-  const hubA = (t) => [A.pos[(t * JA + A.hub) * 3], A.pos[(t * JA + A.hub) * 3 + 2]];
-  let rot = 0, tx = 0, tz = 0;
-  if (align) {
-    const [ax, az] = hubA(ai), [px, pz] = hubA(Math.max(0, ai - 1));
-    rot = Math.atan2(A.fwd[ai * 2], A.fwd[ai * 2 + 1]) - Math.atan2(B.fwd[bi * 2], B.fwd[bi * 2 + 1]);
-    const o = (bi * JB + B.hub) * 3, c = Math.cos(rot), s = Math.sin(rot);
-    const bx = B.pos[o] * scale, bz = B.pos[o + 2] * scale;
-    tx = 2 * ax - px - (c * bx + s * bz); tz = 2 * az - pz - (-s * bx + c * bz);
-  }
-  // B: つなぎ目の前は最初の姿勢のまま（見せない）
-  const c = Math.cos(rot), s = Math.sin(rot);
-  const posB = new Float32Array(T * JB * 3), fwdB = new Float32Array(T * 2), conB = new Uint8Array(T * B.E);
-  for (let t = 0; t < T; t++) {
-    const k = bi + Math.max(0, t - na), src = k * JB * 3, dst = t * JB * 3;
-    for (let j = 0; j < JB; j++) {
-      const x = B.pos[src + j * 3] * scale, y = B.pos[src + j * 3 + 1] * scale, z = B.pos[src + j * 3 + 2] * scale;
-      posB[dst + j * 3] = c * x + s * z + tx; posB[dst + j * 3 + 1] = y; posB[dst + j * 3 + 2] = -s * x + c * z + tz;
-    }
-    const fx = B.fwd[k * 2], fz = B.fwd[k * 2 + 1];
-    fwdB[t * 2] = c * fx + s * fz; fwdB[t * 2 + 1] = -s * fx + c * fz;
-    if (t >= na) conB.set(B.contacts.subarray(k * B.E, (k + 1) * B.E), t * B.E);
-  }
-  const nbl = Math.min(nb, Math.round(blend * fps));
-  if (nbl > 0) {
-    // 脚の先の中心（の骨の位置の平均）に対する位置
-    const feet = (m, P, J, t) => {
-      const ls = m.effectors.filter((e) => e.lower), o = [0, 0, 0];
-      if (!ls.length) { for (let a = 0; a < 3; a++) o[a] = P[(t * J + m.hub) * 3 + a]; return o; }
-      for (const e of ls) for (let a = 0; a < 3; a++) o[a] += P[(t * J + e.joint) * 3 + a] / ls.length;
-      return o;
-    };
-    const ta = na - 1, tp = Math.max(0, na - 2);
-    const fa = feet(A, posA, JA, ta), fp = feet(A, posA, JA, tp), fb = feet(B, posB, JB, na);
-    const predA = (j, a) => 2 * (posA[(ta * JA + j) * 3 + a] - fa[a]) - (posA[(tp * JA + j) * 3 + a] - fp[a]);
-    const d = new Float32Array(JB * 3), wt = new Float32Array(JB);
-    if (same) {
-      for (let j = 0; j < JB; j++) { wt[j] = 1; for (let a = 0; a < 3; a++) d[j * 3 + a] = predA(j, a) - (posB[(na * JB + j) * 3 + a] - fb[a]); }
-    } else {
-      // 骨ごとに、どの末端の枝か（末端のまとまりの骨は 1、枝の途中は体の中心からの道のりの割合、体の中心の骨は 0）
-      const P0 = (j) => [0, 1, 2].map((a) => posB[(na * JB + j) * 3 + a]);
-      const len = (x, y) => Math.hypot(x[0] - y[0], x[1] - y[1], x[2] - y[2]);
-      const effOf = new Map(B.effectors.map((e, k) => [e.joint, k]));
-      for (const [ea, eb] of pairs) {
-        const ja = A.effectors[ea].joint, jb = B.effectors[eb].joint;
-        const dv = [0, 1, 2].map((a) => predA(ja, a) - (posB[(na * JB + jb) * 3 + a] - fb[a]));
-        for (let j = 0; j < JB; j++) if (B.effector_of[j] === eb) { wt[j] = 1; d.set(dv, j * 3); }
-        // 末端から親へたどり、ほかの末端の枝と合わさる骨（体の中心）の手前までを枝とする
-        const chain = [];
-        for (let p = B.parents[jb]; p >= 0 && p !== B.hub; p = B.parents[p]) {
-          const others = B.effectors.some((e, k) => k !== eb && isAncestorIn(B.parents, p, e.joint));
-          if (others) break;
-          chain.push(p);
-        }
-        if (!chain.length) continue;
-        // 枝の根元からの道のりの割合（根元 0 → 末端 1）
-        const path = [jb, ...chain], top = B.parents[chain[chain.length - 1]];
-        const seg = path.map((j, k) => (k + 1 < path.length ? len(P0(j), P0(path[k + 1])) : top >= 0 ? len(P0(j), P0(top)) : 0));
-        const total = Math.max(1e-6, seg.reduce((x, y) => x + y, 0));
-        let fromTop = total;
-        for (let k = 0; k < path.length; k++) {
-          const j = path[k];
-          if (k > 0 && !effOf.has(j)) { wt[j] = fromTop / total; d.set(dv, j * 3); }
-          fromTop -= seg[k];
-        }
+function buildChain(segs, { blend = 0.2, align = true } = {}) {
+  const fps = segs[0].m.fps;
+  const sg = segs.map((s) => {
+    const from = Math.max(0, Math.min(s.m.T - 1, Math.round(s.from)));
+    const to = Math.max(from, Math.min(s.m.T - 1, Math.round(s.to ?? s.m.T - 1)));
+    return { ...s, from, to, n: to - from + 1 };
+  });
+  let T = 0;
+  for (const s of sg) { s.start = T; T += s.n; s.end = T - 1; }
+  const layers = [], bands = [];
+  let prev = null;
+  for (const s of sg) {
+    const M = s.m, J = M.J, same = prev ? sameRig(prev.M, M) : true;
+    // 大きさ（最初の区間の単位）・向き・位置
+    let scale = 1, rot = 0, tx = 0, tz = 0;
+    if (prev) {
+      const A = prev.M;
+      scale = prev.scale * (same ? 1 : (M.L / (M.leg_chain || M.L)) / (A.L / (A.leg_chain || A.L)));
+      if (align) {
+        const ta = s.start - 1, tp = Math.max(0, ta - 1), P = prev.pos, h = A.hub;
+        const ax = P[(ta * A.J + h) * 3], az = P[(ta * A.J + h) * 3 + 2], px = P[(tp * A.J + h) * 3], pz = P[(tp * A.J + h) * 3 + 2];
+        rot = Math.atan2(prev.fwd[ta * 2], prev.fwd[ta * 2 + 1]) - Math.atan2(M.fwd[s.from * 2], M.fwd[s.from * 2 + 1]);
+        const o = (s.from * J + M.hub) * 3, c = Math.cos(rot), sn = Math.sin(rot);
+        const bx = M.pos[o] * scale, bz = M.pos[o + 2] * scale;
+        tx = 2 * ax - px - (c * bx + sn * bz); tz = 2 * az - pz - (-sn * bx + c * bz);
       }
     }
-    for (let k = 0; k < nbl; k++) {
-      const u = (k + 1) / (nbl + 1), w = 1 - u * u * (3 - 2 * u);     // なめらかに 1 → 0
-      const dst = (na + k) * JB * 3;
-      for (let j = 0; j < JB; j++) if (wt[j]) for (let a = 0; a < 3; a++) posB[dst + j * 3 + a] += d[j * 3 + a] * w * wt[j];
+    const c = Math.cos(rot), sn = Math.sin(rot);
+    const pos = new Float32Array(T * J * 3), fwd = new Float32Array(T * 2), con = new Uint8Array(T * M.E);
+    for (let t = 0; t < T; t++) {
+      const k = s.from + Math.max(0, Math.min(t - s.start, s.n - 1)), src = k * J * 3, dst = t * J * 3;
+      for (let j = 0; j < J; j++) {
+        const x = M.pos[src + j * 3] * scale, y = M.pos[src + j * 3 + 1] * scale, z = M.pos[src + j * 3 + 2] * scale;
+        pos[dst + j * 3] = c * x + sn * z + tx; pos[dst + j * 3 + 1] = y; pos[dst + j * 3 + 2] = -sn * x + c * z + tz;
+      }
+      const fx = M.fwd[k * 2], fz = M.fwd[k * 2 + 1];
+      fwd[t * 2] = c * fx + sn * fz; fwd[t * 2 + 1] = -sn * fx + c * fz;
+      if (t >= s.start && t <= s.end) con.set(M.contacts.subarray(k * M.E, (k + 1) * M.E), t * M.E);
     }
+    if (prev) {
+      const nbl = Math.min(s.n, Math.round(blend * fps));
+      bands.push([s.start - 1, s.start - 1 + Math.max(1, nbl)]);
+      if (nbl > 0) blendSeam(prev.M, prev.pos, M, pos, s.start, nbl, same, s.pairs || []);
+    }
+    const cur = { M, pos, fwd, con, scale };
+    layers.push({ ...s, same, motion: cur });
+    prev = cur;
   }
   const src = Array.from({ length: T }, (_, t) => t);
-  const name = `接続: ${clipLabel(A.name)} → ${clipLabel(B.name)}`;
-  const common = { name, joined: true, file: '', take: '', stats: null, describe: '', T, frames: T, src, src_frames: src, src_fps: fps, fps };
-  return {
-    mA: { ...A, ...common, pos: posA, fwd: fwdA, contacts: conA },
-    mB: { ...B, ...common, pos: posB, fwd: fwdB, contacts: conB },
-    seam: na - 1, blend: [na - 1, na - 1 + Math.max(1, nbl)], sameRig: same,
+  const common = { joined: true, file: '', take: '', stats: null, describe: '', T, frames: T, src, src_frames: src, src_fps: fps, fps };
+  const name = '接続: ' + sg.map((s) => clipLabel(s.m.name)).join(' → ');
+  for (const L of layers) L.m = { ...L.motion.M, ...common, name, pos: L.motion.pos, fwd: L.motion.fwd, contacts: L.motion.con };
+  return { layers: layers.map(({ m, start, end, same }) => ({ m, start, end, same })), T, bands, seams: layers.slice(1).map((L) => L.start - 1) };
+}
+// つなぎ目の段差を消す: 前の区間（posA、つなぎ目は ta = na - 1）を 1 フレーム先へ延ばした姿勢と、この区間の最初の姿勢
+// （posB のフレーム na）の差を、na から nbl フレームで 1 → 0 に減らしながら posB に足す
+function blendSeam(A, posA, B, posB, na, nbl, same, pairs) {
+  const JA = A.J, JB = B.J;
+  // 脚の先の中心（の骨の位置の平均）に対する位置
+  const feet = (m, P, J, t) => {
+    const ls = m.effectors.filter((e) => e.lower), o = [0, 0, 0];
+    if (!ls.length) { for (let a = 0; a < 3; a++) o[a] = P[(t * J + m.hub) * 3 + a]; return o; }
+    for (const e of ls) for (let a = 0; a < 3; a++) o[a] += P[(t * J + e.joint) * 3 + a] / ls.length;
+    return o;
   };
+  const ta = na - 1, tp = Math.max(0, na - 2);
+  const fa = feet(A, posA, JA, ta), fp = feet(A, posA, JA, tp), fb = feet(B, posB, JB, na);
+  const predA = (j, a) => 2 * (posA[(ta * JA + j) * 3 + a] - fa[a]) - (posA[(tp * JA + j) * 3 + a] - fp[a]);
+  const d = new Float32Array(JB * 3), wt = new Float32Array(JB);
+  if (same) {
+    for (let j = 0; j < JB; j++) { wt[j] = 1; for (let a = 0; a < 3; a++) d[j * 3 + a] = predA(j, a) - (posB[(na * JB + j) * 3 + a] - fb[a]); }
+  } else {
+    // 骨ごとに、どの末端の枝か（末端のまとまりの骨は 1、枝の途中は体の中心からの道のりの割合、体の中心の骨は 0）
+    const P0 = (j) => [0, 1, 2].map((a) => posB[(na * JB + j) * 3 + a]);
+    const len = (x, y) => Math.hypot(x[0] - y[0], x[1] - y[1], x[2] - y[2]);
+    const effOf = new Map(B.effectors.map((e, k) => [e.joint, k]));
+    for (const [ea, eb] of pairs) {
+      const ja = A.effectors[ea].joint, jb = B.effectors[eb].joint;
+      const dv = [0, 1, 2].map((a) => predA(ja, a) - (posB[(na * JB + jb) * 3 + a] - fb[a]));
+      for (let j = 0; j < JB; j++) if (B.effector_of[j] === eb) { wt[j] = 1; d.set(dv, j * 3); }
+      // 末端から親へたどり、ほかの末端の枝と合わさる骨（体の中心）の手前までを枝とする
+      const chain = [];
+      for (let p = B.parents[jb]; p >= 0 && p !== B.hub; p = B.parents[p]) {
+        const others = B.effectors.some((e, k) => k !== eb && isAncestorIn(B.parents, p, e.joint));
+        if (others) break;
+        chain.push(p);
+      }
+      if (!chain.length) continue;
+      // 枝の根元からの道のりの割合（根元 0 → 末端 1）
+      const path = [jb, ...chain], top = B.parents[chain[chain.length - 1]];
+      const seg = path.map((j, k) => (k + 1 < path.length ? len(P0(j), P0(path[k + 1])) : top >= 0 ? len(P0(j), P0(top)) : 0));
+      const total = Math.max(1e-6, seg.reduce((x, y) => x + y, 0));
+      let fromTop = total;
+      for (let k = 0; k < path.length; k++) {
+        const j = path[k];
+        if (k > 0 && !effOf.has(j)) { wt[j] = fromTop / total; d.set(dv, j * 3); }
+        fromTop -= seg[k];
+      }
+    }
+  }
+  for (let k = 0; k < nbl; k++) {
+    const u = (k + 1) / (nbl + 1), w = 1 - u * u * (3 - 2 * u);     // なめらかに 1 → 0
+    const dst = (na + k) * JB * 3;
+    for (let j = 0; j < JB; j++) if (wt[j]) for (let a = 0; a < 3; a++) posB[dst + j * 3 + a] += d[j * 3 + a] * w * wt[j];
+  }
 }
 function isAncestorIn(parents, a, b) { for (let p = b; p >= 0; p = parents[p]) if (p === a) return true; return false; }
 
@@ -922,6 +1049,7 @@ function renderQueryDesc() {
   const d = $('queryDesc');
   if (mode() === 'filter') { d.innerHTML = `${icon('filter')} 下の条件で一覧`; return; }
   if (mode() === 'transition') {
+    if (S.cur?.chainView && S.chain) { d.innerHTML = `<span class="q">列（${S.chain.segs.length} 本）</span> ・ ${$('transAtCur').checked ? '最後の区間の今のフレーム' : '最後'} → ${$('transAnywhere').checked ? '候補のどこか' : '候補の冒頭'}`; return; }
     if (!S.cur || S.cur.joined) { d.innerHTML = '<span class="muted">クリップを開いてください</span>'; return; }
     const here = $('transAtCur').checked ? `${fmtF(curFrame())} f` : null, cand = $('transAnywhere').checked ? '候補のどこか' : null;
     d.innerHTML = `<span class="q">${esc(S.cur.name)}</span> ・ ` + (transDir() === 'next'
@@ -973,7 +1101,8 @@ function buildSearchSpec() {
   const md = mode(), src = poseSrc();
   const needClip = md === 'similar' || md === 'transition' || (md === 'poses' && src === 'clip');
   if (needClip && !S.cur) throw new Error('クリップを選んでください');
-  if (needClip && S.cur.joined) throw new Error('つないだプレビューではなく、クリップを開いてください');
+  if (md === 'transition' && S.cur?.chainView && S.chain) return chainSpec();
+  if (needClip && S.cur.joined) throw new Error('つないだプレビューではなく、クリップを開いてください（列の続きは、列を再生してから探します）');
   const common = searchCommon();
   if (md === 'transition') {
     const dir = transDir();
@@ -1274,7 +1403,7 @@ function renderResults() {
     return;
   }
   if (q.mode === 'transition') {
-    $('resultHead').innerHTML = `${icon('link')} <span style="color:var(--q)">${esc(clipLabel(q.clip))}</span>${q.frame != null ? ` ${fmtF(q.frame)} f` : ''} の${q.direction === 'next' ? '後' : '前'}につながる候補${q.anywhere ? '（候補の途中も）' : ''}`;
+    $('resultHead').innerHTML = `${icon('link')} ${q.chain ? '列の最後の ' : ''}<span style="color:var(--q)">${esc(clipLabel(q.clip))}</span>${q.frame != null ? ` ${fmtF(q.frame)} f` : ''} の${q.direction === 'next' ? '後' : '前'}につながる候補${q.anywhere ? '（候補の途中も）' : ''}`;
     $('resultHead').title = '接続コストは小さいほどつながりやすい順です（確率ではなく、同じ検索の結果どうしでだけ比べられます）。帯は項目ごとの内訳（重みを掛けた値）。クリックでつないで再生します。';
     const parts = S.state?.transition_parts || [];
     const hi = Math.max(...S.results.map((r) => r.cost), 1e-9);
@@ -1286,7 +1415,7 @@ function renderResults() {
       const bar = parts.map((p) => `<div class="tp-${p.key}" style="width:${(100 * r.weighted[p.key] / hi).toFixed(1)}%"></div>`).join('');
       const worst = parts.reduce((a, p) => (r.weighted[p.key] > r.weighted[a.key] ? p : a), parts[0] || { key: '' });
       return `<li data-i="${i}" class="${i === S.selResult ? 'sel' : ''}">
-        <div class="top"><span class="rank">${i + 1}</span>${srcChip(r.source)}<span class="name" title="${esc(r.file || '')}">${esc(shortName(r))}</span>${badges}<span class="rowacts">${resultActs()}</span></div>
+        <div class="top"><span class="rank">${i + 1}</span>${srcChip(r.source)}<span class="name" title="${esc(r.file || '')}">${esc(shortName(r))}</span>${badges}<span class="rowacts">${q.direction === 'next' && r.matched ? `<button class="icon-btn xs" data-act="chain" title="つなぎの列に足して、続きを探す">${icon('plus')}</button>` : ''}${resultActs()}</span></div>
         <div class="sub"><span title="${q.direction === 'next' ? '候補の入り口' : '候補の出口'}のフレーム（端の止まった余白は読み飛ばす）">${q.direction === 'next' ? '入り' : '出'} ${fmtF(r.src_frame)}</span><span title="接続コスト（小さいほどつながりやすい）">${r.cost.toFixed(2)}</span>${worst?.label ? `<span title="一番大きな差">差: ${esc(worst.label)}</span>` : ''}</div>
         <div class="tbar" title="${esc(tip)}">${bar}</div></li>`;
     }).join('') || '<li class="muted">候補がありません</li>';
@@ -1705,6 +1834,7 @@ function resultAct(e) {
   const i = +b.closest('[data-i]').dataset.i;
   if (b.dataset.act === 'similar') guard(() => searchFromResult(i));
   if (b.dataset.act === 'collect') { const r = S.results[i]; guard(() => addToCollection(r.clip, r.start, r.end)); }
+  if (b.dataset.act === 'chain') guard(() => chainAdd(i));
   return true;
 }
 $('resultList').addEventListener('click', (e) => { if (resultAct(e)) return; const li = e.target.closest('li[data-i]'); if (li) guard(() => openResult(+li.dataset.i)); });

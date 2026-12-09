@@ -344,3 +344,8 @@ table.keys td { padding: 5px 0; }
 .tbar .tp-velocity { background: var(--part-velocity); }
 .tbar .tp-root { background: var(--part-root); }
 .tbar .tp-contact { background: var(--part-contact); }
+
+/* つなぎの列 */
+#chainBox { margin-top: 8px; border-top: 1px solid var(--border); padding-top: 6px; }
+#chainList .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+#chainList .rng { color: var(--text-muted); font-size: 11px; flex: none; }
