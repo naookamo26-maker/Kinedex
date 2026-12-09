@@ -50,6 +50,7 @@
     <symbol id="i-stack" viewBox="0 0 24 24"><path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM16.5 13.5v6M13.5 16.5h6"/></symbol>
     <symbol id="i-save" viewBox="0 0 24 24"><path d="M5 3h11l3 3v15H5zM8 3v5h7V3M8 21v-7h8v7"/></symbol>
     <symbol id="i-warn" viewBox="0 0 24 24"><path d="M12 3l10 18H2zM12 10v5M12 18h.01"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M8 8h12v12H8zM16 8V4H4v12h4"/></symbol>
     <symbol id="i-grid" viewBox="0 0 24 24"><path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z"/></symbol>
     <symbol id="i-filesearch" viewBox="0 0 24 24"><path d="M13 21H6V3h8l4 4v4M14 3v4h4M15.5 13a3 3 0 100 6 3 3 0 000-6zM17.7 18.2L20 20.5"/></symbol>
     <symbol id="i-clock" viewBox="0 0 24 24"><path d="M12 3a9 9 0 100 18 9 9 0 000-18zM12 7v5l3 2"/></symbol>
@@ -81,6 +82,7 @@
         <select id="filterTag" title="タグで絞り込み"><option value="">すべてのタグ</option></select>
         <select id="filterSkel" title="骨格で絞り込み"><option value="">すべての骨格</option></select>
         <button id="btnSkels" class="icon-btn sm" title="骨格の種類の一覧（クリックでその骨格に絞り込み）"><svg class="i"><use href="#i-doll"/></svg></button>
+        <button id="btnDupes" class="icon-btn sm" title="重複・ほぼ同じ動きのクリップを探す（コピー・左右反転・速さだけ違うものなど。今の絞り込みの中から）"><svg class="i"><use href="#i-copy"/></svg></button>
       </div>
     </div>
     <ul id="clipList" class="list"></ul>
@@ -379,6 +381,8 @@
       <tr><th>軌跡</th><td>［描く］で人形の前をドラッグ（描いた順が時間の順）。結果では描いた線＝紫、実際の通り道＝橙</td></tr>
       <tr><th>色</th><td><span class="sw" style="background:#4aa3ff"></span>左 <span class="sw" style="background:#ff5a5a"></span>右 <span class="sw" style="background:#ffd24a"></span>中央 <span class="sw" style="background:#fff"></span>ハブ ・ クエリ<span class="sw" style="background:#7fc0ff"></span> 結果<span class="sw" style="background:#ffb366"></span> ・ タグ 人<span class="sw" style="background:#49b36b"></span> 自動<span class="sw" style="background:#6f6f6f"></span> 提案<span class="sw" style="background:#9168cc"></span></td></tr>
       <tr><th>箱</th><td>結果の ☆ か B キーで、クリップの区間をコレクション（箱）に入れます。インデックスのフォルダに保存するので、フォルダごと共有できます。</td></tr>
+      <tr><th>続ける</th><td>結果の虫めがねで、その区間に似たものを続けて探します。［検索］の「履歴・保存した検索」で前の検索をもう一度（＋で保存）。</td></tr>
+      <tr><th>整理</th><td>［タグ］の［提案をまとめて確認］で提案をタイルで並べて採用・却下します。左の一覧の重ねた四角のアイコンで、ほぼ同じ動きのクリップの組を探します（絞り込んでいればその中から）。</td></tr>
       <tr><th>参考</th><td>FBX を画面にドロップするか Ctrl+O で選ぶと、その動き全体に似た区間を探します（インデックスには入れません）。</td></tr>
       <tr><th>一覧</th><td>［結果］の右上のタイルのアイコン（T）で、結果を小さなプレビューで並べます。マウスを乗せると一致した区間を繰り返し、線は手先・足先の通り道です。クリックで並べて再生します。</td></tr>
       <tr><th>複数</th><td>上のバーの重ねたアイコンで、インデックスを足してまとめて検索できます。結果の色付きの印が、どのインデックスのクリップかを表します。</td></tr>

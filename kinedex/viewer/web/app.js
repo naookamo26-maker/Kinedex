@@ -596,6 +596,7 @@ async function openClip(name, opts = {}) {
 async function openResult(i) {
   const r = S.results[i], q = S.query;
   if (!r || !q) return;
+  if (q.mode === 'dupes') Object.assign(q, { clip: r.q.clip, start: r.q.start, end: r.q.end });   // 組ごとに a をクエリにする
   if (q.mode === 'filter' || q.mode === 'collection') {
     S.selResult = i;
     await openClip(r.clip, { keepResult: true, range: q.mode === 'collection' ? [r.start, r.end] : undefined });
@@ -703,6 +704,7 @@ function renderClipList() {
     if (tag && !c.user_tags.includes(tag) && !c.auto_tags.includes(tag)) return false;
     return true;
   });
+  S.visibleClips = list;
   $('clipCount').textContent = `${list.length} / ${S.state.clips.length} 本`;
   const qn = S.query?.clip;
   const LIMIT = 3000;
@@ -858,6 +860,23 @@ async function execSearch(spec, { record = true } = {}) {
 function searchFromResult(i) {
   const r = S.results[i]; if (!r) return;
   return execSearch(similarSpec(r.clip, r.start, r.end));
+}
+
+// ---------------------------------------------------------------------------
+//  重複・ほぼ同じ動きのクリップ（左の一覧で絞り込んでいれば、その中から探す）
+// ---------------------------------------------------------------------------
+$('btnDupes').onclick = () => guard(async () => {
+  const vis = (S.visibleClips || []).filter((c) => !c.external);
+  const all = vis.length === S.state.clips.filter((c) => !c.external).length;
+  if (vis.length < 2) return toast('比べるクリップが 2 本以上必要です');
+  renderJob(await api('dupes', all ? {} : { names: vis.map((c) => c.name) }));
+});
+async function showDupes() {
+  const r = await api('dupes');
+  if (!r.results) return;
+  S.query = { mode: 'dupes', total: r.total }; S.results = r.results; S.selResult = -1;
+  renderResults(); renderTiles(); showTab('results');
+  toast(r.results.length ? `重複の候補が ${r.results.length} 組見つかりました` : '重複は見つかりませんでした', false, 2500);
 }
 
 // ---------------------------------------------------------------------------
@@ -1052,6 +1071,19 @@ function renderResults() {
       <div class="sub ${col ? '' : 'stats'}">${col ? `<span>${fmtF(r.start)}–${fmtF(r.end)}</span><span>${(r.end_sec - r.start_sec).toFixed(2)}s</span>` : statSummary(r.stats)}</div></li>`).join('');
     return;
   }
+  if (q.mode === 'dupes') {
+    $('resultHead').innerHTML = `${icon('copy')} 重複の候補 ${S.results.length} 組 ・ ${q.total} 本から`;
+    $('resultHead').title = '左のクリップ（青）と右のクリップ（橙）がほぼ同じ動きの組です。クリックで並べて再生します。スコアは小さいほど似ています。';
+    $('resultList').innerHTML = S.results.map((r, i) => {
+      const badges = [r.identical ? '<span class="chip" title="中身がまったく同じ">同一</span>' : '', r.mirrored ? '<span class="chip" title="左右反転で同じ">反転</span>' : '',
+        r.same_skeleton ? '' : '<span class="chip" title="骨格の違うキャラクター">別骨格</span>'].join('');
+      return `<li data-i="${i}" class="${i === S.selResult ? 'sel' : ''}">
+        <div class="top"><span class="rank">${i + 1}</span>${srcChip(r.q.source)}<span class="name" style="color:var(--q)" title="${esc(r.q.file || '')}">${esc(shortName(r.q))}</span></div>
+        <div class="top"><span class="rank">↔</span>${srcChip(r.source)}<span class="name" title="${esc(r.file || '')}">${esc(shortName(r))}</span>${badges}<span class="rowacts">${resultActs()}</span></div>
+        <div class="sub"><span>${(r.end_sec - r.start_sec).toFixed(2)}s</span><span title="スコア（小さいほど似ている）">${r.score.toFixed(3)}</span></div></li>`;
+    }).join('') || '<li class="muted">重複は見つかりませんでした</li>';
+    return;
+  }
   const qd = q.mode === 'trajectory' ? `描いた軌跡（${esc(q.partLabel)}）` : q.motion ? `人形のポーズ ${q.pins.length} 個`
     : `<span style="color:var(--q)">${esc(q.clip)}</span> ` + (q.mode === 'poses' ? `ポーズ ${q.pins.map(fmtF).join(', ')}` : `${fmtF(q.start)}〜${fmtF(q.end)}`);
   $('resultHead').innerHTML = qd;
@@ -1154,7 +1186,7 @@ function renderTiles() {
   if (!on) return;
   const q = S.query, mir = $('optMirror').checked;
   $('tiles').innerHTML = S.results.map((r, i) => `<div class="tile ${i === S.selResult ? 'sel' : ''}" data-i="${i}" title="${esc(r.clip)} ${fmtF(r.start)}–${fmtF(r.end)}">
-    <canvas></canvas><div class="cap"><div class="top"><span class="rank">${i + 1}</span>${srcChip(r.source)}<span class="name">${esc(shortName(r))}</span><span class="rowacts">${resultActs()}</span></div>
+    <canvas></canvas><div class="cap"><div class="top"><span class="rank">${i + 1}</span>${srcChip(r.source)}<span class="name">${q.mode === 'dupes' ? `${esc(shortName(r.q))} ↔ ` : ''}${esc(shortName(r))}</span><span class="rowacts">${resultActs()}</span></div>
     <div class="sub"><span>${(r.end_sec - r.start_sec).toFixed(2)}s</span>${r.score != null ? `<span title="スコア（小さいほど似ている）">${r.score.toFixed(3)}</span>` : ''}${r.mirrored ? '<span>反転</span>' : ''}${q.mode !== 'trajectory' && q.mode !== 'filter' && !r.same_skeleton ? '<span>別骨格</span>' : ''}</div></div></div>`).join('');
   tileState.obs = new IntersectionObserver((ents) => ents.forEach((en) => {
     if (!en.isIntersecting) return;
@@ -1374,6 +1406,7 @@ function renderJob(j) {
     renderJob(nj);
     if (!nj.running) {
       await refreshState(); await loadTags();
+      if (nj.kind === '重複の検出' && !nj.error) return showDupes();
       toast(nj.error ? `${nj.kind}に失敗しました: ${nj.error}` : `${nj.kind}が終わりました`, !!nj.error);
     }
   }), 700);

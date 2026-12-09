@@ -108,6 +108,7 @@ class App(object):
         self.preview_cache = {}            # 名前 → プレビュー（make_preview の形）
         self.stats_cache = {}              # 名前 → クリップの数値（数値の条件で絞るとき）
         self.job = {"running": False, "kind": None, "log": [], "error": None, "done_at": None}
+        self.dupe_result = None            # 重複の検出の結果（最後の 1 回ぶん）
         self.tags_md = _find_tags_md()
         self.settings = self._load_settings()
         self.ws = wsp.Workspace()           # 開いているインデックスの一覧（1 つだけのときも）
@@ -413,6 +414,43 @@ class App(object):
         idx = self._need_index()
         return self.start_job("タグの提案", lambda: ms.suggest_tags(idx, min_confidence=min_confidence))
 
+    def run_dupes(self, p):
+        """重複・ほぼ同じ動きのクリップの組を探す（裏の処理）。結果は dupes() で受け取る"""
+        idx = self._need_index()
+        names = [n for n in (p.get("names") or idx.names()) if n in idx.clips]
+        max_score = float(p.get("max_score", 0.12))
+
+        def fn():
+            self.dupe_result = None
+            ms._log("%d 本のクリップを比べています…" % len(names))
+            res = qy.find_duplicates(idx, max_score=max_score, names=names, mirror=bool(p.get("mirror", True)),
+                                     progress=lambda i, n: ms._log("候補を集めています %d / %d" % (i, n)))
+            self.dupe_result = {"index": id(idx), "results": res, "total": len(names), "max_score": max_score}
+            ms._log("%d 組見つかりました" % len(res))
+
+        return self.start_job("重複の検出", fn)
+
+    def dupes(self):
+        """重複の組を、結果の一覧の形で返す。行は b のクリップ全体、クエリ（q）は a のクリップ全体"""
+        idx = self._need_index()
+        d = self.dupe_result
+        if not d or d["index"] != id(idx):
+            return {"results": None}
+        out = []
+        for x in d["results"]:
+            if x["a"] not in idx.clips or x["b"] not in idx.clips:
+                continue
+            ma, mb = idx.clips[x["a"]], idx.clips[x["b"]]
+            r = {"clip": x["b"], "file": mb.get("file"), "start": mb.get("start"), "end": mb.get("end"),
+                 "start_sec": 0.0, "end_sec": (mb.get("frames", 1) - 1) / max(mb.get("fps", 30.0), 1e-9),
+                 "score": x["score"], "mirrored": x["mirrored"], "identical": x["identical"],
+                 "same_skeleton": x["same_skeleton"],
+                 "q": {"clip": x["a"], "start": ma.get("start"), "end": ma.get("end"), "file": ma.get("file")}}
+            r["source"], r["local"] = self._source(x["b"])
+            r["q"]["source"], r["q"]["local"] = self._source(x["a"])
+            out.append(r)
+        return {"results": out, "total": d["total"], "max_score": d["max_score"]}
+
     # ---- 外部の FBX ------------------------------------------------------
     def load_external(self, path, take=0):
         path = os.path.abspath(os.path.expanduser(path))
@@ -673,6 +711,8 @@ class App(object):
             st = self.store()
             added = None
             if op == "add":
+                if clip not in self._need_index().clips:
+                    raise ValueError("クリップがありません: %s" % clip)
                 tag = str(p["tag"]).strip()
                 if not tag:
                     raise ValueError("タグの名前が空です")
@@ -935,6 +975,8 @@ class Handler(BaseHTTPRequestHandler):
                 r = a.list_dir(p.get("path"))
             elif route == "suggestions":
                 r = a.suggestions(p.get("tag") or None)
+            elif route == "dupes" and method == "GET":
+                r = a.dupes()
             elif route == "collections" and method == "GET":
                 r = a.collections()
             elif route == "prefs" and method == "GET":
@@ -983,6 +1025,8 @@ class Handler(BaseHTTPRequestHandler):
                 r = a.run_auto_tags()
             elif route == "tags/suggest":
                 r = a.run_suggest(float(p.get("min_confidence", 0.7)))
+            elif route == "dupes":
+                r = a.run_dupes(p)
             elif route == "tags/bulk":
                 r = a.tags_bulk(p.get("ops") or [])
             elif route.startswith("tags/"):

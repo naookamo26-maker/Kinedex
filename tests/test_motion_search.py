@@ -274,6 +274,46 @@ def test_storage(root, index_dir):
     check(len(ms.MotionIndex(old).all()) == len(names) - 1, "消したクリップは保存後も消えている")
 
 
+def test_duplicates(idx):
+    print("[重複の検出]")
+    import copy
+    import query as qy
+
+    class Extra(object):          # インデックスに、コピー・速さ違い・左右反転を足したもの
+        def __init__(self):
+            src = idx.get("heroA/punch.fbx")
+            self.x = {}
+            for name, f in (("copy", lambda F: F), ("fast", lambda F: F[np.linspace(0, len(F) - 1, int(len(F) * 0.85)).round().astype(int)]),
+                            ("mirror", ms.mirror_features)):
+                c = copy.copy(src)
+                c.name = "extra/" + name
+                c.F = f(src.F)
+                c.src_frames = src.src_frames[:len(c.F)]
+                self.x[c.name] = c
+
+        def names(self):
+            return idx.names() + sorted(self.x)
+
+        def stats(self):
+            return idx.stats()
+
+        def get(self, n):
+            return self.x.get(n) or idx.get(n)
+
+    res = qy.find_duplicates(Extra())
+    pairs = {frozenset((r["a"], r["b"])): r for r in res}
+    pair = lambda a, b: pairs.get(frozenset((a, b)))
+    for r in res:
+        print("   %-22s ↔ %-22s %.3f%s%s" % (r["a"], r["b"], r["score"], " 反転" if r["mirrored"] else "",
+                                            " 同一" if r["identical"] else ""))
+    check((pair("extra/copy", "heroA/punch.fbx") or {}).get("identical"), "コピーを同一として見つける")
+    check(pair("extra/fast", "heroA/punch.fbx"), "速さだけ違うものを見つける")
+    check((pair("extra/mirror", "heroA/punch.fbx") or {}).get("mirrored"), "左右反転したものを見つける")
+    check(pair("heroA/wave.fbx", "heroA/wave_left.fbx"), "左右の手を入れ替えた wave を見つける")
+    check(not [r for r in res if {r["a"], r["b"]} == {"heroA/walk.fbx", "heroA/run.fbx"}], "歩きと走りは重複にしない")
+    check(not [r for r in res if {r["a"], r["b"]} == {"heroA/walk.fbx", "heroA/walk_fast.fbx"}], "歩幅の違う歩きは重複にしない")
+
+
 def test_window_min():
     print("[区間の最小（複数ポーズの検索の DP）]")
     rng = np.random.default_rng(0)
@@ -317,6 +357,7 @@ def main():
         test_search(idx)
         test_poses(idx)
         test_tags(idx)
+        test_duplicates(idx)
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print()
