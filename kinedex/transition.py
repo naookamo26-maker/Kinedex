@@ -44,6 +44,11 @@ POSE_RATE_SCALE = 0.2       # 姿勢の特徴の変わる速さ（標準偏差/�
 ACCEL_SCALE = 2.0           # 前への加速の差の物差し（×L/秒²）
 PARTS = ("pose", "velocity", "root", "contact")
 PART_NAMES = {"pose": "姿勢", "velocity": "速さ", "root": "移動", "contact": "接地"}
+LOOP_SCORE = 1.5            # loop_check: つなぎ目の加速度が、そばの加速度のこの倍未満ならループ（docs/motion_search.md）
+LOOP_WINDOW = 0.33          # loop_check: つなぎ目のそばとして見る時間（秒。末尾と冒頭のそれぞれ）
+LOOP_FLOOR = 0.05           # loop_check: そばの加速度に足す値（POSE_SCALE 単位/フレーム²。止まって終わるクリップ用）
+LOOP_STILL = 1e-3           # loop_check: 1 フレームの動きがどこでもこれ（POSE_SCALE 単位）未満なら、全く動かない
+LOOP_MIN_FRAMES = 6
 DEFAULT_WEIGHTS = {"pose": 1.0, "velocity": 0.5, "root": 0.5, "contact": 0.25}   # docs/motion_search.md の検証で決めた
 
 
@@ -256,6 +261,49 @@ def pair_costs(sa, ta, sb, tb, pairs="auto"):
         out["contact"] = np.abs(sa.contact_f[ta] - sb.contact_f[tb]).mean(axis=1) * 0.5
     out["root"] = _rms(sa.root_out[ta] - sb.root_in[tb])
     return {k: np.broadcast_to(v, (n,)) for k, v in out.items()}, pairs is not None
+
+
+def _seam_accel(P, k):
+    """末尾の 2 フレーム → 冒頭の k 番目からの 2 フレームと並べたときの、つなぎ目の 2 つの加速度（2 階差分）の大きいほう"""
+    seq = np.concatenate([P[-2:], P[k:k + 2]])
+    return float(_rms(seq[2:] - 2 * seq[1:-1] + seq[:-2]).max())
+
+
+def loop_check(clip):
+    """末尾から冒頭へ、そのままつながるか（ループか）を調べる。
+    末端の位置（接続候補の「姿勢」と同じもの）を、末尾の後ろに冒頭を続けて並べ、つなぎ目の加速度（2 階差分）を、
+    つなぎ目のそば（末尾と冒頭の LOOP_WINDOW 秒）の加速度の最大と比べる。つなぎ目で姿勢が
+    飛ぶ・動きの向きが急に変わると大きくなる。そばの動きと比べるので、止まって終わるクリップの小さなずれも拾い、
+    接地・踏み切りのような急な動きがつなぎ目のそばにあるループは、それを基準にする。
+      score = つなぎ目の加速度 / (そばの加速度の最大 + LOOP_FLOOR)
+    冒頭は 1 フレーム目と 2 フレーム目の、つながるほうを使う（末尾と冒頭に同じポーズを入れる作り方があるため）。
+    端の止まった余白は除く。速さ・移動の特徴は使わない（クリップの端では片側の差分になり、ループでも合わない）。
+    戻り値: {"score", "loop": score < LOOP_SCORE, "frame": 入り口のサンプル番号}。短すぎる・全く動かなければ None"""
+    T = len(clip)
+    E = len(clip.meta.get("sides") or [])
+    if T < LOOP_MIN_FRAMES or not E:
+        return None
+    a, b = trim_frozen(clip)
+    if b - a < LOOP_MIN_FRAMES:
+        return None
+    sl = slots(clip.meta, clip.detail)
+    lower = np.array([x[0] == "lower" for x in sl], dtype=bool)
+    D = clip.detail.astype(float).reshape(T, E, 3)[a:b]
+    if lower.any():                          # ClipStates と同じく、脚の先の中心から、脚の長さでそろえた位置
+        D = D - D[:, lower].mean(axis=1)[:, None]
+        lc, L = float(clip.meta.get("leg_chain") or 0.0), float(clip.meta.get("L") or 0.0)
+        if lc > 0 and L > 0:
+            D = D * (L / lc)
+    P = D / POSE_SCALE
+    if _rms(np.diff(P, axis=0)).max() < LOOP_STILL:
+        return None                          # 全く動かない
+    fps = float(clip.meta.get("fps", ms.SAMPLE_FPS))
+    W = max(2, int(round(LOOP_WINDOW * fps)))
+    A = _rms(P[2:] - 2 * P[1:-1] + P[:-2])
+    typ = float(np.concatenate([A[:W], A[-W:]]).max())
+    k = min((0, 1), key=lambda k: _seam_accel(P, k))
+    score = _seam_accel(P, k) / (typ + LOOP_FLOOR)
+    return {"score": score, "loop": bool(score < LOOP_SCORE), "frame": int(a + k)}
 
 
 def span_frames(c, spans, anywhere, nxt):
