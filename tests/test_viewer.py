@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 
 import numpy as np
 
@@ -184,6 +185,34 @@ class ViewerApiTest(unittest.TestCase):
         self.assertIn("error", self.api("motion?clip=nothing.fbx", ok=False))
         self.assertIn("error", self.api("open", {"index_dir": self.tmp}, ok=False))
 
+
+    def test_preview(self):
+        """0.7.0: 結果の一覧に出す、間引いた骨の位置（インデックスに入れる）"""
+        self.assertTrue(os.path.exists(os.path.join(self.index, "preview.npz")))
+        idle, run = self.api("preview?clip=heroA/idle.fbx"), self.api("preview?clip=heroA/run.fbx")
+        for pv in (idle, run):
+            K, J = len(pv["times"]), pv["joints"]
+            P = np.frombuffer(base64.b64decode(pv["positions"]), np.float32).reshape(K, J, 3)
+            self.assertEqual(len(pv["parents"]), J)
+            self.assertEqual(pv["kind"].count(4), 1)                      # ハブは 1 つ
+            self.assertTrue(np.all(np.diff(pv["times"]) > 0))
+            self.assertAlmostEqual(pv["times"][-1], pv["duration"], places=3)
+            self.assertGreater(P[..., 1].max(), 0.5)
+        self.assertGreater(len(run["times"]), len(idle["times"]))        # 速い動きほどキーが多く残る
+        # キーのあいだを線形に補っても、元の位置との差は許す誤差に収まる
+        m = self.api("motion?clip=heroA/run.fbx")
+        full = np.frombuffer(base64.b64decode(m["positions"]), np.float32).reshape(m["frames"], -1, 3)
+        keep = [j for j, r in enumerate(m["role"]) if r != 3]
+        K = len(run["times"])
+        P = np.frombuffer(base64.b64decode(run["positions"]), np.float32).reshape(K, -1, 3)
+        t = np.arange(m["frames"]) / m["fps"]
+        for j in range(P.shape[1]):
+            for a in range(3):
+                err = np.abs(np.interp(t, run["times"], P[:, j, a]) - full[:, keep[j], a]).max()
+                self.assertLess(err, ms.PREVIEW_TOL * 1.5)
+        # 外部の FBX も（FBX から作って）出せる
+        r = self.api("load_fbx", {"path": os.path.join(self.anims, "heroA", "walk.fbx")})
+        self.assertTrue(self.api("preview?clip=" + urllib.parse.quote(r["name"]))["times"])
 
     # ---- 0.2.0: 数値の条件・人形・軌跡 -------------------------------------
     def test_filter(self):

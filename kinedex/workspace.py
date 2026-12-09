@@ -131,6 +131,10 @@ class MultiIndex(ms.MotionIndex):
                 pass
         return out
 
+    def preview(self, name):
+        w = self._where.get(name)
+        return w[1].preview(w[2]) if w else None
+
     def save(self):
         raise ValueError("ワークスペースは読むだけです。インデックスを作る・更新するときは 1 つずつ行ってください")
 

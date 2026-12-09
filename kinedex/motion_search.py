@@ -95,6 +95,7 @@ except ImportError:
 INDEX_VERSION = 2          # 2: 特徴量を features.npz の 1 ファイルにまとめる（1: clips/*.npz も読める）
 FEATURE_VERSION = 3
 SAMPLE_FPS = 30.0
+PREVIEW_TOL = 0.02         # プレビューの骨の位置を間引くときの許す誤差（×L）。速い動きほどキーが多く残る
 BUILD_SAVE_SEC = 30.0      # インデックス作成の途中で保存する間隔（秒）
 DEFAULT_IGNORE = ("*twist*", "*roll*", "*helper*", "*corrective*", "*_cor_*", "*adjust*", "*_end_site*",
                   # IK・コントロール用の骨（スキンには使われない。メッシュの無い骨だけの FBX でも名前で外す）
@@ -704,6 +705,134 @@ def clip_from_fbx(path, take=0, fps=SAMPLE_FPS, prefix=None, ignore=DEFAULT_IGNO
     return extract_clip(sk, name or os.path.basename(path), ignore, {"file": os.path.abspath(path)})
 
 
+# =============================================================================
+#  プレビュー（ビューアで結果を一覧するための、間引いた骨の位置）
+# =============================================================================
+def rot_to_yup(up, front):
+    """ファイルの上・正面の軸 → ビューア（Y が上、Z が正面）への回転行列"""
+    u = np.asarray(up, dtype=float)
+    f = np.asarray(front, dtype=float)
+    f = f - u * np.dot(f, u)
+    f = f / max(np.linalg.norm(f), 1e-12)
+    x = np.cross(u, f)
+    return np.stack([x, u, f])          # 行がビューアの X, Y, Z
+
+
+def viewer_pose(sk, clip):
+    """sample_skeleton の結果と extract_clip の結果 → ビューア向けの骨の位置と骨の役割。
+    位置は Y が上・Z が正面、体格 L で割り、床が 0。
+    role: 0=ふつう, 1=末端のまとまり, 2=ハブ, 3=計算から外した骨。effector_of: 末端の番号（無ければ -1）"""
+    body = clip.body
+    P = sk["P"].astype(float)                       # (T, J, 3)
+    R = rot_to_yup(body.up, body.fwd_default)
+    L = float(body.L)
+    g = float(clip.meta["ground"])
+    P = (P @ R.T) / L
+    P[..., 1] -= g / L
+    fwd = body.forward_series(sk["P"][:, [sk["names"].index(k) for k in body.keys]]) @ R.T
+    names = list(sk["names"])
+    jidx = {n: i for i, n in enumerate(names)}
+    parents = [jidx[sk["parent_of"].get(n)] if sk["parent_of"].get(n) in jidx else -1 for n in names]
+    role = np.zeros(len(names), dtype=int)
+    eff_of = np.full(len(names), -1, dtype=int)
+    used = set(body.keys)
+    for n in names:
+        if n not in used:
+            role[jidx[n]] = 3
+    for ei, e in enumerate(body.effectors):
+        for mbr in body.members[e]:
+            role[jidx[mbr]] = 1
+            eff_of[jidx[mbr]] = ei
+    role[jidx[body.hub]] = 2
+    return {"P": P, "fwd": fwd[:, [0, 2]], "names": names, "parents": parents, "role": role, "effector_of": eff_of,
+            "effectors": [jidx[e] for e in body.effectors], "sides": [body.side[e] for e in body.effectors], "L": L}
+
+
+def reduce_keys(X, tol=PREVIEW_TOL):
+    """骨の位置 X (T, J, 3) を、キーのあいだを線形に補っても誤差（どの骨でも）が tol 以内になるように間引く。
+    戻り値: 残すフレームの番号。速い動きのところほど多く残る（一定の fps で間引くと速い動きが崩れるため）。"""
+    T = len(X)
+    if T <= 2:
+        return np.arange(T)
+    keep = np.zeros(T, dtype=bool)
+    keep[[0, T - 1]] = True
+    stack = [(0, T - 1)]
+    while stack:
+        a, b = stack.pop()
+        if b - a < 2:
+            continue
+        w = (np.arange(a + 1, b) - a) / float(b - a)
+        mid = X[a] + w[:, None, None] * (X[b] - X[a])
+        err = np.sqrt(((X[a + 1:b] - mid) ** 2).sum(axis=2)).max(axis=1)
+        i = int(np.argmax(err))
+        if err[i] > tol:
+            m = a + 1 + i
+            keep[m] = True
+            stack += [(a, m), (m, b)]
+    return np.flatnonzero(keep)
+
+
+def make_preview(pose, tol=PREVIEW_TOL):
+    """viewer_pose の結果 → プレビュー（計算から外した骨を除き、キーを間引いたもの）。
+    kind: 0=ふつう, 1=左, 2=右, 3=中央（末端のまとまり）, 4=ハブ。tips: 末端の骨（プレビューの中の番号）"""
+    role = pose["role"]
+    kept = [j for j in range(len(role)) if role[j] != 3]
+    pos = {j: i for i, j in enumerate(kept)}
+    parents = []
+    for j in kept:
+        p = pose["parents"][j]
+        while p >= 0 and p not in pos:
+            p = pose["parents"][p]
+        parents.append(pos.get(p, -1))
+    side_kind = {"L": 1, "R": 2}
+    kind = []
+    for j in kept:
+        if role[j] == 2:
+            kind.append(4)
+        elif pose["effector_of"][j] >= 0:
+            kind.append(side_kind.get(pose["sides"][pose["effector_of"][j]], 3))
+        else:
+            kind.append(0)
+    X = pose["P"][:, kept]
+    keys = reduce_keys(X, tol)
+    return {"keys": keys.astype(np.int32), "P": X[keys].astype(np.float16), "fwd": pose["fwd"][keys].astype(np.float16),
+            "parents": np.array(parents, dtype=np.int16), "kind": np.array(kind, dtype=np.int8),
+            "tips": np.array([pos[j] for j in pose["effectors"] if j in pos], dtype=np.int16)}
+
+
+_PREVIEW_KEYS = ("keys", "P", "fwd", "parents", "kind", "tips")
+
+
+def _write_previews(path, previews):
+    """{名前: make_preview の結果} → 1 ファイル（圧縮しない npz）"""
+    names = sorted(previews)
+    data = {"names": np.frombuffer(json.dumps(names, ensure_ascii=False).encode("utf-8"), dtype=np.uint8)}
+    for k in _PREVIEW_KEYS:
+        arrs = [np.asarray(previews[n][k]) for n in names]
+        data["n_" + k] = np.array([a.size for a in arrs], dtype=np.int64)
+        data[k] = np.concatenate([a.reshape(-1) for a in arrs]) if arrs else np.zeros(0)
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        np.savez(f, **data)
+    os.replace(tmp, path)
+
+
+def _read_previews(path):
+    if not os.path.exists(path):
+        return {}
+    with np.load(path) as z:
+        names = json.loads(z["names"].tobytes().decode("utf-8"))
+        cols = {k: (z[k], np.concatenate([[0], np.cumsum(z["n_" + k])])) for k in _PREVIEW_KEYS}
+    out = {}
+    for i, n in enumerate(names):
+        e = {k: a[o[i]:o[i + 1]] for k, (a, o) in cols.items()}
+        J = len(e["parents"])
+        e["P"] = e["P"].reshape(-1, J, 3)
+        e["fwd"] = e["fwd"].reshape(-1, 2)
+        out[n] = e
+    return out
+
+
 def _small_float(x):
     """float16 に収まれば float16 にする（特徴量は L や秒で割った値なので、ふつうは収まる）。"""
     x = np.asarray(x, dtype=np.float32)
@@ -764,11 +893,15 @@ class MotionIndex(object):
     古い形式（INDEX_VERSION 1: clips/*.npz）も読め、次の save() で新しい形式に移す。"""
 
     PACK_NAME = "features.npz"
+    PREVIEW_NAME = "preview.npz"
 
     def __init__(self, index_dir, create=False):
         self.dir = index_dir
         self.manifest_path = os.path.join(index_dir, "index.json")
         self.pack_path = os.path.join(index_dir, self.PACK_NAME)
+        self.preview_path = os.path.join(index_dir, self.PREVIEW_NAME)
+        self._previews = None              # 読んだプレビュー（名前 → dict）
+        self._previews_new = {}            # 足したクリップのプレビュー（save で書く）
         self.clips = {}
         self._cache = {}
         self._stats = None
@@ -823,6 +956,12 @@ class MotionIndex(object):
             self._load_all()
             names = self.names()
             _write_pack(self.pack_path, [self._cache[n] for n in names])
+            if self._previews_new or (self._previews or os.path.exists(self.preview_path)):
+                pv = dict(self._previews if self._previews is not None else _read_previews(self.preview_path))
+                pv.update(self._previews_new)
+                self._previews = {n: pv[n] for n in names if n in pv}
+                _write_previews(self.preview_path, self._previews)
+                self._previews_new = {}
         tmp = self.manifest_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"tool": "motion_search", "version": INDEX_VERSION, "clips": self.clips}, f,
@@ -843,13 +982,32 @@ class MotionIndex(object):
         self._load_all()
         self.clips[clip.name] = clip.meta
         self._cache[clip.name] = clip
+        if getattr(clip, "preview", None) is not None:
+            self._previews_new[clip.name] = clip.preview
         self._changed()
 
     def remove(self, name):
         self._load_all()
         self.clips.pop(name, None)
         self._cache.pop(name, None)
+        self._previews_new.pop(name, None)
+        if self._previews is not None:
+            self._previews.pop(name, None)
         self._changed()
+
+    def preview(self, name):
+        """クリップのプレビュー（make_preview の形）。無ければ None（0.6.0 までに作ったインデックスなど）。"""
+        if name in self._previews_new:
+            return self._previews_new[name]
+        if self._previews is None:
+            self._previews = _read_previews(self.preview_path)
+        return self._previews.get(name)
+
+    def preview_names(self):
+        """プレビューのあるクリップの名前"""
+        if self._previews is None:
+            self._previews = _read_previews(self.preview_path)
+        return set(self._previews) | set(self._previews_new)
 
     def names(self):
         return sorted(self.clips)
@@ -929,6 +1087,7 @@ def build_index(folder, index_dir, patterns=("*.fbx",), recursive=True, prefix=N
     if not files:
         raise RuntimeError("FBX が見つかりません: %s" % folder)
     seen = set()
+    has_preview = idx.preview_names()
     n_new = n_skip = n_fail = 0
     t_start = t_saved = time.time()
     for i, path in enumerate(files):
@@ -936,8 +1095,8 @@ def build_index(folder, index_dir, patterns=("*.fbx",), recursive=True, prefix=N
         st = os.stat(path)
         prev = [n for n, m in idx.clips.items() if m.get("file") == path]
         if not force and prev and all(m.get("mtime") == st.st_mtime and m.get("size") == st.st_size
-                                      and m.get("feature_version") == FEATURE_VERSION
-                                      for m in (idx.clips[n] for n in prev)):
+                                      and m.get("feature_version") == FEATURE_VERSION and n in has_preview
+                                      for n, m in ((n, idx.clips[n]) for n in prev)):
             seen.update(prev)
             n_skip += 1
             continue
@@ -955,6 +1114,7 @@ def build_index(folder, index_dir, patterns=("*.fbx",), recursive=True, prefix=N
                     sk = fbx_reader.sample_skeleton(scene, ti, fps, prefix=prefix)
                     name = rel if len(takes) == 1 else "%s::%s" % (rel, sk["take"])
                     c = extract_clip(sk, name, ignore, {"file": path, "mtime": st.st_mtime, "size": st.st_size})
+                    c.preview = make_preview(viewer_pose(sk, c))
                 except Exception as e:  # 1テイクの失敗でファイル全体を止めない
                     _log("(%d/%d) %s: テイク '%s' をスキップ (%s)" % (i + 1, len(files), rel, tname, e))
                     continue

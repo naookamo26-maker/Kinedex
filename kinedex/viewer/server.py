@@ -92,14 +92,7 @@ def _b64(a, dtype=np.float32):
     return base64.b64encode(np.ascontiguousarray(a, dtype=dtype).tobytes()).decode("ascii")
 
 
-def _rot_to_yup(up, front):
-    """ファイルの上・正面の軸 → ビューア（Y が上、Z が正面）への回転行列"""
-    u = np.asarray(up, dtype=float)
-    f = np.asarray(front, dtype=float)
-    f = f - u * np.dot(f, u)
-    f = f / max(np.linalg.norm(f), 1e-12)
-    x = np.cross(u, f)
-    return np.stack([x, u, f])          # 行がビューアの X, Y, Z
+_rot_to_yup = ms.rot_to_yup
 
 
 class App(object):
@@ -111,6 +104,7 @@ class App(object):
         self.index_dir = None
         self.external = {}                 # 名前 → Clip（インデックスの外の FBX）
         self.motion_cache = {}             # 名前 → API の返り値
+        self.preview_cache = {}            # 名前 → プレビュー（make_preview の形）
         self.stats_cache = {}              # 名前 → クリップの数値（数値の条件で絞るとき）
         self.job = {"running": False, "kind": None, "log": [], "error": None, "done_at": None}
         self.tags_md = _find_tags_md()
@@ -185,6 +179,7 @@ class App(object):
             self.index, self.ws_status = self.ws.open()
             self.index_dir = self.index.dir if self.index is not None and not self.multi else None
             self.motion_cache = {k: v for k, v in self.motion_cache.items() if k.startswith(EXTERNAL_PREFIX)}
+            self.preview_cache = {k: v for k, v in self.preview_cache.items() if k.startswith(EXTERNAL_PREFIX)}
             self.stats_cache = {}
             if self.index_dir:
                 self.settings["last_index"] = self.index_dir
@@ -399,9 +394,41 @@ class App(object):
         with self.lock:
             self.external[name] = clip
             self.motion_cache.pop(name, None)
+            self.preview_cache.pop(name, None)
         return {"name": name}
 
     # ---- 動き（再生用の骨の位置）------------------------------------------
+    def _sample(self, clip):
+        """クリップの元の FBX を読み、骨の位置をサンプリングする。戻り値: (sample_skeleton の結果, extract_clip の結果)"""
+        m = clip.meta
+        path = m.get("file")
+        if not path or not os.path.exists(path):
+            raise ValueError("元の FBX が見つかりません: %s" % path)
+        scene = fbx_reader.load_fbx(path)
+        take = m.get("take_index", m.get("take") or 0)
+        sk = fbx_reader.sample_skeleton(scene, take, m.get("fps", ms.SAMPLE_FPS))
+        return sk, ms.extract_clip(sk, clip.name)
+
+    def preview(self, name):
+        """結果の一覧に出す小さなプレビュー（間引いた骨の位置）。インデックスに無ければ FBX から作る。"""
+        pv = self.preview_cache.get(name)
+        if pv is None and self.index is not None and name in self.index.clips:
+            pv = self.index.preview(name)
+        if pv is None:
+            clip = self.get_clip(name)
+            sk, sub = self._sample(clip)
+            pv = ms.make_preview(ms.viewer_pose(sk, sub))
+        with self.lock:
+            self.preview_cache[name] = pv
+            while len(self.preview_cache) > 2000:
+                self.preview_cache.pop(next(iter(self.preview_cache)))
+        clip = self.get_clip(name)
+        fps = float(clip.meta.get("fps", ms.SAMPLE_FPS))
+        return {"name": name, "times": [float(k) / fps for k in pv["keys"]], "joints": int(len(pv["parents"])),
+                "parents": [int(x) for x in pv["parents"]], "kind": [int(x) for x in pv["kind"]],
+                "tips": [int(x) for x in pv["tips"]], "positions": _b64(np.asarray(pv["P"]).reshape(len(pv["keys"]), -1)),
+                "forward": _b64(pv["fwd"]), "duration": (clip.meta.get("frames", 1) - 1) / fps}
+
     def motion(self, name):
         if name in self.motion_cache:
             return self.motion_cache[name]
@@ -410,33 +437,16 @@ class App(object):
         path = m.get("file")
         if not path or not os.path.exists(path):
             raise ValueError("元の FBX が見つかりません: %s" % path)
-        scene = fbx_reader.load_fbx(path)
-        take = m.get("take_index", m.get("take") or 0)
-        sk = fbx_reader.sample_skeleton(scene, take, m.get("fps", ms.SAMPLE_FPS))
-        sub = ms.extract_clip(sk, clip.name)
+        sk, sub = self._sample(clip)
+        pose = ms.viewer_pose(sk, sub)
         body = sub.body
-        P = sk["P"].astype(float)                       # (T, J, 3)
-        R = _rot_to_yup(body.up, body.fwd_default)
-        L = float(body.L)
-        g = float(sub.meta["ground"])
-        P = (P @ R.T) / L
-        P[..., 1] -= g / L
-        fwd = body.forward_series(sk["P"][:, [sk["names"].index(k) for k in body.keys]]) @ R.T
-        names = list(sk["names"])
+        P, names, L = pose["P"], pose["names"], pose["L"]
+        fwd = np.zeros((len(P), 3))
+        fwd[:, [0, 2]] = pose["fwd"]
+        parents, role, eff_of = pose["parents"], pose["role"], pose["effector_of"]
         jidx = {n: i for i, n in enumerate(names)}
-        parents = [jidx.get(sk["parent_of"].get(n), -1) if sk["parent_of"].get(n) in jidx else -1 for n in names]
-        # 骨ごとの役割（0=ふつう, 1=末端のまとまり, 2=ハブ, 3=計算から外した骨）と、末端の番号・左右
-        role = np.zeros(len(names), dtype=int)
-        eff_of = np.full(len(names), -1, dtype=int)
-        used = set(body.keys)
-        for n in names:
-            if n not in used:
-                role[jidx[n]] = 3
-        for ei, e in enumerate(body.effectors):
-            for mbr in body.members[e]:
-                role[jidx[mbr]] = 1
-                eff_of[jidx[mbr]] = ei
-        role[jidx[body.hub]] = 2
+        with self.lock:
+            self.preview_cache[name] = ms.make_preview(pose)
         T = len(P)
         n = min(T, len(clip.F))
         out = {
@@ -751,6 +761,8 @@ class Handler(BaseHTTPRequestHandler):
                 r = a.job_state()
             elif route == "motion":
                 r = a.motion(p["clip"])
+            elif route == "preview":
+                r = a.preview(p["clip"])
             elif route == "tags":
                 r = a.tags(p["clip"])
             elif route == "find_tag":
