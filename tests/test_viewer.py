@@ -19,6 +19,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 from kinedex import motion_search as ms  # noqa: E402
+from kinedex import query as qy  # noqa: E402
 from kinedex.viewer import server  # noqa: E402
 import synth  # noqa: E402
 
@@ -182,6 +183,91 @@ class ViewerApiTest(unittest.TestCase):
         self.assertTrue(self.api("ls?path=" + self.index.replace("\\", "/"))["is_index"])
         self.assertIn("error", self.api("motion?clip=nothing.fbx", ok=False))
         self.assertIn("error", self.api("open", {"index_dir": self.tmp}, ok=False))
+
+
+    # ---- 0.2.0: 数値の条件・人形・軌跡 -------------------------------------
+    def test_filter(self):
+        r = self.api("search/filter", {"filter": {"conds": {"speed_mean": [1.0, None]}}})
+        names = {x["clip"] for x in r["results"]}
+        self.assertIn("heroA/run.fbx", names)
+        self.assertNotIn("heroA/idle.fbx", names)
+        self.assertEqual(r["total"], 8)
+        r = self.api("search/filter", {"filter": {"conds": {"air_time": [0.2, None]}}})
+        self.assertEqual({x["clip"] for x in r["results"]}, {"heroA/jump.fbx"})
+        self.assertIn("error", self.api("search/filter", {"filter": {"conds": {"nothing": [0, 1]}}}, ok=False))
+        # 絞り込みは、ほかの検索の対象も狭める
+        r = self.api("search/similar", {"clip": "heroA/punch.fbx", "start": 20, "end": 60,
+                                        "filter": {"conds": {"speed_mean": [1.0, None]}}})
+        self.assertTrue(r["results"])
+        self.assertTrue(all(x["clip"] in names for x in r["results"]))
+        err = self.api("search/similar", {"clip": "heroA/punch.fbx", "filter": {"conds": {"duration": [100, None]}}},
+                       ok=False)
+        self.assertIn("error", err)
+
+    def test_motion_stats(self):
+        m = self.api("motion?clip=heroA/run.fbx")
+        self.assertGreater(m["stats"]["speed_mean"], 3.0)
+        self.assertEqual(set(m["stats"]), set(qy.STAT_KEYS))
+
+    def test_templates(self):
+        s = self.api("state")
+        self.assertEqual({t["key"] for t in s["templates"]}, {"biped", "quadruped", "bird"})
+        expect = {"biped": (5, 2), "quadruped": (6, 4), "bird": (6, 2)}     # 末端の数・脚の数
+        for key, (n_eff, n_leg) in expect.items():
+            t = self.api("doll/template", {"key": key})
+            self.assertEqual(len(t["effectors"]), n_eff, key)
+            P = np.array(t["positions"])
+            hub_y = P[t["hub"], 1]
+            legs = [e for e in t["effectors"] if P[e["joint"], 1] < 0.35 * hub_y]
+            self.assertEqual(len(legs), n_leg, key)
+            self.assertEqual({e["side"] for e in legs}, {"L", "R"}, key)
+
+    def _doll_from_clip(self, clip, frame):
+        m = self.api("motion?clip=" + clip)
+        T, J = m["frames"], len(m["joints"])
+        P = np.frombuffer(base64.b64decode(m["positions"]), np.float32).reshape(T, J, 3)
+        i = m["src_frames"].index(float(frame))
+        d = self.api("doll/describe", {"joints": m["joints"], "parents": m["parents"], "positions": P[i].tolist()})
+        return m, P, d
+
+    def test_doll_from_clip(self):
+        m, P, d = self._doll_from_clip("heroA/jump.fbx", 10)
+        self.assertEqual(d["hub"], m["hub"])                      # データの骨格と同じ判定になる
+        self.assertEqual(len(d["effectors"]), len(m["effectors"]))
+        # クリップのフレームをそのまま人形のポーズにすれば、そのクリップのその区間が一番に見つかる
+        i1, i2 = m["src_frames"].index(10.0), m["src_frames"].index(30.0)
+        r = self.api("search/doll", {"doll": {"joints": m["joints"], "parents": m["parents"], "rest": P[0].tolist()},
+                                     "poses": [P[i1].tolist(), P[i2].tolist()], "top": 5})
+        best = r["results"][0]
+        self.assertEqual(best["clip"], "heroA/jump.fbx")
+        self.assertTrue(best["same_skeleton"])
+        self.assertLess(abs(best["pose_frames"][0] - 10), 3)
+        self.assertLess(abs(best["pose_frames"][1] - 30), 3)
+
+    def test_doll_template_finds_other_skeletons(self):
+        t = self.api("doll/template", {"key": "biped"})
+        P = np.array(t["positions"])
+        r = self.api("search/doll", {"doll": {"joints": t["joints"], "parents": t["parents"], "rest": P.tolist()},
+                                     "poses": [P.tolist()], "top": 30, "max_gap": 1.0})
+        self.assertTrue(r["results"])
+        self.assertFalse(any(x["same_skeleton"] for x in r["results"]))   # テンプレートはデータと骨格が違う
+
+    def test_trajectory(self):
+        idx = ms.MotionIndex(self.index)
+        c = idx.get("heroA/punch.fbx")
+        e = next(n for n, s, lo in zip(c.meta["effectors"], c.meta["sides"], c.meta["lower"]) if s == "R" and not lo)
+        tr = qy.trajectory_of(c, e, 20, 50)
+        r = self.api("search/trajectory", {"points": tr.tolist(), "part": "upper", "side": "R", "view": "front",
+                                           "duration": [0.5, 1.5], "top": 10})
+        top = r["results"][:3]
+        self.assertIn("heroA/punch.fbx", [x["clip"] for x in top])
+        self.assertTrue(all(x["effector"] for x in r["results"]))
+        # 左手を指定しても、右手の動きは左右反転で見つかる
+        r2 = self.api("search/trajectory", {"points": (tr * [1, 1, -1]).tolist(), "part": "upper", "side": "L",
+                                            "view": "front", "duration": [0.5, 1.5], "top": 10})
+        hit = [x for x in r2["results"] if x["clip"] == "heroA/punch.fbx"]
+        self.assertTrue(hit and hit[0]["mirrored"])
+        self.assertIn("error", self.api("search/trajectory", {"points": [[0, 0, 0]]}, ok=False))
 
 
 if __name__ == "__main__":

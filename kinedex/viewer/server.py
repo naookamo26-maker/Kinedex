@@ -31,11 +31,12 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(HERE, "web")
 try:
-    from .. import fbx_reader, motion_search as ms
+    from .. import fbx_reader, motion_search as ms, query as qy
 except ImportError:  # server.py をスクリプトとして直接動かすとき
     sys.path.insert(0, os.path.dirname(HERE))
     import fbx_reader  # noqa: E402
     import motion_search as ms  # noqa: E402
+    import query as qy  # noqa: E402
 
 try:
     from ..version import __version__ as VIEWER_VERSION
@@ -109,6 +110,7 @@ class App(object):
         self.index_dir = None
         self.external = {}                 # 名前 → Clip（インデックスの外の FBX）
         self.motion_cache = {}             # 名前 → API の返り値
+        self.stats_cache = {}              # 名前 → クリップの数値（数値の条件で絞るとき）
         self.job = {"running": False, "kind": None, "log": [], "error": None, "done_at": None}
         self.tags_md = _find_tags_md()
         self.settings = self._load_settings()
@@ -147,6 +149,7 @@ class App(object):
             self.index = ms.MotionIndex(index_dir, create=create)
             self.index_dir = index_dir
             self.motion_cache = {k: v for k, v in self.motion_cache.items() if k.startswith(EXTERNAL_PREFIX)}
+            self.stats_cache = {}
             self.settings["last_index"] = index_dir
             self._remember("recent_indexes", index_dir)
             self._save_settings()
@@ -196,6 +199,9 @@ class App(object):
             "tags_md": self.tags_md,
             "feature_names": ms.FEATURE_NAMES,
             "feature_groups": list(ms.FEATURE_GROUPS),
+            "stat_defs": [{"key": k, "label": l, "unit": u, "help": h} for k, l, u, h in qy.STAT_DEFS],
+            "templates": [{"key": k, "label": v[0]} for k, v in qy.TEMPLATES.items()],
+            "trajectory_views": qy.AXIS_NAMES,
             "recent_indexes": self.settings.get("recent_indexes", []),
             "recent_folders": self.settings.get("recent_folders", []),
             "job": self.job_state(),
@@ -327,6 +333,7 @@ class App(object):
             "features": _b64(sub.F[:n]),
             "feature_names": ms.FEATURE_NAMES,
             "describe": body.describe(),
+            "stats": qy.clip_stats(clip),
         }
         with self.lock:
             self.motion_cache[name] = out
@@ -344,6 +351,32 @@ class App(object):
         groups = {k: float(v) for k, v in (groups or {}).items() if float(v) != 1.0}
         return ms.default_weights(groups) if groups else None
 
+    # ---- 数値の条件・タグで絞る --------------------------------------------
+    def filter(self, p):
+        idx = self._need_index()
+        f = p.get("filter") or p
+        t0 = time.time()
+        res = qy.filter_clips(idx, f.get("conds") or {}, f.get("tags") or None, cache=self.stats_cache)
+        return {"results": res, "seconds": time.time() - t0, "total": len(idx.clips)}
+
+    def _include_names(self, p):
+        """検索の前に、数値の条件・タグでクリップを絞る（条件が無ければ None = すべて）"""
+        f = p.get("filter") or {}
+        if not (f.get("conds") or f.get("tags")):
+            return None
+        names = [r["clip"] for r in qy.filter_clips(self._need_index(), f.get("conds") or {}, f.get("tags") or None,
+                                                     cache=self.stats_cache)]
+        if not names:
+            raise ValueError("絞り込みの条件に合うクリップがありません")
+        return names
+
+    @staticmethod
+    def _patterns(names):
+        """クリップ名 → fnmatch のパターン（[ ] * ? をそのままの文字として扱う）"""
+        if names is None:
+            return None
+        return [re.sub(r"([\[\]*?])", r"[\1]", n) for n in names]
+
     def search_similar(self, p):
         idx = self._need_index()
         clip = self.get_clip(p["clip"])
@@ -352,7 +385,8 @@ class App(object):
         with self.lock:
             res = ms.search_similar(idx, q, top=int(p.get("top", 20)), weights=self._weights(p.get("weights")),
                                     mirror=bool(p.get("mirror", True)), same_skeleton=self._same(p.get("skeleton")),
-                                    exclude=p.get("exclude") or None, include=p.get("include") or None,
+                                    exclude=p.get("exclude") or None,
+                                    include=self._patterns(self._include_names(p)) or p.get("include") or None,
                                     per_clip=int(p.get("per_clip", 2)))
         return {"results": res, "seconds": time.time() - t0, "query_frames": len(q)}
 
@@ -368,7 +402,46 @@ class App(object):
                                   max_gap=float(p.get("max_gap", 2.0)), top=int(p.get("top", 20)),
                                   weights=self._weights(p.get("weights")), mirror=bool(p.get("mirror", True)),
                                   same_skeleton=self._same(p.get("skeleton")),
-                                  velocity_weight=float(p.get("velocity_weight", 0.3)))
+                                  velocity_weight=float(p.get("velocity_weight", 0.3)),
+                                  include=self._patterns(self._include_names(p)))
+        return {"results": res, "seconds": time.time() - t0}
+
+    # ---- 人形 ------------------------------------------------------------
+    @staticmethod
+    def doll_template(key):
+        if key not in qy.TEMPLATES:
+            raise ValueError("不明なテンプレート: %s" % key)
+        t = qy.template(key)
+        t.update(qy.describe_skeleton(t["joints"], t["parents"], t["positions"]))
+        return t
+
+    @staticmethod
+    def doll_describe(p):
+        return qy.describe_skeleton(p["joints"], [int(x) for x in p["parents"]], p["positions"])
+
+    def search_doll(self, p):
+        idx = self._need_index()
+        d = p["doll"]
+        t0 = time.time()
+        with self.lock:
+            res = qy.search_doll_poses(idx, d["joints"], [int(x) for x in d["parents"]], d["rest"], p["poses"],
+                                       min_gap=float(p.get("min_gap", 0.0)), max_gap=float(p.get("max_gap", 2.0)),
+                                       top=int(p.get("top", 20)), weights=self._weights(p.get("weights")),
+                                       mirror=bool(p.get("mirror", True)), same_skeleton=self._same(p.get("skeleton")),
+                                       include=self._patterns(self._include_names(p)))
+        return {"results": res, "seconds": time.time() - t0}
+
+    def search_trajectory(self, p):
+        idx = self._need_index()
+        dur = p.get("duration") or [0.2, 2.0]
+        if float(dur[0]) <= 0 or float(dur[1]) < float(dur[0]):
+            raise ValueError("長さの範囲が正しくありません")
+        t0 = time.time()
+        with self.lock:
+            res = qy.search_trajectory(idx, p["points"], part=p.get("part", "upper"), side=p.get("side", "any"),
+                                       view=p.get("view", "front"), duration=(float(dur[0]), float(dur[1])),
+                                       position=bool(p.get("position", True)), top=int(p.get("top", 20)),
+                                       mirror=bool(p.get("mirror", True)), include=self._include_names(p))
         return {"results": res, "seconds": time.time() - t0}
 
     # ---- タグ ------------------------------------------------------------
@@ -542,6 +615,16 @@ class Handler(BaseHTTPRequestHandler):
                 r = a.search_similar(p)
             elif route == "search/poses":
                 r = a.search_poses(p)
+            elif route == "search/doll":
+                r = a.search_doll(p)
+            elif route == "search/trajectory":
+                r = a.search_trajectory(p)
+            elif route == "search/filter":
+                r = a.filter(p)
+            elif route == "doll/template":
+                r = a.doll_template(p["key"])
+            elif route == "doll/describe":
+                r = a.doll_describe(p)
             elif route == "tags/auto":
                 r = a.run_auto_tags()
             elif route == "tags/suggest":
