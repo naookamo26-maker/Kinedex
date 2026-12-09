@@ -129,6 +129,8 @@ SD_FLOOR_DIMS = {20: 0.5, 21: 0.5}   # 羽ばたきの次元は、小さな違�
 # クリップ（区間）の平均を引いて「変化」だけを比べる（体型の違いではなく、動きの違いを見る）。
 # 同じ骨格どうしの姿勢の違いは、末端ごとの位置（詳細な特徴）で比べる
 POSTURE_DIMS = [4, 9, 17, 19]
+# 似た動きの検索で比べない、上の末端の位置の次元（高さ・届く距離・前後）。左右の偏りは左右反転の判定に要るので残す
+UPPER_POSITION_DIMS = [12, 13, 14, 17]
 
 _log_sink = None
 
@@ -971,15 +973,19 @@ def _filter_clips(index, query, same_skeleton=None, exclude=None, include=None):
 # =============================================================================
 def search_similar(index, query, top=20, weights=None, speed_range=(0.7, 1.4), mirror=True,
                    detail_weight=1.0, same_skeleton=None, exclude=None, include=None, per_clip=2,
-                   candidates=None):
+                   candidates=None, upper_position=False):
     """query: Clip（slice で範囲を切ったもの）。似た区間を score の小さい順に返す。
     same_skeleton: None=すべて / True=同じ骨格だけ / False=違う骨格だけ
-    detail_weight : 同じ骨格どうしのとき、末端の位置の比較をどれだけ足すか"""
+    detail_weight : 同じ骨格どうしのとき、末端の位置の比較をどれだけ足すか
+    upper_position: False なら上の末端の位置の次元（UPPER_POSITION_DIMS）を比べない（腕・翼・首の形で決まり、
+                    体型をまたぐと動きより形の差が大きく出るため）"""
     m = len(query)
     if m < 6:
         raise ValueError("クエリが短すぎます（%d フレーム）" % m)
     stats = index.stats()
-    w = np.ones(NF) if weights is None else np.asarray(weights, dtype=float)
+    w = np.ones(NF) if weights is None else np.array(weights, dtype=float)
+    if not upper_position:
+        w[UPPER_POSITION_DIMS] = 0.0
     variants = [(False, query.F, query.detail)]
     if mirror:
         variants.append((True, mirror_features(query.F), mirror_detail(query.detail, query.mirror_perm)))
@@ -1338,7 +1344,8 @@ def suggest_tags(index, min_confidence=0.7, max_per_example=None):
         if b - a < 6:
             continue
         q = c.slice(a, b)
-        res = search_similar(index, q, top=8 * n_clips, per_clip=8, candidates=16 * n_clips)
+        res = search_similar(index, q, top=8 * n_clips, per_clip=8, candidates=16 * n_clips,
+                             upper_position=True)
         if len(res) < 3:
             continue
         best = {}
