@@ -186,7 +186,11 @@ class ViewerApiTest(unittest.TestCase):
         self.assertTrue(x["matched"] and x["pairs"])
         mine = [y for y in r["results"] if y["self"]]
         self.assertTrue(all(abs(y["frame"] - 30) >= 30 for y in mine))
-        self.assertIn("leg_chain", self.api("motion?clip=heroA/walk.fbx"))
+        mo = self.api("motion?clip=heroA/walk.fbx")
+        self.assertIn("leg_chain", mo)
+        # 違う骨格をつなぐブレンド用: 骨盤の骨と、骨盤から末端までの道のり
+        self.assertTrue(0 <= mo["pelvis"] < len(mo["joints"]))
+        self.assertEqual(len(mo["reach"]), len(mo["effectors"]))
         # タグで絞ると、入り口をタグの区間に限る（区間の頭、候補の途中も入るなら区間の中）
         self.api("tags/add", {"clip": "heroA/punch.fbx", "tag": "kougeki", "start": 20, "end": 40})
         try:
