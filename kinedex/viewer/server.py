@@ -35,10 +35,11 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(HERE, "web")
 try:
-    from .. import fbx_reader, motion_search as ms, query as qy, workspace as wsp
+    from .. import fbx_reader, motion_map as mm, motion_search as ms, query as qy, workspace as wsp
 except ImportError:  # server.py をスクリプトとして直接動かすとき
     sys.path.insert(0, os.path.dirname(HERE))
     import fbx_reader  # noqa: E402
+    import motion_map as mm  # noqa: E402
     import motion_search as ms  # noqa: E402
     import query as qy  # noqa: E402
     import workspace as wsp  # noqa: E402
@@ -112,6 +113,8 @@ class App(object):
         self.stats_cache = {}              # 名前 → クリップの数値（数値の条件で絞るとき）
         self.job = {"running": False, "kind": None, "log": [], "error": None, "done_at": None}
         self.dupe_result = None            # 重複の検出の結果（最後の 1 回ぶん）
+        self.map_axes = None               # 分布マップの軸（保存先の無いワークスペースのときはここだけに持つ）
+        self.map_cache = None              # (インデックス, 軸, 点)
         self.tags_md = _find_tags_md()
         self.settings = self._load_settings()
         self.ws = wsp.Workspace()           # 開いているインデックスの一覧（1 つだけのときも）
@@ -203,6 +206,8 @@ class App(object):
             self.motion_cache = {k: v for k, v in self.motion_cache.items() if k.startswith(EXTERNAL_PREFIX)}
             self.preview_cache = {k: v for k, v in self.preview_cache.items() if k.startswith(EXTERNAL_PREFIX)}
             self.stats_cache = {}
+            self.map_axes = None
+            self.map_cache = None
             if self.index_dir:
                 self.settings["last_index"] = self.index_dir
             self.settings["workspace"] = dict(self.ws.to_dict(), path=self.ws.path)
@@ -453,6 +458,43 @@ class App(object):
             r["q"]["source"], r["q"]["local"] = self._source(x["a"])
             out.append(r)
         return {"results": out, "total": d["total"], "max_score": d["max_score"]}
+
+    # ---- 分布マップ ------------------------------------------------------
+    def _map_path(self):
+        """分布マップの軸の保存先。インデックス 1 つならそのフォルダ、保存したワークスペースならその横。
+        保存していないワークスペースでは None（軸はビューアを閉じるまでだけ持つ）"""
+        if self.index_dir:
+            return os.path.join(self.index_dir, mm.MAP_NAME)
+        if self.ws.path:
+            return os.path.splitext(self.ws.path)[0] + ".map.json"
+        return None
+
+    def motion_map(self, refit=False):
+        """全クリップの分布マップの点。軸は保存したものを使い、無いとき・refit のときだけ作り直す"""
+        idx = self._need_index()
+        t0 = time.time()
+        with self.lock:
+            path = self._map_path()
+            c = self.map_cache
+            made = False
+            if c is None or c[0] is not idx or refit:
+                axes = None if refit else (self.map_axes or (mm.MapAxes.load(path) if path else None))
+                res = mm.build_map(idx, axes=axes, refit=refit or axes is None, path=path)
+                self.map_axes = res["axes"]
+                self.map_cache = c = (idx, res["axes"], res)
+                made = res["refit"]
+            axes, res = c[1], c[2]
+            if path and not os.path.exists(path):     # ワークスペースを保存したあとなど: 今の軸をそのまま保存する
+                axes.save(path)
+        xy = np.round(res["xy"], 4)
+        names = res["names"]
+        out = {"names": names, "x": xy[:, 0].tolist(), "y": xy[:, 1].tolist(),
+               "explained": [float(v) for v in axes.explained], "loadings": axes.loadings(3),
+               "fit_clips": axes.n_clips, "clips": len(names), "saved": path is not None,
+               "refit": bool(made), "seconds": time.time() - t0}
+        if self.multi:
+            out["sources"] = [self.index.source_of(n)[0] for n in names]
+        return out
 
     # ---- 外部の FBX ------------------------------------------------------
     def load_external(self, path, take=0):
@@ -1040,6 +1082,8 @@ class Handler(BaseHTTPRequestHandler):
                 r = a.suggestions(p.get("tag") or None)
             elif route == "dupes" and method == "GET":
                 r = a.dupes()
+            elif route == "map" and method == "GET":
+                r = a.motion_map()
             elif route == "collections" and method == "GET":
                 r = a.collections()
             elif route == "prefs" and method == "GET":
@@ -1090,6 +1134,8 @@ class Handler(BaseHTTPRequestHandler):
                 r = a.run_suggest(float(p.get("min_confidence", 0.7)))
             elif route == "dupes":
                 r = a.run_dupes(p)
+            elif route == "map/refit":
+                r = a.motion_map(refit=True)
             elif route == "tags/bulk":
                 r = a.tags_bulk(p.get("ops") or [])
             elif route.startswith("tags/"):

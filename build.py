@@ -209,7 +209,8 @@ def check_exe_build(base, work):
     # 作ったインデックスを開いた状態で、インデックスが要る API を叩く（重複の検出は裏の処理）
     clip = api("state")["clips"][0]["name"]
     q = urllib.parse.quote(clip)
-    gets = ["api/collections", "api/suggestions", "api/prefs?key=searches", f"api/preview?clip={q}", f"api/motion?clip={q}"]
+    gets = ["api/collections", "api/suggestions", "api/prefs?key=searches", f"api/preview?clip={q}", f"api/motion?clip={q}",
+            "api/map"]
     for p in gets:
         api(p[4:])
     # 画面にドロップした FBX を受け取る（一時フォルダに書いて開く）

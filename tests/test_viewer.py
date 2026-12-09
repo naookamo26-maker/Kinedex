@@ -208,6 +208,21 @@ class ViewerApiTest(unittest.TestCase):
         self.assertEqual([x["name"] for x in c["collections"]], ["お気に入り"])
         self.api("collections/add", {"clip": "ext:nothing", "start": 0, "end": 1}, ok=False)
 
+    def test_map(self):
+        m = self.api("map")
+        self.assertEqual(len(m["names"]), 8)
+        self.assertEqual(len(m["x"]), 8)
+        self.assertEqual(len(m["explained"]), 2)
+        self.assertEqual(len(m["loadings"]), 2)
+        self.assertTrue(m["saved"])
+        self.assertTrue(os.path.exists(os.path.join(self.index, "map.json")), "軸をインデックスのフォルダに保存する")
+        again = self.api("map")
+        self.assertEqual(again["x"], m["x"])
+        self.assertFalse(again["refit"])
+        r = self.api("map/refit", {})
+        self.assertTrue(r["refit"])
+        self.assertEqual(r["fit_clips"], 8)
+
     def test_suggestions_bulk(self):
         self.api("tags/add", {"clip": "heroA/nothing.fbx", "tag": "walk", "start": 0, "end": 120}, ok=False)
         self.api("tags/add", {"clip": "heroA/walk.fbx", "tag": "walk", "start": 0, "end": 120})
@@ -467,6 +482,11 @@ class WorkspaceApiTest(unittest.TestCase):
         self.assertTrue(s["has_index"])
         names = {c["name"]: c for c in s["clips"]}
         self.assertIn("charA/punch.fbx", names)
+        # 分布マップ: 保存していないワークスペースでは、軸はメモリにだけ持つ
+        m = self.api("map")
+        self.assertEqual(sorted(m["names"]), sorted(n for n in names if not names[n]["external"]))
+        self.assertFalse(m["saved"])
+        self.assertEqual(set(m["sources"]), {"charA", "charB"})
         self.assertEqual(names["charB/walk.fbx"]["source"], "charB")
         self.assertEqual(names["charB/walk.fbx"]["local"], "walk.fbx")
 
@@ -530,6 +550,11 @@ class WorkspaceApiTest(unittest.TestCase):
         self.assertEqual(data["indexes"][0]["path"], "charA/_motion_index")
         self.assertIn("PoseA", data["tag_names"])
         self.assertIn("project.kinedex.json", self.api("ls?path=" + self.tmp.replace("\\", "/"))["workspaces"])
+        # 保存したワークスペースでは、分布マップの軸をその横に保存する（点の位置は保存の前と同じ）
+        m2 = self.api("map")
+        self.assertTrue(m2["saved"])
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, "project.kinedex.map.json")))
+        self.assertNotIn("project.kinedex.map.json", self.api("ls?path=" + self.tmp.replace("\\", "/"))["workspaces"])
         self.api("open", {"index_dir": self.idx["B"]})
         s = self.api("open", {"index_dir": path})
         self.assertEqual(s["workspace"]["name"], "project")

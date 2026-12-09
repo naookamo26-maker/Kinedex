@@ -55,6 +55,7 @@
     <symbol id="i-filesearch" viewBox="0 0 24 24"><path d="M13 21H6V3h8l4 4v4M14 3v4h4M15.5 13a3 3 0 100 6 3 3 0 000-6zM17.7 18.2L20 20.5"/></symbol>
     <symbol id="i-clock" viewBox="0 0 24 24"><path d="M12 3a9 9 0 100 18 9 9 0 000-18zM12 7v5l3 2"/></symbol>
     <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 3l2.7 5.6 6.1.8-4.5 4.2 1.1 6.1L12 16.8l-5.4 2.9 1.1-6.1-4.5-4.2 6.1-.8z"/></symbol>
+    <symbol id="i-scatter" viewBox="0 0 24 24"><path d="M4 4v16h16M8.5 14.5h.01M11 9h.01M14.5 12.5h.01M17 7h.01M9 17h.01M16.5 16h.01"/></symbol>
     <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0M14 4v4M8 10v4M16 16v4"/></symbol>
   </defs>
 </svg>
@@ -82,6 +83,7 @@
         <select id="filterTag" title="タグで絞り込み"><option value="">すべてのタグ</option></select>
         <select id="filterSkel" title="骨格で絞り込み"><option value="">すべての骨格</option></select>
         <button id="btnSkels" class="icon-btn sm" title="骨格の種類の一覧（クリックでその骨格に絞り込み）"><svg class="i"><use href="#i-doll"/></svg></button>
+        <button id="btnMap" class="icon-btn sm" title="分布マップ: すべてのクリップを動きの特徴で平面に並べる（M）"><svg class="i"><use href="#i-scatter"/></svg></button>
         <button id="btnDupes" class="icon-btn sm" title="重複・ほぼ同じ動きのクリップを探す（コピー・左右反転・速さだけ違うものなど。今の絞り込みの中から）"><svg class="i"><use href="#i-copy"/></svg></button>
       </div>
     </div>
@@ -117,6 +119,29 @@
           <button id="reviewClose" class="icon-btn" title="閉じる（Esc）"><svg class="i"><use href="#i-x"/></svg></button>
         </div>
         <div id="reviewGrid" class="subgrid"></div>
+      </div>
+      <div id="map" class="hidden">
+        <div class="gridhead">
+          <select id="mapColor" title="点の色">
+            <option value="skel">色: 骨格</option>
+            <option value="tag">色: タグ</option>
+            <option value="src">色: インデックス</option>
+            <option value="dur">色: 長さ</option>
+          </select>
+          <span id="mapInfo" class="muted small ellipsis"></span>
+          <span class="spacer"></span>
+          <button id="mapToResults" class="btn" title="選んだクリップを結果に送る（タイルで並べて見比べられます）" disabled><svg class="i"><use href="#i-list"/></svg>結果へ</button>
+          <button id="mapToCol" class="btn" title="選んだクリップを、今のコレクション（箱）に足す" disabled><svg class="i"><use href="#i-star"/></svg>箱へ</button>
+          <button id="mapRefit" class="icon-btn" title="軸を作り直す（今のクリップで並べ直します。点の位置が変わります）"><svg class="i"><use href="#i-reset"/></svg></button>
+          <button id="mapClose" class="icon-btn" title="閉じる（Esc・M）"><svg class="i"><use href="#i-x"/></svg></button>
+        </div>
+        <div id="mapBody">
+          <canvas id="mapCanvas"></canvas>
+          <div id="mapAxisX" class="mapaxis muted small"></div>
+          <div id="mapAxisY" class="mapaxis muted small"></div>
+          <div id="mapLegend"></div>
+          <div id="mapHover" class="tile hidden"><canvas></canvas><div class="cap"><div class="top"><span class="name"></span></div><div class="sub"></div></div></div>
+        </div>
       </div>
       <div id="vpEmpty"><svg class="i big"><use href="#i-logo"/></svg><div>クリップを選んでください</div></div>
     </div>
@@ -385,6 +410,7 @@
       <tr><th>整理</th><td>［タグ］の［提案をまとめて確認］で提案をタイルで並べて採用・却下します。左の一覧の重ねた四角のアイコンで、ほぼ同じ動きのクリップの組を探します（絞り込んでいればその中から）。</td></tr>
       <tr><th>参考</th><td>FBX を画面にドロップするか Ctrl+O で選ぶと、その動き全体に似た区間を探します（インデックスには入れません）。</td></tr>
       <tr><th>一覧</th><td>［結果］の右上のタイルのアイコン（T）で、結果を小さなプレビューで並べます。マウスを乗せると一致した区間を繰り返し、線は手先・足先の通り道です。クリックで並べて再生します。</td></tr>
+      <tr><th>地図</th><td>左の一覧の散布図のアイコン（M）で、すべてのクリップを動きの特徴で平面に並べます。点にマウスを乗せると動きを再生、クリックで選択（Shift・Ctrl で追加）、何もないところをドラッグで囲んで選択、ダブルクリックで開きます。ホイールでズーム、右・中ドラッグで移動、F で全体。左の一覧の絞り込みに入らない点は薄く、今の結果は輪で表示します。近い点ほど特徴が似ていますが、平面にすると情報が落ちるので、似ているかは検索と再生で確かめてください。軸は一度作ると保存し、クリップを足しても点の位置は変わりません（↺ で作り直し）。</td></tr>
       <tr><th>複数</th><td>上のバーの重ねたアイコンで、インデックスを足してまとめて検索できます。結果の色付きの印が、どのインデックスのクリップかを表します。</td></tr>
       <tr><th>数字</th><td>結果のスコアは小さいほど似ています。物差しは検索の種類（似た動き・ポーズ・軌跡など）とクエリごとに違うので、同じ検索の結果どうしでだけ比べてください。タグの提案の一致度（%）は、ほかのクリップと比べてどれだけ近いかを表す相対的な値で、正しい確率ではありません。</td></tr>
       <tr><th>単位</th><td>大きさは体格（ハブから末端までの骨の道のり）でそろえています。人も四足も同じ物差しです。</td></tr>

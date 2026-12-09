@@ -598,7 +598,7 @@ async function openResult(i) {
   const r = S.results[i], q = S.query;
   if (!r || !q) return;
   if (q.mode === 'dupes') Object.assign(q, { clip: r.q.clip, start: r.q.start, end: r.q.end });   // 組ごとに a をクエリにする
-  if (q.mode === 'filter' || q.mode === 'collection') {
+  if (q.mode === 'filter' || q.mode === 'collection' || q.mode === 'map') {
     S.selResult = i;
     await openClip(r.clip, { keepResult: true, range: q.mode === 'collection' ? [r.start, r.end] : undefined });
     return;
@@ -690,6 +690,8 @@ async function refreshState() {
   $('sugCount').textContent = nsug || '';
   renderClipList();
   renderJob(S.state.job);
+  MP.data = null;                 // 開き直し・作成のあとは点を取り直す（軸は保存したものを使う）
+  if (MP.open) await loadMap();
 }
 function renderClipList() {
   if (!S.state) return;
@@ -726,7 +728,7 @@ $('clipList').addEventListener('click', (e) => {
   const li = e.target.closest('li[data-name]');
   if (li) guard(() => openClip(li.dataset.name));
 });
-['filterText', 'filterTag', 'filterSkel', 'filterSrc'].forEach((id) => $(id).addEventListener('input', renderClipList));
+['filterText', 'filterTag', 'filterSkel', 'filterSrc'].forEach((id) => $(id).addEventListener('input', () => { renderClipList(); drawMap(); }));
 
 // ---------------------------------------------------------------------------
 //  右: 検索
@@ -1064,9 +1066,9 @@ function renderResults() {
   $('resultCount').textContent = S.results.length || '';
   const q = S.query;
   if (!q) return;
-  if (q.mode === 'filter' || q.mode === 'collection') {
-    const col = q.mode === 'collection';
-    $('resultHead').innerHTML = col ? `${icon('star')} ${esc(q.desc)} ・ ${S.results.length} 件` : `${icon('filter')} ${esc(q.desc)} ・ ${S.results.length} / ${q.total} 本`;
+  if (q.mode === 'filter' || q.mode === 'collection' || q.mode === 'map') {
+    const col = q.mode !== 'filter';
+    $('resultHead').innerHTML = col ? `${icon(q.mode === 'map' ? 'scatter' : 'star')} ${esc(q.desc)} ・ ${S.results.length} 件` : `${icon('filter')} ${esc(q.desc)} ・ ${S.results.length} / ${q.total} 本`;
     $('resultList').innerHTML = S.results.map((r, i) => `<li data-i="${i}" class="${i === S.selResult ? 'sel' : ''}">
       <div class="top"><span class="rank">${i + 1}</span>${srcChip(r.source)}<span class="name" title="${esc(r.file || '')}">${esc(shortName(r))}</span><span class="rowacts">${resultActs()}</span></div>
       <div class="sub ${col ? '' : 'stats'}">${col ? `<span>${fmtF(r.start)}–${fmtF(r.end)}</span><span>${(r.end_sec - r.start_sec).toFixed(2)}s</span>` : statSummary(r.stats)}</div></li>`).join('');
@@ -1276,6 +1278,218 @@ $('skels').addEventListener('click', (e) => {
   renderClipList(); showSkels(false);
 });
 window.addEventListener('resize', () => tileState.list.forEach((tl) => tl && drawTile(tl)));
+
+// ---------------------------------------------------------------------------
+//  分布マップ: すべてのクリップを動きの特徴（要約のベクトル）で平面に並べる。軸はサーバーが保存する
+// ---------------------------------------------------------------------------
+const MP = { open: false, data: null, pts: [], view: null, sel: new Set(), hover: -1, drag: null, tl: null, colors: null };
+const cssVar = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+function mapPalette() {
+  return { cat: [1, 2, 3, 4, 5, 6, 7, 8].map((k) => cssVar(`--map-${k}`)), other: cssVar('--map-other'), dim: cssVar('--map-dim'),
+    lo: cssVar('--map-seq-lo'), hi: cssVar('--map-seq-hi'), accent: cssVar('--accent'), text: cssVar('--text'), r: cssVar('--r') };
+}
+const hexRgb = (h) => { const n = parseInt(h.replace('#', ''), 16); return [n >> 16 & 255, n >> 8 & 255, n & 255]; };
+function mixHex(a, b, t) { const x = hexRgb(a), y = hexRgb(b); return `rgb(${x.map((v, i) => Math.round(v + (y[i] - v) * t)).join(',')})`; }
+async function showMap(on) {
+  MP.open = on;
+  $('map').classList.toggle('hidden', !on);
+  $('btnMap').classList.toggle('active', on);
+  if (!on) { hideMapHover(); return; }
+  if (!S.state?.has_index) { showMap(false); return toast('インデックスを開いてください', true); }
+  if (!MP.data) await loadMap();
+  else drawMap();
+}
+async function loadMap(refit = false) {
+  $('mapInfo').textContent = refit ? '軸を作り直しています…' : '並べています…';
+  const d = await api(refit ? 'map/refit' : 'map', refit ? {} : undefined);
+  MP.data = d; MP.hover = -1;
+  MP.pts = d.names.map((n, i) => ({ i, name: n, x: d.x[i], y: d.y[i], c: S.clipsByName.get(n) }));
+  const keep = new Set(d.names); MP.sel = new Set([...MP.sel].filter((n) => keep.has(n)));
+  if (refit || !MP.view) fitMap();
+  const ax = (k) => d.loadings[k].slice(0, 2).map((x) => x.name).join('・');
+  $('mapAxisX').textContent = `→ 第 1 軸（${(d.explained[0] * 100).toFixed(0)}%）: ${ax(0)}`;
+  $('mapAxisX').title = '第 1 軸に強く効いている特徴: ' + d.loadings[0].map((x) => `${x.name} ${x.weight > 0 ? '+' : '−'}`).join('、');
+  $('mapAxisY').textContent = `↑ 第 2 軸（${(d.explained[1] * 100).toFixed(0)}%）: ${ax(1)}`;
+  $('mapAxisY').title = '第 2 軸に強く効いている特徴: ' + d.loadings[1].map((x) => `${x.name} ${x.weight > 0 ? '+' : '−'}`).join('、');
+  const added = d.clips - d.fit_clips;
+  $('mapInfo').textContent = `${d.clips} 本` + (added > 0 ? `・軸を作ったあとに ${added} 本増えています` : '');
+  $('mapInfo').title = (d.saved ? '軸は保存してあり、クリップを足しても点の位置は変わりません。' : '保存していないワークスペースなので、軸はビューアを閉じるまでだけ保ちます。') +
+    '平面にすると情報が落ちます。近い点が本当に似ているかは、検索と再生で確かめてください。';
+  updateMapButtons(); drawMap();
+}
+function fitMap() {
+  const P = MP.pts; if (!P.length) return;
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (const p of P) { x0 = Math.min(x0, p.x); x1 = Math.max(x1, p.x); y0 = Math.min(y0, p.y); y1 = Math.max(y1, p.y); }
+  const cv = $('mapCanvas'), W = cv.clientWidth || 600, H = cv.clientHeight || 400, pad = 40;
+  const s = Math.min((W - 2 * pad) / Math.max(x1 - x0, 1e-6), (H - 2 * pad) / Math.max(y1 - y0, 1e-6));
+  MP.view = { s, cx: (x0 + x1) / 2, cy: (y0 + y1) / 2 };
+}
+const mapToScreen = (p) => { const cv = $('mapCanvas'), v = MP.view; return [cv.clientWidth / 2 + (p.x - v.cx) * v.s, cv.clientHeight / 2 - (p.y - v.cy) * v.s]; };
+// 点の色と凡例。色はデータにある情報だけから付ける（推定はしない）
+function mapColoring(pal) {
+  const by = $('mapColor').value, P = MP.pts, col = new Array(P.length), legend = [];
+  if (by === 'skel') {
+    const cnt = new Map(); P.forEach((p) => cnt.set(p.c?.signature, (cnt.get(p.c?.signature) || 0) + 1));
+    P.forEach((p, i) => { col[i] = sigColor(p.c?.signature); });
+    const G = skeletonGroups(); G.slice(0, 8).forEach((g) => legend.push({ color: sigColor(g.sig), label: `${bodyType(g)}・骨 ${g.joints}`, n: cnt.get(g.sig) || 0 }));
+    if (G.length > 8) legend.push({ color: null, label: `ほか ${G.length - 8} 種類（色は骨格ごと）` });
+  } else if (by === 'tag') {
+    const main = (c) => (c ? c.user_tags[0] || c.auto_tags[0] || null : null);
+    const cnt = new Map(); P.forEach((p) => { const t = main(p.c); if (t) cnt.set(t, (cnt.get(t) || 0) + 1); });
+    const top = [...cnt.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8).map((x) => x[0]);
+    const ci = new Map(top.map((t, k) => [t, pal.cat[k]]));
+    let none = 0, other = 0;
+    P.forEach((p, i) => { const t = main(p.c); if (!t) { col[i] = pal.dim; none++; } else if (ci.has(t)) col[i] = ci.get(t); else { col[i] = pal.other; other++; } });
+    top.forEach((t) => legend.push({ color: ci.get(t), label: t, n: cnt.get(t) }));
+    if (other) legend.push({ color: pal.other, label: 'ほかのタグ', n: other });
+    legend.push({ color: pal.dim, label: 'タグなし', n: none });
+    legend.unshift({ color: null, label: '最初のタグ（人のタグ→自動タグ）' });
+  } else if (by === 'src') {
+    const ents = wsEntries();
+    const ck = (s) => pal.cat[Math.max(0, ents.findIndex((e) => e.label === s)) % 8];
+    P.forEach((p, i) => { col[i] = isMulti() ? ck(p.c?.source) : pal.cat[0]; });
+    if (isMulti()) ents.filter((e) => e.enabled).forEach((e) => legend.push({ color: ck(e.label), label: e.label, n: P.filter((p) => p.c?.source === e.label).length }));
+    else legend.push({ color: pal.cat[0], label: 'インデックス 1 つ', n: P.length });
+  } else {
+    const ds = P.map((p) => Math.log(Math.max(p.c?.duration || 0.1, 0.1)));
+    const lo = Math.min(...ds), hi = Math.max(...ds);
+    P.forEach((p, i) => { col[i] = mixHex(pal.lo, pal.hi, hi > lo ? (ds[i] - lo) / (hi - lo) : 0.5); });
+    legend.push({ ramp: true, label: `${fmtDur(Math.exp(lo))} 〜 ${fmtDur(Math.exp(hi))}（対数）` });
+  }
+  return { col, legend };
+}
+function drawMap() {
+  if (!MP.open || !MP.data) return;
+  const cv = $('mapCanvas'), dpr = devicePixelRatio, W = cv.clientWidth, H = cv.clientHeight;
+  cv.width = W * dpr; cv.height = H * dpr;
+  const ctx = cv.getContext('2d'); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+  const pal = mapPalette(), { col, legend } = mapColoring(pal);
+  const vis = new Set((S.visibleClips || []).map((c) => c.name));
+  const filtered = vis.size < (S.state?.clips.length || 0);
+  const inRes = new Set((S.results || []).map((r) => r.clip));
+  const r0 = Math.max(2.5, Math.min(5, 2 + MP.view.s * 0.02));
+  // 薄い点（絞り込みの外）→ ふつうの点 → 結果・選択・今のクリップの輪 の順に描く
+  const order = MP.pts.map((p, i) => i).sort((a, b) => (vis.has(MP.pts[a].name) ? 1 : 0) - (vis.has(MP.pts[b].name) ? 1 : 0));
+  for (const i of order) {
+    const p = MP.pts[i], [x, y] = mapToScreen(p);
+    if (x < -10 || y < -10 || x > W + 10 || y > H + 10) continue;
+    const on = !filtered || vis.has(p.name);
+    ctx.globalAlpha = on ? 1 : 0.35;
+    ctx.fillStyle = on ? col[i] : pal.dim;
+    ctx.beginPath(); ctx.arc(x, y, on ? r0 : r0 * 0.8, 0, 7); ctx.fill();
+    if (on) { ctx.lineWidth = 1; ctx.strokeStyle = 'rgba(0,0,0,.45)'; ctx.stroke(); }
+  }
+  ctx.globalAlpha = 1;
+  const ring = (p, color, rr, lw) => { const [x, y] = mapToScreen(p); ctx.strokeStyle = color; ctx.lineWidth = lw; ctx.beginPath(); ctx.arc(x, y, rr, 0, 7); ctx.stroke(); };
+  for (const p of MP.pts) if (inRes.has(p.name)) ring(p, pal.r, r0 + 3, 1.5);
+  for (const p of MP.pts) if (MP.sel.has(p.name)) ring(p, pal.text, r0 + 2.5, 2);
+  const cur = S.cur && MP.pts.find((p) => p.name === S.cur.name);
+  if (cur) ring(cur, pal.accent, r0 + 6, 2);
+  if (MP.hover >= 0) ring(MP.pts[MP.hover], pal.text, r0 + 4, 1.5);
+  if (MP.drag?.kind === 'box') {
+    const b = MP.drag; ctx.strokeStyle = pal.accent; ctx.lineWidth = 1; ctx.setLineDash([4, 3]);
+    ctx.strokeRect(Math.min(b.x0, b.x1), Math.min(b.y0, b.y1), Math.abs(b.x1 - b.x0), Math.abs(b.y1 - b.y0)); ctx.setLineDash([]);
+  }
+  $('mapLegend').innerHTML = legend.map((l) => l.ramp ? `<div class="ramp"></div><div class="muted">${esc(l.label)}</div>`
+    : l.color ? `<div class="lg"><span class="dot" style="background:${l.color}"></span><span class="ellipsis">${esc(l.label)}</span>${l.n != null ? `<span class="n">${l.n}</span>` : ''}</div>`
+      : `<div class="muted">${esc(l.label)}</div>`).join('') +
+    (inRes.size ? `<div class="lg"><span class="dot" style="background:none;border:1.5px solid ${pal.r}"></span><span>今の結果</span></div>` : '') +
+    (filtered ? `<div class="lg"><span class="dot" style="background:${pal.dim}"></span><span>左の絞り込みの外</span></div>` : '');
+}
+function mapPick(mx, my) {
+  let best = -1, bd = 10 * 10;
+  MP.pts.forEach((p, i) => { const [x, y] = mapToScreen(p); const d = (x - mx) ** 2 + (y - my) ** 2; if (d < bd) { bd = d; best = i; } });
+  return best;
+}
+function updateMapButtons() {
+  const n = MP.sel.size;
+  $('mapToResults').disabled = $('mapToCol').disabled = !n;
+  $('mapToResults').title = n ? `選んだ ${n} 本を結果に送る（タイルで並べて見比べられます）` : 'クリックか、ドラッグで囲んで点を選んでください';
+}
+function hideMapHover() { $('mapHover').classList.add('hidden'); if (MP.tl && tileState.hover === MP.tl) tileState.hover = null; MP.tl = null; }
+function showMapHover(i, mx, my) {
+  const p = MP.pts[i], el = $('mapHover'), body = $('mapBody');
+  el.classList.remove('hidden');
+  const w = el.offsetWidth, h = el.offsetHeight, W = body.clientWidth, H = body.clientHeight;
+  el.style.left = `${mx + 16 + w > W ? mx - 16 - w : mx + 16}px`;
+  el.style.top = `${Math.max(4, Math.min(H - h - 4, my - h / 2))}px`;
+  if (MP.tl?.name === p.name) return;
+  el.querySelector('.name').textContent = p.c ? shortName(p.c) : p.name;
+  const c = p.c || {};
+  el.querySelector('.sub').innerHTML = `<span>${(c.duration || 0).toFixed(1)}s</span><span>${esc([...(c.user_tags || []), ...(c.auto_tags || [])].slice(0, 3).join(' ・ '))}</span>`;
+  const tl = { name: p.name, el, cv: el.querySelector('canvas'), t0: 0, t1: Math.max(Math.min(c.duration || 1, 4), 1e-3), pv: null };
+  MP.tl = tl; drawTile(tl);
+  getPreview(p.name).then((pv) => { if (MP.tl !== tl) return; tl.pv = pv; tl.start = performance.now(); tileState.hover = tl; requestAnimationFrame(animTile); }).catch(() => {
+    if (MP.tl === tl) el.querySelector('.sub').insertAdjacentHTML('beforeend', '<span>プレビューなし</span>');
+  });
+}
+const mapXY = (e) => { const r = $('mapCanvas').getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+$('mapCanvas').addEventListener('mousedown', (e) => {
+  const [x, y] = mapXY(e);
+  if (e.button === 1 || e.button === 2) { e.preventDefault(); MP.drag = { kind: 'pan', x, y, cx: MP.view.cx, cy: MP.view.cy }; $('mapCanvas').classList.add('pan'); return; }
+  MP.drag = { kind: 'box', x0: x, y0: y, x1: x, y1: y, add: e.shiftKey || e.ctrlKey || e.metaKey, hit: mapPick(x, y) };
+});
+window.addEventListener('mousemove', (e) => {
+  if (!MP.open) return;
+  const [x, y] = mapXY(e), d = MP.drag;
+  if (d?.kind === 'pan') { MP.view.cx = d.cx - (x - d.x) / MP.view.s; MP.view.cy = d.cy + (y - d.y) / MP.view.s; drawMap(); return; }
+  if (d?.kind === 'box') { d.x1 = x; d.y1 = y; if (Math.hypot(d.x1 - d.x0, d.y1 - d.y0) > 4) { d.moved = true; hideMapHover(); } drawMap(); return; }
+  if (e.target !== $('mapCanvas')) return;
+  const h = mapPick(x, y);
+  if (h !== MP.hover) { MP.hover = h; drawMap(); }
+  if (h >= 0) showMapHover(h, x, y); else hideMapHover();
+});
+window.addEventListener('mouseup', () => {
+  const d = MP.drag; if (!d) return;
+  MP.drag = null; $('mapCanvas').classList.remove('pan');
+  if (d.kind !== 'box') return;
+  if (!d.add) MP.sel.clear();
+  if (d.moved) {
+    const x0 = Math.min(d.x0, d.x1), x1 = Math.max(d.x0, d.x1), y0 = Math.min(d.y0, d.y1), y1 = Math.max(d.y0, d.y1);
+    const vis = new Set((S.visibleClips || []).map((c) => c.name)), filtered = vis.size < (S.state?.clips.length || 0);
+    for (const p of MP.pts) { const [x, y] = mapToScreen(p); if (x >= x0 && x <= x1 && y >= y0 && y <= y1 && (!filtered || vis.has(p.name))) MP.sel.add(p.name); }
+  } else if (d.hit >= 0) {
+    const n = MP.pts[d.hit].name;
+    if (d.add && MP.sel.has(n)) MP.sel.delete(n); else MP.sel.add(n);
+  }
+  updateMapButtons(); drawMap();
+});
+$('mapCanvas').addEventListener('contextmenu', (e) => e.preventDefault());
+$('mapCanvas').addEventListener('mouseleave', () => { if (MP.hover >= 0) { MP.hover = -1; drawMap(); } hideMapHover(); });
+$('mapCanvas').addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const [x, y] = mapXY(e), v = MP.view, cv = $('mapCanvas');
+  const wx = v.cx + (x - cv.clientWidth / 2) / v.s, wy = v.cy - (y - cv.clientHeight / 2) / v.s;
+  v.s *= Math.exp(-e.deltaY * 0.0015);
+  v.cx = wx - (x - cv.clientWidth / 2) / v.s; v.cy = wy + (y - cv.clientHeight / 2) / v.s;
+  drawMap();
+}, { passive: false });
+$('mapCanvas').addEventListener('dblclick', (e) => {
+  const [x, y] = mapXY(e), i = mapPick(x, y); if (i < 0) return;
+  showMap(false); guard(() => openClip(MP.pts[i].name));
+});
+$('btnMap').onclick = () => guard(() => showMap(!MP.open));
+$('mapClose').onclick = () => showMap(false);
+$('mapColor').addEventListener('change', drawMap);
+$('mapRefit').onclick = () => guard(() => loadMap(true));
+const mapSelected = () => MP.pts.filter((p) => MP.sel.has(p.name) && p.c);
+$('mapToResults').onclick = () => {
+  const ps = mapSelected(); if (!ps.length) return;
+  S.query = { mode: 'map', desc: `分布マップで選んだクリップ` };
+  S.results = ps.map(({ c }) => ({ clip: c.name, source: c.source, local: c.local, file: c.file, start: c.start ?? 0, end: c.end ?? 0, start_sec: 0, end_sec: c.duration, score: null, same_skeleton: true }));
+  S.selResult = -1;
+  $('optTiles').checked = true; showMap(false);
+  renderResults(); renderTiles(); showTab('results');
+};
+$('mapToCol').onclick = () => guard(async () => {
+  const ps = mapSelected(); if (!ps.length) return;
+  let data = null;
+  for (const { c } of ps) data = await api('collections/add', { name: CL.sel, clip: c.name, start: c.start ?? 0, end: c.end ?? 0 });
+  await loadCollections(data);
+  toast(`「${CL.sel}」に ${ps.length} 本足しました`, false, 2000);
+});
+new ResizeObserver(() => drawMap()).observe($('mapBody'));
 
 // 結果の行・タイルのボタン（これに似たもの）
 const resultActs = () => `<button class="icon-btn xs" data-act="similar" title="これに似たものを探す（この区間をクエリに）">${icon('search')}</button>` +
@@ -1643,6 +1857,7 @@ window.addEventListener('keydown', (e) => {
   if (tag === 'INPUT' && e.target.type !== 'checkbox' && e.target.type !== 'radio' || tag === 'SELECT' || tag === 'TEXTAREA') return;
   if (e.key === 'Escape') {
     if (!$('dlg').classList.contains('hidden')) $('dlg').classList.add('hidden');
+    else if (MP.open) showMap(false);
     else if (!$('review').classList.contains('hidden')) closeReview();
     else if (!$('skels').classList.contains('hidden')) showSkels(false);
     else if (!$('tiles').classList.contains('hidden')) { $('optTiles').checked = false; renderTiles(); }
@@ -1667,6 +1882,8 @@ window.addEventListener('keydown', (e) => {
   const tag = e.target.tagName;
   if (tag === 'INPUT' && e.target.type !== 'checkbox' && e.target.type !== 'radio' || tag === 'SELECT' || tag === 'TEXTAREA' || S.view === 'doll') return;
   if (e.key.toLowerCase() === 't' && !e.ctrlKey && !e.metaKey && S.results.length) { $('optTiles').checked = !$('optTiles').checked; renderTiles(); }
+  if (e.key.toLowerCase() === 'm' && !e.ctrlKey && !e.metaKey && !e.altKey) guard(() => showMap(!MP.open));
+  if (e.key.toLowerCase() === 'f' && MP.open && MP.view) { fitMap(); drawMap(); }
 });
 
 // ---------------------------------------------------------------------------
@@ -2090,4 +2307,4 @@ guard(async () => {
   if (!S.state.has_index) toast('［インデックスを開く…］か［作成・更新…］から始めてください', false, 6000);
 });
 requestAnimationFrame(tick);
-window.__msv = { S, api, openClip, openResult, runSearch, setRange, addPin, screenOf: (j) => { const rc = canvas.getBoundingClientRect(); const p = dollP(j).project(camera); return [rc.left + (p.x + 1) / 2 * rc.width, rc.top + (1 - p.y) / 2 * rc.height]; } };   // 動作確認用
+window.__msv = { S, MP, mapToScreen, api, openClip, openResult, runSearch, setRange, addPin, screenOf: (j) => { const rc = canvas.getBoundingClientRect(); const p = dollP(j).project(camera); return [rc.left + (p.x + 1) / 2 * rc.width, rc.top + (1 - p.y) / 2 * rc.height]; } };   // 動作確認用

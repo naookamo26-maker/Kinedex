@@ -12,6 +12,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "kinedex"))
 sys.path.insert(0, HERE)
 import fbx_reader  # noqa: E402
+import motion_map as mm  # noqa: E402
 import motion_search as ms  # noqa: E402
 import synth  # noqa: E402
 
@@ -338,6 +339,55 @@ def test_duplicates(idx):
     check(not [r for r in res if {r["a"], r["b"]} == {"heroA/walk.fbx", "heroA/walk_fast.fbx"}], "歩幅の違う歩きは重複にしない")
 
 
+def test_map(idx, root):
+    print("[分布マップ]")
+    clips = idx.all()
+    names = [c.name for c in clips]
+    axes = mm.MapAxes.fit(clips, idx.stats())
+    xy = axes.project(clips)
+    check(xy.shape == (len(clips), 2) and np.isfinite(xy).all(), "全クリップが 2 次元の点になる（%s）" % (xy.shape,))
+    ev = axes.explained
+    check(0 < ev[1] <= ev[0] < 1, "寄与率が大きい順（%.2f, %.2f）" % tuple(ev))
+    P = dict(zip(names, xy))
+    d = lambda a, b: float(np.linalg.norm(P[a] - P[b]))
+    D = mm.descriptors(clips, idx.stats())
+    Dn = dict(zip(names, D))
+    check(np.allclose(Dn["heroA/wave.fbx"], Dn["heroA/wave_left.fbx"], atol=0.2),
+          "右手と左手で手を振る動きは、要約がほぼ同じ（左右反転を同じ場所に置く）")
+    check(d("heroA/walk.fbx", "heroB/walk.fbx") < d("heroA/walk.fbx", "heroA/jump.fbx"),
+          "人型A・B の歩きは、A の歩きとジャンプより近い（%.2f < %.2f）"
+          % (d("heroA/walk.fbx", "heroB/walk.fbx"), d("heroA/walk.fbx", "heroA/jump.fbx")))
+    # 骨格に無い部位: ヘビ（脚なし）の脚の次元は欠けた値にし、近いクリップの値で補う
+    snake = idx.get("misc/snake.fbx")
+    ds = mm.clip_descriptor(snake.F, idx.stats(), snake.meta.get("n_lower"))
+    check(snake.meta.get("n_lower") == 0 and np.isnan(ds).sum() > 0, "脚の無い骨格の脚の次元は欠けた値（%d 個）" % np.isnan(ds).sum())
+    check(np.isfinite(P["misc/snake.fbx"]).all(), "欠けた値は補って点にする")
+    check(len(axes.ref) > 0 and not np.isnan(axes.ref).any(), "補うための参照のクリップを軸に持つ（%d 本）" % len(axes.ref))
+    # 軸の保存と読み直し・版の違い
+    path = os.path.join(root, "map.json")
+    axes.save(path)
+    ax2 = mm.MapAxes.load(path)
+    check(ax2 is not None and np.allclose(ax2.project(clips), xy), "保存した軸を読み直すと同じ点になる")
+    dd = axes.to_dict()
+    dd["feature_version"] = ms.FEATURE_VERSION - 1
+    check(mm.MapAxes.from_dict(dd) is None, "特徴量の版が違う軸は使わない（作り直す）")
+    check(mm.MapAxes.load(os.path.join(root, "nothing.json")) is None, "軸のファイルが無ければ None")
+    # 軸を固定すると、クリップを足しても前の点は動かない（作り直したときだけ動く）
+    sub = [c for c in clips if not c.name.startswith("quad/")]
+    ax_sub = mm.MapAxes.fit(sub, idx.stats())
+    before = ax_sub.project(sub)
+    after = ax_sub.project(clips)[[names.index(c.name) for c in sub]]
+    check(np.allclose(before, after), "あとから足したクリップは、今の軸に当てはめるだけ（前の点は動かない）")
+    r1 = mm.build_map(idx, path=os.path.join(root, "map2.json"))
+    r2 = mm.build_map(idx, path=os.path.join(root, "map2.json"))
+    check(r1["refit"] and not r2["refit"] and np.allclose(r1["xy"], r2["xy"]), "2 回目は保存した軸を使う")
+    t0 = time.time()
+    big = [ms.Clip("c%d" % i, {}, np.random.RandomState(i).randn(60, ms.NF).astype(np.float32), np.zeros((60, 3)),
+                   np.zeros((60, 1), bool), np.arange(60.0)) for i in range(3000)]
+    mm.MapAxes.fit(big, idx.stats()).project(big)
+    check(time.time() - t0 < 10, "3000 本でも速く並べられる（%.2f 秒）" % (time.time() - t0))
+
+
 def test_window_min():
     print("[区間の最小（複数ポーズの検索の DP）]")
     rng = np.random.default_rng(0)
@@ -446,6 +496,7 @@ def main():
         test_poses(idx)
         test_tags(idx)
         test_duplicates(idx)
+        test_map(idx, root)
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print()

@@ -14,6 +14,7 @@
 | `kinedex/motion_search.py` | 特徴量・インデックス・似た動きと複数ポーズの検索・タグ。コマンドライン（`python -m kinedex search …`） |
 | `kinedex/query.py` | 数値の条件・人形のポーズ・軌跡の検索・重複の検出 |
 | `kinedex/workspace.py` | 複数のインデックスをまとめて検索する（ワークスペース） |
+| `kinedex/motion_map.py` | 分布マップ（クリップの要約のベクトルを PCA で 2 次元に。軸の保存と当てはめ） |
 | `kinedex/viewer/server.py` | ビューアの裏側（127.0.0.1 だけで待ち受ける HTTP サーバー。JSON の API） |
 | `kinedex/viewer/app.py` | 専用ウィンドウ（PySide6 があるとき）かブラウザで開く |
 | `kinedex/viewer/web/` | 画面（`index.html`・`app.js`・`style.css`、three.js は `vendor/` に同梱） |
@@ -22,7 +23,7 @@
 | `build.py`・`packaging/` | Windows の exe を作る（PyInstaller。設定は `packaging/Kinedex.spec`、説明は `docs/packaging.md`） |
 | `tests/` | テスト（`synth.py` が合成のモーションと FBX を作る） |
 
-- `fbx_reader.py`・`motion_search.py`・`query.py`・`workspace.py` は、パッケージの外でも同じフォルダに写せば使えるようにしておく（Maya やほかの環境に写して使うため）。標準ライブラリと numpy 以外に依存しない。ほかのファイルを読むときは `try: from . import motion_search as ms` / `except ImportError: import motion_search as ms` の形にする。
+- `fbx_reader.py`・`motion_search.py`・`query.py`・`workspace.py`・`motion_map.py` は、パッケージの外でも同じフォルダに写せば使えるようにしておく（Maya やほかの環境に写して使うため）。標準ライブラリと numpy 以外に依存しない。ほかのファイルを読むときは `try: from . import motion_search as ms` / `except ImportError: import motion_search as ms` の形にする。
 - PySide6 を使うのは `viewer/app.py` だけにする。無ければブラウザで開けるようにしておく。
 - 画面の文字は少なく。説明はボタンのツールチップ（title）と操作方法（F1、`index.html` の `#help`）に置き、画面には常に出さない。色・余白は `style.css` の CSS 変数を使う。
 - キー操作やボタンを足したら、操作方法（F1）と README の「操作」も合わせて直す。
@@ -43,6 +44,7 @@
   - インデックスの形式（`index.json`・`features.npz`・`preview.npz`）: `motion_search.INDEX_VERSION`
   - 特徴量の計算: `motion_search.FEATURE_VERSION`（古いクリップは検索に入らず、作り直しになる）
   - ワークスペースのファイル（`*.kinedex.json`）: `workspace.VERSION`
+  - 分布マップの軸（`map.json`）・要約のベクトルの作り方: `motion_map.MAP_VERSION`（古い軸は作り直す）
 - 前の版で作ったインデックスは、できるだけそのまま読めるようにする。
 
 ## テスト
