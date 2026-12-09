@@ -988,11 +988,24 @@ class Handler(BaseHTTPRequestHandler):
         return (u.scheme == "http" and (u.hostname or "") in ("127.0.0.1", "localhost")
                 and port == self.server.server_address[1])
 
+    def _discard(self, n, limit=64 << 20):
+        """断る POST の本文を読み捨てる。読まずに閉じると、Windows では送っている側の接続が切られ、403 が届かない。
+        大きすぎるものは読まずに接続を閉じる。"""
+        if 0 < n <= limit:
+            while n > 0:
+                chunk = self.rfile.read(min(n, 1 << 20))
+                if not chunk:
+                    break
+                n -= len(chunk)
+        elif n > limit:
+            self.close_connection = True
+
     def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
         if not self._host_ok() or not self._origin_ok():
+            self._discard(n)
             return self._send(403, "forbidden", "text/plain")
         u = urllib.parse.urlparse(self.path)
-        n = int(self.headers.get("Content-Length") or 0)
         if u.path == "/api/upload_fbx":       # 画面にドロップした FBX（中身をそのまま送ってくる）
             q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
             try:
