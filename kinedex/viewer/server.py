@@ -186,6 +186,17 @@ class App(object):
                 self.settings["last_index"] = self.index_dir
             self.settings["workspace"] = dict(self.ws.to_dict(), path=self.ws.path)
             self._save_settings()
+            if self.multi:                 # 特徴量を裏で並べて読んでおく（最初の検索を待たせない）
+                idx = self.index
+                threading.Thread(target=self._preload, args=(idx,), daemon=True).start()
+
+    def _preload(self, idx):
+        with self.lock:
+            if idx is self.index:
+                try:
+                    idx.load()
+                except Exception:
+                    traceback.print_exc()
 
     def _ws_changed(self, reload=None):
         """一覧を変えたあと: 開き直し、保存済みのワークスペースならファイルにも書く。"""

@@ -96,7 +96,10 @@ INDEX_VERSION = 2          # 2: 特徴量を features.npz の 1 ファイルに�
 FEATURE_VERSION = 3
 SAMPLE_FPS = 30.0
 PREVIEW_TOL = 0.02         # プレビューの骨の位置を間引くときの許す誤差（×L）。速い動きほどキーが多く残る
-BUILD_SAVE_SEC = 30.0      # インデックス作成の途中で保存する間隔（秒）
+BUILD_SAVE_SEC = 30.0
+COARSE_STRIDE = 4          # 似た動きの検索で、先に粗く見るときの窓の間隔（細かく見るときの何倍か）
+COARSE_KEEP = 800          # 粗く見たあと細かく見るクリップの数（の最小）…
+COARSE_KEEP_PER_CAND = 8   # …と、2 段目の候補の数に対する倍率
 DEFAULT_IGNORE = ("*twist*", "*roll*", "*helper*", "*corrective*", "*_cor_*", "*adjust*", "*_end_site*",
                   # IK・コントロール用の骨（スキンには使われない。メッシュの無い骨だけの FBX でも名前で外す）
                   "ik_*", "ik-*", "ik.*", "*_ik", "*_ik_*", "*-ik", "*-ik-*", "*.ik",
@@ -1320,10 +1323,31 @@ def _filter_ids(index, query, same_skeleton=None, exclude=None, include=None):
     return [pos[c.name] for c in _filter_clips(index, query, same_skeleton, exclude, include)]
 
 
-def _chunks(index, ids, max_rows):
-    """選んだクリップを、合計の行数が max_rows 前後のまとまりに分けてつなげる。
-    戻り値（まとまりごと）: (クリップの番号, まとまりの中の各クリップの開始行, 長さ, つなげた F)"""
+def _pooled(index, P):
+    """全クリップの特徴量を、時間の方向に P フレームずつ平均したもの（粗く見るとき用。packed() と同じ形）。
+    packed() と一緒に作り直す（インデックスが変わったら捨てる）。"""
     pk = index.packed()
+    key = "pool%d" % P
+    if key not in pk:
+        off, F = pk["off"], pk["F"]
+        lens = np.diff(off)
+        lp = (lens + P - 1) // P
+        offp = np.concatenate([[0], np.cumsum(lp)]).astype(np.int64)
+        grp = np.repeat(offp[:-1], lens) + (np.arange(len(F)) - np.repeat(off[:-1], lens)) // P
+        if len(F):
+            starts = np.flatnonzero(np.r_[True, np.diff(grp) != 0])   # grp は 0, 0, 0, 0, 1, 1, … と並ぶ
+            S_ = np.add.reduceat(F, starts, axis=0, dtype=float) / np.diff(np.r_[starts, len(F)])[:, None]
+        else:
+            S_ = np.zeros((0, F.shape[1]))
+        pk[key] = {"off": offp, "F": S_.astype(np.float32)}
+    return pk[key]
+
+
+def _chunks(index, ids, max_rows, pk=None):
+    """選んだクリップを、合計の行数が max_rows 前後のまとまりに分けてつなげる。
+    pk: packed() の代わりに使う {"off", "F"}（_pooled の結果など）
+    戻り値（まとまりごと）: (クリップの番号, まとまりの中の各クリップの開始行, 長さ, つなげた F)"""
+    pk = pk or index.packed()
     off = pk["off"]
     ids = np.asarray(ids, dtype=np.int64)
     if not len(ids):
@@ -1388,17 +1412,80 @@ def _local_index(st, ln):
     return np.arange(int(ln.sum()), dtype=np.int64) - np.repeat(st, ln)
 
 
+def _scan_summaries(index, ids, stats, w, qsum, scales, stride, clip_min=False, pk=None, min_len=6):
+    """似た動きの検索の 1 段目: 選んだクリップのすべての窓（長さ scales・間隔 stride）の要約ベクトルとクエリの距離。
+    戻り値: clip_min なら ids の順に各クリップの最小の距離。そうでなければ、組（クリップ・長さ）ごとに近い 8 つの
+    (距離, クリップの番号, 開始, 長さ, 反転) の配列。"""
+    found = []                                            # (d, クリップの番号, 開始, 長さ, 反転)
+    dmin = np.full(len(ids), np.inf)
+    pos_of = {k: i for i, k in enumerate(ids)}
+    max_rows = 5000                                       # 小さく分けたほうがキャッシュに収まって速い
+    for k, st, ln, Fc in _chunks(index, ids, max_rows, pk):
+        Z = _z(Fc, stats, w)
+        pm = np.add.reduceat(Z[:, POSTURE_DIMS], st, axis=0) / ln[:, None]
+        Z[:, POSTURE_DIMS] -= np.repeat(pm, ln, axis=0)
+        cs = _cumsum0(Z)
+        cs2 = _cumsum0(Z * Z)
+        # (クリップ, 区間の長さ) の組。クリップより長い長さは、クリップの長さに縮めて 1 回だけ使う
+        pc, pmm = [], []
+        for sc in scales:
+            sel = np.nonzero(ln > sc)[0]
+            pc.append(sel)
+            pmm.append(np.full(len(sel), sc, dtype=np.int64))
+        sel = np.nonzero((ln <= max(scales)) & (ln >= min_len))[0]
+        pc.append(sel)
+        pmm.append(ln[sel])
+        pc, pmm = np.concatenate(pc), np.concatenate(pmm)
+        if not len(pc):
+            continue
+        cnt = (ln[pc] - pmm) // stride + 1
+        pr = np.repeat(np.arange(len(pc)), cnt)
+        s_loc = (np.arange(int(cnt.sum())) - np.repeat(np.cumsum(cnt) - cnt, cnt)) * stride
+        g = st[pc[pr]] + s_loc
+        mm = pmm[pr]
+        h = np.maximum(mm // 2, 1)
+        e = g + mm
+        c0, ch, ce = np.take(cs, g, axis=0), np.take(cs, g + h, axis=0), np.take(cs, e, axis=0)
+        X = np.empty((len(g), 3 * NF))                    # 窓の要約: 前半の平均・後半の平均・標準偏差
+        X[:, :NF] = (ch - c0) / h[:, None]
+        X[:, NF:2 * NF] = (ce - ch) / np.maximum(mm - h, 1)[:, None]
+        mean = (ce - c0) / mm[:, None]
+        del c0, ch, ce
+        var = (np.take(cs2, e, axis=0) - np.take(cs2, g, axis=0)) / mm[:, None] - mean * mean
+        X[:, 2 * NF:] = np.sqrt(np.maximum(var, 0.0))
+        del var, mean
+        xx = np.einsum("ij,ij->i", X, X)
+        grp_first = np.repeat(np.cumsum(cnt) - cnt, cnt)        # 組（pr）は並んでいる。各組の最初の行
+        for mir, q in qsum:
+            d = np.sqrt(np.maximum(xx - 2.0 * (X @ q) + float(q @ q), 0.0) / (3 * NF))
+            if clip_min:
+                cm = np.full(len(k), np.inf)
+                np.minimum.at(cm, pc[pr], d)
+                ix = [pos_of[int(x)] for x in k]
+                dmin[ix] = np.minimum(dmin[ix], cm)
+                continue
+            o = np.lexsort((d, pr))                       # 組ごとに d の小さい順
+            o = o[np.arange(len(o)) - grp_first < 8]      # 組ごとに上位 8 つ
+            found.append((d[o], k[pc[pr[o]]], s_loc[o], mm[o], np.full(len(o), mir)))
+    if clip_min:
+        return dmin
+    if found:
+        return [np.concatenate(x) for x in zip(*found)]
+    return [np.zeros(0)] * 5
+
+
 # =============================================================================
 #  検索 1: 似た動き
 # =============================================================================
 def search_similar(index, query, top=20, weights=None, speed_range=(0.7, 1.4), mirror=True,
                    detail_weight=1.0, same_skeleton=None, exclude=None, include=None, per_clip=2,
-                   candidates=None, upper_position=False):
+                   candidates=None, upper_position=False, coarse=True):
     """query: Clip（slice で範囲を切ったもの）。似た区間を score の小さい順に返す。
     same_skeleton: None=すべて / True=同じ骨格だけ / False=違う骨格だけ
     detail_weight : 同じ骨格どうしのとき、末端の位置の比較をどれだけ足すか
     upper_position: False なら上の末端の位置の次元（UPPER_POSITION_DIMS）を比べない（腕・翼・首の形で決まり、
-                    体型をまたぐと動きより形の差が大きく出るため）"""
+                    体型をまたぐと動きより形の差が大きく出るため）coarse        : クリップが多いとき、先に粗く見て近いクリップだけを細かく見る（速い。結果はほぼ変わらない）
+    """
     m = len(query)
     if m < 6:
         raise ValueError("クエリが短すぎます（%d フレーム）" % m)
@@ -1421,52 +1508,17 @@ def search_similar(index, query, top=20, weights=None, speed_range=(0.7, 1.4), m
     pk = index.packed()
     ids = _filter_ids(index, query, same_skeleton, exclude, include)
     order_of = {k: i for i, k in enumerate(ids)}          # 同点のときの並び（今までと同じ、名前の順）
-    found = []                                            # (d, クリップの番号, 開始, 長さ, 反転)
-    max_rows = 5000                                       # 小さく分けたほうがキャッシュに収まって速い
-    for k, st, ln, Fc in _chunks(index, ids, max_rows):
-        Z = _z(Fc, stats, w)
-        pm = np.add.reduceat(Z[:, POSTURE_DIMS], st, axis=0) / ln[:, None]
-        Z[:, POSTURE_DIMS] -= np.repeat(pm, ln, axis=0)
-        cs = _cumsum0(Z)
-        cs2 = _cumsum0(Z * Z)
-        # (クリップ, 区間の長さ) の組。クリップより長い長さは、クリップの長さに縮めて 1 回だけ使う
-        pc, pmm = [], []
-        for sc in scales:
-            sel = np.nonzero(ln > sc)[0]
-            pc.append(sel)
-            pmm.append(np.full(len(sel), sc, dtype=np.int64))
-        sel = np.nonzero((ln <= scales[-1]) & (ln >= 6))[0]
-        pc.append(sel)
-        pmm.append(ln[sel])
-        pc, pmm = np.concatenate(pc), np.concatenate(pmm)
-        if not len(pc):
-            continue
-        cnt = (ln[pc] - pmm) // stride + 1
-        pr = np.repeat(np.arange(len(pc)), cnt)
-        s_loc = (np.arange(int(cnt.sum())) - np.repeat(np.cumsum(cnt) - cnt, cnt)) * stride
-        g = st[pc[pr]] + s_loc
-        mm = pmm[pr]
-        h = np.maximum(mm // 2, 1)
-        e = g + mm
-        c0, ch, ce = np.take(cs, g, axis=0), np.take(cs, g + h, axis=0), np.take(cs, e, axis=0)
-        A = (ch - c0) / h[:, None]
-        B = (ce - ch) / np.maximum(mm - h, 1)[:, None]
-        mean = (ce - c0) / mm[:, None]
-        del c0, ch, ce
-        var = (np.take(cs2, e, axis=0) - np.take(cs2, g, axis=0)) / mm[:, None] - mean * mean
-        sdv = np.sqrt(np.maximum(var, 0.0))
-        del var, mean
-        grp_first = np.repeat(np.cumsum(cnt) - cnt, cnt)        # 組（pr）は並んでいる。各組の最初の行
-        for mir, q in qsum:
-            d = np.sqrt((((A - q[:NF]) ** 2).sum(axis=1) + ((B - q[NF:2 * NF]) ** 2).sum(axis=1)
-                         + ((sdv - q[2 * NF:]) ** 2).sum(axis=1)) / (3 * NF))
-            o = np.lexsort((d, pr))                       # 組ごとに d の小さい順
-            o = o[np.arange(len(o)) - grp_first < 8]      # 組ごとに上位 8 つ
-            found.append((d[o], k[pc[pr[o]]], s_loc[o], mm[o], np.full(len(o), mir)))
-    if found:
-        fd, fk, fs, fm, fmir = [np.concatenate(x) for x in zip(*found)]
-    else:
-        fd = fk = fs = fm = fmir = np.zeros(0)
+    # クリップが多いときは、先に粗く（窓をまばらに・長さを少なく）見て、近いクリップだけを細かく見る
+    keep = max(COARSE_KEEP, COARSE_KEEP_PER_CAND * K)
+    if coarse and len(ids) > keep:
+        # COARSE_STRIDE フレームずつ平均した特徴量で、窓の長さも間隔もその単位にする
+        P = COARSE_STRIDE
+        cs_ = sorted(set(max(2, int(round(sc / P))) for sc in (scales[::2] if len(scales) > 2 else scales)))
+        dmin = _scan_summaries(index, ids, stats, w, qsum, cs_, stride, clip_min=True, pk=_pooled(index, P),
+                               min_len=max(2, 6 // P))
+        sel = np.argsort(dmin, kind="stable")[:keep]
+        ids = [ids[i] for i in sorted(sel)]
+    fd, fk, fs, fm, fmir = _scan_summaries(index, ids, stats, w, qsum, scales, stride)
     # クリップごとに、重なる区間を除いて残す。最小の d の小さいクリップから見て、上位 K に入りえなくなったら止める
     o = np.lexsort((fmir, fm, fs, fd, fk))
     fd, fk, fs, fm, fmir = fd[o], fk[o], fs[o], fm[o], fmir[o]
@@ -1577,18 +1629,26 @@ def search_poses(index, poses, min_gap=0.0, max_gap=2.0, top=20, weights=None, v
         loc = _local_index(st, ln)
         fps_r = np.repeat(np.array([c.meta["fps"] for c in clips], dtype=float), ln)
         same_c = np.array([c.signature == sig for c in clips], dtype=bool)
-        use_detail = detail_weight > 0 and bool(same_c.any()) and len(poses[0]["detail"]) > 0
+        # 末端の位置を比べるのは、同じ骨格で末端の数も同じクリップだけ（同じ骨格でも、最初の姿勢で末端の判定が変わることがある）
+        ed = len(poses[0]["detail"])
+        det_c = same_c & np.array([c.detail.shape[1] == ed for c in clips], dtype=bool)
+        use_detail = detail_weight > 0 and bool(det_c.any()) and ed > 0
         if use_detail:
-            same_rows = np.repeat(same_c, ln)
-            Dc = np.concatenate([clips[j].detail for j in np.flatnonzero(same_c)]).astype(float)
+            same_rows = np.repeat(det_c, ln)
+            Dc = np.concatenate([clips[j].detail for j in np.flatnonzero(det_c)]).astype(float)
+        # 距離はまとめて行列の積で: |z - q|^2 = |z|^2 - 2 z・q + |q|^2（ポーズと反転の組をいっぺんに）
+        combos = [(mir, i) for mir in variants for i in range(n)]
+        zz = np.einsum("ij,ij->i", Zc, Zc)
+        Qm = np.stack([zq[mir][i] for mir, i in combos], axis=1)
+        Dz = np.sqrt(np.maximum(zz[:, None] - 2.0 * (Zc @ Qm) + (Qm * Qm).sum(axis=0)[None, :], 0.0) / NF)
+        if use_detail:
+            dd = np.einsum("ij,ij->i", Dc, Dc)
+            Qd = np.stack([dq[mir][i] for mir, i in combos], axis=1)
+            Dd = np.sqrt(np.maximum(dd[:, None] - 2.0 * (Dc @ Qd) + (Qd * Qd).sum(axis=0)[None, :], 0.0) / ed)
+            Dz[same_rows] += detail_weight * Dd / 0.3
         Cm, backm = {}, {}
         for mir in variants:
-            dist = []
-            for i in range(n):
-                d = np.sqrt(((Zc - zq[mir][i]) ** 2).mean(axis=1))
-                if use_detail:
-                    d[same_rows] += detail_weight * np.sqrt(((Dc - dq[mir][i]) ** 2).mean(axis=1)) / 0.3
-                dist.append(d)
+            dist = [Dz[:, combos.index((mir, i))] for i in range(n)]
             C = dist[0].copy()
             back = []
             for i in range(1, n):
