@@ -52,6 +52,8 @@
     <symbol id="i-warn" viewBox="0 0 24 24"><path d="M12 3l10 18H2zM12 10v5M12 18h.01"/></symbol>
     <symbol id="i-grid" viewBox="0 0 24 24"><path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z"/></symbol>
     <symbol id="i-filesearch" viewBox="0 0 24 24"><path d="M13 21H6V3h8l4 4v4M14 3v4h4M15.5 13a3 3 0 100 6 3 3 0 000-6zM17.7 18.2L20 20.5"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><path d="M12 3a9 9 0 100 18 9 9 0 000-18zM12 7v5l3 2"/></symbol>
+    <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 3l2.7 5.6 6.1.8-4.5 4.2 1.1 6.1L12 16.8l-5.4 2.9 1.1-6.1-4.5-4.2 6.1-.8z"/></symbol>
     <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0M14 4v4M8 10v4M16 16v4"/></symbol>
   </defs>
 </svg>
@@ -140,6 +142,7 @@
       <button data-tab="search" class="active" title="検索"><svg class="i"><use href="#i-search"/></svg><span>検索</span></button>
       <button data-tab="results" title="結果"><svg class="i"><use href="#i-list"/></svg><span>結果</span><span id="resultCount" class="badge"></span></button>
       <button data-tab="tags" title="タグ"><svg class="i"><use href="#i-tag"/></svg><span>タグ</span></button>
+      <button data-tab="cols" title="コレクション（見つけたクリップをまとめる箱）"><svg class="i"><use href="#i-star"/></svg><span>箱</span><span id="colCount" class="badge"></span></button>
       <button data-tab="info" title="情報"><svg class="i"><use href="#i-info"/></svg><span>情報</span></button>
     </nav>
 
@@ -253,6 +256,10 @@
 
       <button id="btnSearch" class="btn primary wide big"><svg class="i"><use href="#i-search"/></svg><span>検索</span><kbd>Ctrl+Enter</kbd></button>
       <div id="searchMsg" class="muted small center"></div>
+      <details id="searchBox" class="card">
+        <summary><svg class="i"><use href="#i-clock"/></svg>履歴・保存した検索<span id="searchCount" class="badge"></span></summary>
+        <ul id="searchList" class="list compact searches"></ul>
+      </details>
     </div>
 
     <div class="tab" id="tab-results">
@@ -288,6 +295,23 @@
         <button id="btnFindTag" class="hidden"></button>
         <ul id="findTagList" class="list compact"></ul>
       </section>
+    </div>
+
+    <div class="tab" id="tab-cols">
+      <section class="card">
+        <div class="row tight">
+          <select id="colSel" class="grow" title="コレクション"></select>
+          <button id="btnColNew" class="icon-btn" title="新しいコレクション"><svg class="i"><use href="#i-plus"/></svg></button>
+          <button id="btnColRename" class="icon-btn" title="名前を変える"><svg class="i"><use href="#i-pencil"/></svg></button>
+          <button id="btnColDel" class="icon-btn" title="このコレクションを消す（クリップは消えません）"><svg class="i"><use href="#i-erase"/></svg></button>
+        </div>
+        <div id="colNameRow" class="row tight hidden"><input id="colName" class="grow" placeholder="コレクションの名前（例: 蹴り候補）"><button id="colNameOk" class="btn primary">OK</button></div>
+        <div class="row tight">
+          <button id="btnColAdd" class="btn grow" title="今のクリップの範囲（なければ全体）を足す（B）"><svg class="i"><use href="#i-plus"/></svg>今の範囲を足す</button>
+          <button id="btnColTiles" class="icon-btn" title="タイルで見る"><svg class="i"><use href="#i-grid"/></svg></button>
+        </div>
+      </section>
+      <ul id="colList" class="list results"></ul>
     </div>
 
     <div class="tab" id="tab-info">
@@ -342,6 +366,7 @@
       <tr><th>人形</th><td>末端・関節をドラッグ ・ 白い球（ハブ）で全体 ・ Enter ポーズに足す ・ Ctrl+Z 戻す</td></tr>
       <tr><th>軌跡</th><td>［描く］で人形の前をドラッグ（描いた順が時間の順）。結果では描いた線＝紫、実際の通り道＝橙</td></tr>
       <tr><th>色</th><td><span class="sw" style="background:#4aa3ff"></span>左 <span class="sw" style="background:#ff5a5a"></span>右 <span class="sw" style="background:#ffd24a"></span>中央 <span class="sw" style="background:#fff"></span>ハブ ・ クエリ<span class="sw" style="background:#7fc0ff"></span> 結果<span class="sw" style="background:#ffb366"></span> ・ タグ 人<span class="sw" style="background:#49b36b"></span> 自動<span class="sw" style="background:#6f6f6f"></span> 提案<span class="sw" style="background:#9168cc"></span></td></tr>
+      <tr><th>箱</th><td>結果の ☆ か B キーで、クリップの区間をコレクション（箱）に入れます。インデックスのフォルダに保存するので、フォルダごと共有できます。</td></tr>
       <tr><th>参考</th><td>FBX を画面にドロップするか Ctrl+O で選ぶと、その動き全体に似た区間を探します（インデックスには入れません）。</td></tr>
       <tr><th>一覧</th><td>［結果］の右上のタイルのアイコン（T）で、結果を小さなプレビューで並べます。マウスを乗せると一致した区間を繰り返し、線は手先・足先の通り道です。クリックで並べて再生します。</td></tr>
       <tr><th>複数</th><td>上のバーの重ねたアイコンで、インデックスを足してまとめて検索できます。結果の色付きの印が、どのインデックスのクリップかを表します。</td></tr>

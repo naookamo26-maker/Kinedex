@@ -25,6 +25,7 @@ import concurrent.futures as cf
 import json
 import os
 import re
+import time
 import unicodedata
 
 try:
@@ -152,6 +153,9 @@ class MultiIndex(ms.MotionIndex):
 
     add = remove = save
 
+    def collection_store(self):
+        return MultiCollectionStore([(label, CollectionStore(idx.dir)) for label, idx in self.parts])
+
     def tag_store(self):
         return MultiTagStore([(label, ms.TagStore(idx.dir)) for label, idx in self.parts])
 
@@ -187,6 +191,83 @@ class MultiTagStore(ms.TagStore):
             if json.dumps(new, sort_keys=True) != json.dumps(st.data, sort_keys=True):
                 st.data = new
                 st.save()
+
+
+# =============================================================================
+#  コレクション（見つけたクリップの区間を名前を付けた箱にまとめる）
+# =============================================================================
+FAVORITES = "お気に入り"
+
+
+class CollectionStore(object):
+    """インデックスのフォルダの collections.json。{"collections": {名前: [{"clip", "start", "end", "at"}]}}
+    インデックスのフォルダごと共有すれば、コレクションも一緒に共有される。"""
+
+    def __init__(self, index_dir):
+        self.path = os.path.join(index_dir, "collections.json") if index_dir else None
+        self.data = {"collections": {}}
+        if self.path and os.path.exists(self.path):
+            with open(self.path, "r", encoding="utf-8") as f:
+                self.data.update(json.load(f))
+
+    @property
+    def collections(self):
+        return self.data["collections"]
+
+    def save(self):
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, self.path)
+
+    def add(self, name, clip, start, end):
+        lst = self.collections.setdefault(name, [])
+        a, b = sorted((float(start), float(end)))
+        if not any(x["clip"] == clip and abs(x["start"] - a) < 1e-6 and abs(x["end"] - b) < 1e-6 for x in lst):
+            lst.append({"clip": clip, "start": a, "end": b, "at": time.time()})
+
+    def remove(self, name, clip, start=None):
+        self.collections[name] = [x for x in self.collections.get(name, []) if not (
+            x["clip"] == clip and (start is None or abs(x["start"] - float(start)) < 1e-6))]
+
+    def create(self, name):
+        self.collections.setdefault(name, [])
+
+    def delete(self, name):
+        self.collections.pop(name, None)
+
+    def rename(self, name, new):
+        if new in self.collections:
+            raise ValueError("同じ名前のコレクションがあります: %s" % new)
+        self.collections[new] = self.collections.pop(name, [])
+
+
+class MultiCollectionStore(CollectionStore):
+    """各インデックスの collections.json をまとめたもの。クリップ名は「ラベル/元の名前」。
+    コレクションの名前はすべてのインデックスに書き、中身はクリップのインデックスに書き分ける。"""
+
+    def __init__(self, parts):
+        self.parts = parts
+        self.path = None
+        self.data = {"collections": {}}
+        for label, st in parts:
+            for name, lst in st.collections.items():
+                tgt = self.collections.setdefault(name, [])
+                tgt += [dict(x, clip=label + SEP + x["clip"]) for x in lst]
+
+    def save(self):
+        for label, st in self.parts:
+            pre = label + SEP
+            new = {name: [dict(x, clip=x["clip"][len(pre):]) for x in lst if x["clip"].startswith(pre)]
+                   for name, lst in self.collections.items()}
+            if json.dumps(new, sort_keys=True) != json.dumps(st.collections, sort_keys=True):
+                st.data["collections"] = new
+                st.save()
+
+
+def collection_store(index):
+    f = getattr(index, "collection_store", None)
+    return f() if callable(f) else CollectionStore(index.dir)
 
 
 # =============================================================================

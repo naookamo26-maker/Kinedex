@@ -153,6 +153,23 @@ class App(object):
         except Exception:
             pass
 
+    PREF_KEYS = ("searches",)              # 画面が保存する設定（検索の履歴・保存した検索）
+
+    def get_pref(self, key):
+        if key not in self.PREF_KEYS:
+            raise ValueError("不明な設定: %s" % key)
+        return {"key": key, "value": self.settings.get("prefs", {}).get(key)}
+
+    def set_pref(self, key, value):
+        if key not in self.PREF_KEYS:
+            raise ValueError("不明な設定: %s" % key)
+        if len(json.dumps(value)) > 4 << 20:
+            raise ValueError("設定が大きすぎます")
+        with self.lock:
+            self.settings.setdefault("prefs", {})[key] = value
+            self._save_settings()
+        return {"ok": True}
+
     def _remember(self, key, path):
         lst = [p for p in self.settings.get(key, []) if p != path]
         self.settings[key] = [path] + lst[:9]
@@ -704,6 +721,55 @@ class App(object):
                 t["index"] = self.index.source_of(t["clip"])[0]
         return {"results": res}
 
+    # ---- コレクション ----------------------------------------------------
+    def collections(self):
+        idx = self._need_index()
+        st = wsp.collection_store(idx)
+        cols = dict(st.collections)
+        cols.setdefault(wsp.FAVORITES, [])
+        out = []
+        for name in [wsp.FAVORITES] + sorted(n for n in cols if n != wsp.FAVORITES):
+            items = []
+            for x in cols[name]:
+                if x["clip"] not in idx.clips:
+                    continue
+                c = idx.get(x["clip"])
+                fps = float(c.meta.get("fps", ms.SAMPLE_FPS))
+                it = dict(x, file=c.meta.get("file"), start_sec=c.frame_to_index(x["start"]) / fps,
+                          end_sec=c.frame_to_index(x["end"]) / fps, same_skeleton=True)
+                it["source"], it["local"] = self._source(x["clip"])
+                items.append(it)
+            out.append({"name": name, "items": items})
+        return {"collections": out}
+
+    def collection_op(self, op, p):
+        with self.lock:
+            st = wsp.collection_store(self._need_index())
+            name = str(p.get("name") or wsp.FAVORITES).strip()
+            if not name:
+                raise ValueError("コレクションの名前が空です")
+            if op in ("add", "remove") and str(p.get("clip", "")).startswith(EXTERNAL_PREFIX):
+                raise ValueError("インデックスの外のクリップはコレクションに入れられません")
+            if op == "add":
+                if p["clip"] not in self.index.clips:
+                    raise ValueError("クリップがありません: %s" % p["clip"])
+                st.add(name, p["clip"], p["start"], p["end"])
+            elif op == "remove":
+                st.remove(name, p["clip"], p.get("start"))
+            elif op == "create":
+                st.create(name)
+            elif op == "delete":
+                st.delete(name)
+            elif op == "rename":
+                new = str(p.get("new") or "").strip()
+                if not new:
+                    raise ValueError("新しい名前が空です")
+                st.rename(name, new)
+            else:
+                raise ValueError("不明な操作: %s" % op)
+            st.save()
+        return self.collections()
+
     # ---- フォルダの中を見る（パスの入力の手助け）---------------------------
     @staticmethod
     def list_dir(path):
@@ -818,6 +884,10 @@ class Handler(BaseHTTPRequestHandler):
                 r = a.find_tag(p["tag"])
             elif route == "ls":
                 r = a.list_dir(p.get("path"))
+            elif route == "collections" and method == "GET":
+                r = a.collections()
+            elif route == "prefs" and method == "GET":
+                r = a.get_pref(p.get("key"))
             elif method != "POST":
                 return self._json({"error": "不明な API: %s" % route}, 404)
             elif route == "open":
@@ -826,6 +896,10 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     a.open_index(p["index_dir"])
                     r = a.state()
+            elif route == "prefs":
+                r = a.set_pref(p["key"], p.get("value"))
+            elif route.startswith("collections/"):
+                r = a.collection_op(route[12:], p)
             elif route == "workspace/add":
                 r = a.ws_add(p["index_dir"])
             elif route == "workspace/remove":
