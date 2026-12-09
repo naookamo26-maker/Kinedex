@@ -16,7 +16,7 @@
 
 ## 必要なもの
 
-- Python 3.8 以降と numpy（`pip install numpy`）
+- Python 3.10 以降と numpy（3.8・3.9 でも動くはずですが、CI では確かめていません）（`pip install numpy`）
 - 専用ウィンドウで開くときは PySide6（`pip install PySide6`）。無ければブラウザ（Chrome・Edge）で開きます。
 
 ## 使い方
