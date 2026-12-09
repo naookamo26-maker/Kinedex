@@ -42,9 +42,10 @@ AI にデータを渡さず、手作りの特徴量と近傍検索・DTW・DP �
   - 接地: 足の骨の高さ（クリップの中で一番低いあたり）を引いてから判定する（つま先の骨が無い骨格のため）。
   - その場で足踏みするアニメ（ルートが進まない）は、着いた足が後ろへ流れる速さを「移動」とみなす。
   - IK・コントロール用の骨は名前で外す（DEFAULT_IGNORE）。メッシュやスキンの情報は使わない（骨だけの FBX でよい）。
-  毎フレームの特徴量（20 次元）:
+  毎フレームの特徴量（22 次元）:
     移動（前・横・上の速さ、旋回の速さ）、ハブの高さ、脚の接地の割合・速さ・高さ・広がり・前後位置、
-    空中にいるか、上の末端の速さ・高さ・届く距離・前後・左右の偏り、全身の動きの大きさ。
+    空中にいるか、上の末端の速さ・高さ・届く距離・前後・左右の偏り、全身の動きの大きさ、
+    羽ばたき（上の末端の上下の速さ、一番動く 2 本が同じ向きに上下するか）。
   左右反転したクエリも同時に探す（左手のパンチで右手のパンチも見つかる）。
   同じ骨格どうし（骨の名前の組が同じ）のときは、末端ごとの位置（詳細な特徴）も比べに加える。
   似た動きの検索では、体型で決まる姿勢の次元（ハブの高さ・首や尾の前後・脚の開き）は区間の平均を引いて変化だけを比べる。
@@ -91,7 +92,7 @@ except ImportError:
         import fbx_reader
 
 INDEX_VERSION = 1
-FEATURE_VERSION = 2
+FEATURE_VERSION = 3
 SAMPLE_FPS = 30.0
 DEFAULT_IGNORE = ("*twist*", "*roll*", "*helper*", "*corrective*", "*_cor_*", "*adjust*", "*_end_site*",
                   # IK・コントロール用の骨（スキンには使われない。メッシュの無い骨だけの FBX でも名前で外す）
@@ -109,22 +110,27 @@ FEATURE_NAMES = [
     "脚_接地の割合", "脚_平均の速さ", "脚_最大の速さ", "脚_高さ", "脚_広がり",
     "上_平均の速さ", "上_最大の速さ", "上_平均の高さ", "上_最大の高さ", "上_届く距離",
     "全身の動き", "空中", "上_前後", "上_左右の偏り", "脚_前後",
+    "上_上下の速さ", "左右そろった上下",
 ]
 NF = len(FEATURE_NAMES)
 MIRROR_SIGN = np.ones(NF)
 MIRROR_SIGN[[1, 3, 18]] = -1.0
-VELOCITY_DIMS = [0, 1, 2, 3, 6, 7, 10, 11, 15]
+VELOCITY_DIMS = [0, 1, 2, 3, 6, 7, 10, 11, 15, 20, 21]
 FEATURE_GROUPS = {          # 重みを部位ごとに変えるときのまとまり
     "移動": [0, 1, 2, 3],
     "高さ・姿勢": [4, 8, 12, 13, 14, 17, 18, 19, 9],
     "接地": [5, 16],
     "手足の速さ": [6, 7, 10, 11, 15],
+    "羽ばたき": [20, 21],
 }
 SD_FLOOR = 0.05
+SD_FLOOR_DIMS = {20: 0.5, 21: 0.5}   # 羽ばたきの次元は、小さな違い（腕の小さな上下）で差が付きすぎないようにする
 # 体型で決まる姿勢の次元（ハブの高さ、首・尾の前後の付き方、脚の開き方・前後の位置）。似た動きの検索では
 # クリップ（区間）の平均を引いて「変化」だけを比べる（体型の違いではなく、動きの違いを見る）。
 # 同じ骨格どうしの姿勢の違いは、末端ごとの位置（詳細な特徴）で比べる
 POSTURE_DIMS = [4, 9, 17, 19]
+# 似た動きの検索で比べない、上の末端の位置の次元（高さ・届く距離・前後）。左右の偏りは左右反転の判定に要るので残す
+UPPER_POSITION_DIMS = [12, 13, 14, 17]
 
 _log_sink = None
 
@@ -276,6 +282,10 @@ class Body(object):
         self.rest_legs = self._rest_legs(P)
         if self.rest_legs:
             self.L = max(float(np.median([self.pathdist(self.hub, e) for e in self.rest_legs])), 1e-6)
+        else:
+            # 脚が無い骨格（飛ぶ・泳ぐ・這う）: 小さな末端（顔の骨など）が多いと中央値が小さくなりすぎるので、
+            # 骨格の大きさ（末端どうしの一番長い道のりの半分）の半分を下限にする（長い翼・尾の骨格のため）
+            self.L = max(self.L, 0.5 * self.size)
 
     def _rest_legs(self, P):
         """最初の姿勢で、ハブより十分下（地面から、ハブの高さの 35% 以内）に先がある末端。"""
@@ -558,6 +568,19 @@ def compute_features(body, P, fps, ground="auto"):
         F[:, 17] = fx[:, um].mean(axis=1) / L
         F[:, 18] = ly[:, um].mean(axis=1) / L
     F[:, 15] = np.linalg.norm(vel - hv[:, None], axis=2).mean(axis=1) / L
+    # 羽ばたき: 上の末端（翼・腕・ひれ）の、ハブに対する上下の速さ。末端のまとまり全体（翼なら先まで）の平均の高さで見る。
+    # 「左右そろった上下」: 一番よく上下する上の末端 2 つが、同時に同じ向きへ動くほど大きい（羽ばたきは大きな +、
+    # 片手のパンチは 0 に近い）。左右の組の判定に頼らない（翼の骨の作りが左右で違うリグもある）。
+    # 体の大きさ・羽ばたきの速さで桁が大きく変わるので、log で縮める。
+    if um.any() and T > 1:
+        zc = np.stack([h[:, m].mean(axis=1) for m in body.member_idx], axis=1) - h[:, ih][:, None]
+        vz = np.gradient(zc, axis=0) * fps / L
+        F[:, 20] = np.log1p(np.abs(vz[:, um]).mean(axis=1))
+        ui = np.where(um)[0]
+        if len(ui) >= 2:
+            a, b = ui[np.argsort(-np.abs(vz[:, ui]).mean(axis=0))[:2]]
+            pr = vz[:, a] * vz[:, b]
+            F[:, 21] = np.sign(pr) * np.log1p(np.sqrt(np.abs(pr)))
     F = np.clip(F, -30.0, 30.0)
     detail = np.stack([fx, uz, ly], axis=2).reshape(T, 3 * E) / L
     return {"F": F.astype(np.float32), "detail": detail.astype(np.float32), "contacts": contacts,
@@ -749,7 +772,9 @@ class MotionIndex(object):
                 raise ValueError("インデックスが空です")
             X = np.concatenate(Fs + [mirror_features(f) for f in Fs]).astype(float)
             mu = X.mean(axis=0)
-            sd = np.maximum(X.std(axis=0), SD_FLOOR)
+            floor = np.full(NF, SD_FLOOR)
+            floor[list(SD_FLOOR_DIMS)] = list(SD_FLOOR_DIMS.values())
+            sd = np.maximum(X.std(axis=0), floor)
             self._stats = (mu, sd)
         return self._stats
 
@@ -948,15 +973,19 @@ def _filter_clips(index, query, same_skeleton=None, exclude=None, include=None):
 # =============================================================================
 def search_similar(index, query, top=20, weights=None, speed_range=(0.7, 1.4), mirror=True,
                    detail_weight=1.0, same_skeleton=None, exclude=None, include=None, per_clip=2,
-                   candidates=None):
+                   candidates=None, upper_position=False):
     """query: Clip（slice で範囲を切ったもの）。似た区間を score の小さい順に返す。
     same_skeleton: None=すべて / True=同じ骨格だけ / False=違う骨格だけ
-    detail_weight : 同じ骨格どうしのとき、末端の位置の比較をどれだけ足すか"""
+    detail_weight : 同じ骨格どうしのとき、末端の位置の比較をどれだけ足すか
+    upper_position: False なら上の末端の位置の次元（UPPER_POSITION_DIMS）を比べない（腕・翼・首の形で決まり、
+                    体型をまたぐと動きより形の差が大きく出るため）"""
     m = len(query)
     if m < 6:
         raise ValueError("クエリが短すぎます（%d フレーム）" % m)
     stats = index.stats()
-    w = np.ones(NF) if weights is None else np.asarray(weights, dtype=float)
+    w = np.ones(NF) if weights is None else np.array(weights, dtype=float)
+    if not upper_position:
+        w[UPPER_POSITION_DIMS] = 0.0
     variants = [(False, query.F, query.detail)]
     if mirror:
         variants.append((True, mirror_features(query.F), mirror_detail(query.detail, query.mirror_perm)))
@@ -1315,7 +1344,8 @@ def suggest_tags(index, min_confidence=0.7, max_per_example=None):
         if b - a < 6:
             continue
         q = c.slice(a, b)
-        res = search_similar(index, q, top=8 * n_clips, per_clip=8, candidates=16 * n_clips)
+        res = search_similar(index, q, top=8 * n_clips, per_clip=8, candidates=16 * n_clips,
+                             upper_position=True)
         if len(res) < 3:
             continue
         best = {}
