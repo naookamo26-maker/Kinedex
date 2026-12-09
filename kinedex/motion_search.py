@@ -1753,7 +1753,8 @@ TAG_RULES = {
     "min_dur": 0.25,          # 秒
     "fill_gap": 0.15,         # 秒
 }
-TAG_NAMES = ("静止", "歩き", "走り", "ジャンプ", "旋回", "後退", "横移動", "しゃがみ", "伏せ", "上半身の動作")
+TAG_NAMES = ("静止", "歩き", "走り", "ジャンプ", "旋回", "後退", "横移動", "しゃがみ", "伏せ", "上半身の動作", "ループ", "単発")
+LOOP_TAGS = ("ループ", "単発")   # クリップ全体に付ける（末尾から冒頭へそのままつながるか。transition.loop_check）
 
 
 def _smooth(x, k):
@@ -1843,8 +1844,25 @@ def auto_tags(clip, rules=None):
         for a, b in _segments(m, fps, md, r["fill_gap"]):
             out.append({"tag": tag, "start": float(clip.src_frames[a]), "end": float(clip.src_frames[b]),
                         "source": "auto"})
+    lp = loop_check(clip)
+    if lp is not None:
+        out.append({"tag": LOOP_TAGS[0] if lp["loop"] else LOOP_TAGS[1], "start": float(clip.src_frames[0]),
+                    "end": float(clip.src_frames[-1]), "source": "auto"})
     out.sort(key=lambda t: (t["start"], t["tag"]))
     return out
+
+
+def loop_check(clip):
+    """末尾から冒頭へそのままつながるか（transition.loop_check）。transition.py が無いとき（このファイルだけを
+    写して使うとき）は None"""
+    try:
+        from . import transition as tr
+    except ImportError:
+        try:
+            import transition as tr
+        except ImportError:
+            return None
+    return tr.loop_check(clip)
 
 
 # tags.json を「読み直す → 一部を変える → 保存する」までを 1 つにまとめるロック。
