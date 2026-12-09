@@ -124,6 +124,15 @@ python -m unittest tests.test_viewer
 
 作業のルール（バージョンの上げ方・PR の出し方）は [CLAUDE.md](CLAUDE.md) にあります。
 
+### exe を作る（Windows）
+
+```
+python build.py --install       # 1 回目だけ（numpy・PySide6・PyInstaller を入れる）
+python build.py                 # dist/Kinedex-<バージョン>-windows.zip ができます
+```
+
+zip（中の `Kinedex.exe` と `_internal/`）をフォルダごと配れば、Python の無い PC でもビューアが開けます。詳しくは [docs/packaging.md](docs/packaging.md) にあります。
+
 ## ライセンス
 
 同梱している three.js のライセンスは [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) を見てください。
