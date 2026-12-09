@@ -6,10 +6,13 @@ on:
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python: ["3.9", "3.12"]
+        python: ["3.10", "3.13"]
     runs-on: ${{ matrix.os }}
+    env:
+      PYTHONUTF8: "1"   # Windows のランナーは英語の文字コード（cp1252）なので、日本語のログが出せるようにする
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
