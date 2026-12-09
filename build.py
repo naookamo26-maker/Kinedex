@@ -212,6 +212,13 @@ def check_exe_build(base, work):
     gets = ["api/collections", "api/suggestions", "api/prefs?key=searches", f"api/preview?clip={q}", f"api/motion?clip={q}"]
     for p in gets:
         api(p[4:])
+    # 画面にドロップした FBX を受け取る（一時フォルダに書いて開く）
+    req = urllib.request.Request(base + "api/upload_fbx?name=walk.fbx", data=(anims / "walk.fbx").read_bytes(),
+                                 headers={"Content-Type": "application/octet-stream"})
+    up = json.loads(urllib.request.urlopen(req, timeout=30).read().decode("utf-8"))
+    if "name" not in up:
+        sys.exit("exe でドロップした FBX を開けませんでした: %s" % up)
+    gets.append("api/upload_fbx")
     api("dupes", {})
     for _ in range(120):
         job = api("job")

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""テスト用の合成モーション（人型2種・四足・ヘビ）と、ASCII FBX の書き出し。"""
+"""テスト用の合成モーション（人型2種・四足・ヘビ）と、FBX（ASCII・バイナリ）の書き出し。"""
 import math
 import numpy as np
 
@@ -307,6 +307,12 @@ def snake_motion(dur=4.0, fps=30.0):
 def write_ascii_fbx(path, sk, take="Take 001", up_axis=1, armature=None):
     """位置だけのアニメーション（回転 0、Lcl Translation = 親との差）を ASCII FBX に書く。
     armature: 名前を渡すと、その名前の Null を原点に置き、根元の骨をすべてその下に入れる（Blender の書き出しと同じ形）。"""
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(ascii_fbx_text(sk, take, up_axis, armature))
+
+
+def ascii_fbx_text(sk, take="Take 001", up_axis=1, armature=None, geometry=0):
+    """write_ascii_fbx の中身（文字列）。geometry: 頂点の数を渡すと、骨に使わないメッシュ（Geometry）も足す。"""
     names, parent, P, fps = sk["names"], sk["parent_of"], sk["P"], sk["fps"]
     T = len(P)
     ix = {n: i for i, n in enumerate(names)}
@@ -365,9 +371,82 @@ def write_ascii_fbx(path, sk, take="Take 001", up_axis=1, armature=None):
                     "\t\tKeyAttrDataFloat: *4 {", "\t\t\ta: 0,0,0,0", "\t\t}",
                     "\t\tKeyAttrRefCount: *1 {", "\t\t\ta: %d" % T, "\t\t}", "\t}"]
             conns.append('\tC: "OP",%d,%d, "d|%s"' % (cid, cn, "XYZ"[a]))
+    if geometry:
+        gid = new_id()
+        out += ['\tGeometry: %d, "Geometry::Body", "Mesh" {' % gid,
+                "\t\tVertices: *%d {" % (3 * geometry), "\t\t\ta: " + ",".join(["0.5"] * (3 * geometry)), "\t\t}",
+                "\t}"]
     out += ["}", "Connections:  {"] + conns + ["}"]
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("\n".join(out) + "\n")
+    return "\n".join(out) + "\n"
+
+
+# ---------------------------------------------------------------- バイナリ FBX の書き出し
+_BIN_ARRAYS = {"KeyTime": "l", "KeyValueFloat": "f", "KeyAttrFlags": "i", "KeyAttrDataFloat": "f",
+               "KeyAttrRefCount": "i", "Vertices": "d"}
+_BIN_DTYPES = {"f": "<f4", "d": "<f8", "l": "<i8", "i": "<i4"}
+
+
+def write_binary_fbx(path, sk, version=7400, compress=True, take="Take 001", up_axis=1, armature=None, geometry=0):
+    """write_ascii_fbx と同じ中身をバイナリ FBX で書く（version: 7400 は 32 ビット、7500 以上は 64 ビットの位置）。
+    compress: 配列を zlib で圧縮する。名前は "Model::Hips" ではなく、バイナリの形 "Hips\\x00\\x01Model" にする。"""
+    import struct
+    import zlib
+    try:
+        from kinedex import fbx_reader
+    except ImportError:
+        import fbx_reader
+    root, _ = fbx_reader._parse_ascii(ascii_fbx_text(sk, take, up_axis, armature, geometry))
+    for n in root.children:
+        if n.name == "FBXHeaderExtension":
+            n.find("FBXVersion").props[0] = int(version)
+    wide = version >= 7500
+    head = struct.Struct("<QQQ" if wide else "<III")
+    null = b"\0" * head.size
+
+    def prop(node, i, v):
+        if isinstance(v, np.ndarray):
+            t = _BIN_ARRAYS.get(node.name) or ("d" if v.dtype.kind == "f" else "l")
+            raw = np.ascontiguousarray(v, dtype=_BIN_DTYPES[t]).tobytes()
+            enc = 0
+            if compress:
+                raw, enc = zlib.compress(raw), 1
+            return t.encode() + struct.pack("<III", len(v), enc, len(raw)) + raw
+        if isinstance(v, str):
+            if "::" in v and node.name not in ("P", "C"):       # "Model::Hips" → "Hips\x00\x01Model"
+                cls, nm = v.split("::", 1)
+                v = nm + "\x00\x01" + cls
+            b = v.encode("utf-8")
+            return b"S" + struct.pack("<I", len(b)) + b
+        if isinstance(v, bool):
+            return b"C" + struct.pack("<B", v)
+        if isinstance(v, int):
+            big = abs(v) >= 2 ** 31 or (node.name == "C" and i > 0) or (i == 0 and node.name in OBJECT_NODES)
+            return b"L" + struct.pack("<q", v) if big else b"I" + struct.pack("<i", v)
+        return b"D" + struct.pack("<d", float(v))
+
+    def node_bytes(node, offset):
+        name = node.name.encode("ascii")
+        props = b"".join(prop(node, i, v) for i, v in enumerate(node.props))
+        body_start = offset + head.size + 1 + len(name) + len(props)
+        kids, pos = [], body_start
+        for c in node.children:
+            b = node_bytes(c, pos)
+            kids.append(b)
+            pos += len(b)
+        if node.children or not node.props:
+            kids.append(null)
+            pos += len(null)
+        return head.pack(pos, len(node.props), len(props)) + struct.pack("<B", len(name)) + name + props + b"".join(kids)
+
+    out = bytearray(b"Kaydara FBX Binary  \x00\x1a\x00" + struct.pack("<I", int(version)))
+    for n in root.children:
+        out += node_bytes(n, len(out))
+    out += null + b"\0" * 160                 # 終わりの印と、足（読み手は使わない）
+    with open(path, "wb") as f:
+        f.write(bytes(out))
+
+
+OBJECT_NODES = ("Model", "AnimationStack", "AnimationLayer", "AnimationCurveNode", "AnimationCurve", "Geometry")
 
 
 def edit_skeleton(sk, drop=(), add=None, in_place=False):

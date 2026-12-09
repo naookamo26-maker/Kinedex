@@ -260,6 +260,42 @@ class ViewerApiTest(unittest.TestCase):
         self.assertEqual(post("a.fbx", data, origin="https://evil.example")[0], 403)   # ほかのサイトから
         self.assertEqual(post("a.fbx", data, origin="http://127.0.0.1:%d" % (self.port + 1))[0], 403)  # 同じ PC のほかのアプリから
         self.assertEqual(post("a.fbx", data, origin="http://localhost:%d" % self.port)[0], 200)
+        self.assertEqual(post("a.fbx", data, origin="https://127.0.0.1:%d" % self.port)[0], 403)  # スキームが違う
+
+    def test_external_same_name(self):
+        """0.9.0: 別のフォルダの同じ名前の FBX（A/x.fbx と B/x.fbx）を開いても、互いに上書きしない"""
+        a = self.api("load_fbx", {"path": os.path.join(self.anims, "heroA", "walk.fbx")})
+        b = self.api("load_fbx", {"path": os.path.join(self.anims, "heroB", "walk.fbx")})
+        self.assertNotEqual(a["name"], b["name"])
+        names = [c["name"] for c in self.api("state")["clips"]]
+        self.assertIn(a["name"], names)
+        self.assertIn(b["name"], names)
+        again = self.api("load_fbx", {"path": os.path.join(self.anims, "heroA", "walk.fbx")})
+        self.assertEqual(again["name"], a["name"])                  # 同じファイルは読み直すだけ
+        # ドロップした同じ名前の別のファイルも、別の一時ファイルになる
+        paths = []
+        for sub in ("heroA", "heroB"):
+            with open(os.path.join(self.anims, sub, "punch.fbx"), "rb") as f:
+                body = f.read()
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
+            c.request("POST", "/api/upload_fbx?name=punch.fbx", body,
+                      {"Host": "127.0.0.1:%d" % self.port, "Content-Type": "application/octet-stream"})
+            r = c.getresponse()
+            self.assertEqual(r.status, 200)
+            name = json.loads(r.read().decode("utf-8"))["name"]
+            c.close()
+            paths.append(self.httpd.app.external[name].meta["file"])
+        self.assertNotEqual(paths[0], paths[1])
+        for sub, p in zip(("heroA", "heroB"), paths):
+            with open(os.path.join(self.anims, sub, "punch.fbx"), "rb") as f, open(p, "rb") as g:
+                self.assertEqual(f.read(), g.read())
+
+    def test_post_from_other_site_without_origin(self):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
+        c.request("POST", "/api/prefs", json.dumps({"key": "x", "value": 1}),
+                  {"Host": "127.0.0.1:%d" % self.port, "Content-Type": "text/plain", "Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(c.getresponse().status, 403)
+        c.close()
 
     def test_ls_and_errors(self):
         ls = self.api("ls?path=" + self.tmp.replace("\\", "/"))
@@ -550,6 +586,52 @@ class PortTest(unittest.TestCase):
                 s.server_close()
 
 
+class TagRaceTest(unittest.TestCase):
+    """0.9.0: 裏で提案を作っている間に画面でタグを付けても、提案の保存で消えない"""
+
+    def test_edit_during_suggest(self):
+        tmp = tempfile.mkdtemp(prefix="kinedex_tagrace_")
+        httpd = None
+        try:
+            server.SETTINGS_PATH = os.path.join(tmp, "settings.json")
+            anims = make_data(tmp)
+            index = os.path.join(tmp, "index")
+            ms.build_index(anims, index, workers=1)
+            st = ms.TagStore(index)
+            st.add("heroA/walk.fbx", 0, 60, "歩く")
+            st.save()
+            httpd = server.make_server(index, 0)
+            app = httpd.app
+            started, go = threading.Event(), threading.Event()
+            orig = ms.search_similar
+
+            def slow_search(*a, **k):          # 提案の計算の途中で止めて、その間に画面でタグを付ける
+                started.set()
+                go.wait(30)
+                return orig(*a, **k)
+
+            ms.search_similar = slow_search
+            try:
+                app.run_suggest(0.5)
+                self.assertTrue(started.wait(30))
+                app.tag_op("add", {"clip": "heroA/run.fbx", "tag": "走る", "start": 0, "end": 30})
+                go.set()
+                for _ in range(600):
+                    if not app.job["running"]:
+                        break
+                    time.sleep(0.05)
+            finally:
+                ms.search_similar = orig
+            self.assertIsNone(app.job["error"])
+            st = ms.TagStore(index)
+            self.assertIn("走る", [t["tag"] for t in st.data["user"].get("heroA/run.fbx", [])])
+            self.assertIn("歩く", [t["tag"] for t in st.data["user"].get("heroA/walk.fbx", [])])
+        finally:
+            if httpd is not None:
+                httpd.server_close()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class ParallelBuildTest(unittest.TestCase):
     """0.7.0: インデックス作成で FBX を複数のプロセスで読む。1 つずつ読んだときと同じ結果になる"""
 
@@ -571,4 +653,32 @@ class ParallelBuildTest(unittest.TestCase):
                 ms._log_sink = None
             self.assertIn("変更なし %d" % len(set(m["file"] for m in a.clips.values())), log[-1])
         finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_parallel_build_from_viewer(self):
+        """0.9.0: ビューア（スレッドのあるプロセス）の裏の処理から、複数のプロセス（spawn）で読む"""
+        tmp = tempfile.mkdtemp(prefix="kinedex_par_viewer_")
+        httpd = None
+        orig = ms.default_workers
+        try:
+            server.SETTINGS_PATH = os.path.join(tmp, "settings.json")
+            anims = make_data(tmp)
+            httpd = server.make_server(None, 0)
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            app = httpd.app
+            ms.default_workers = lambda: 3
+            app.build(anims, os.path.join(tmp, "index"))
+            for _ in range(1200):
+                if not app.job["running"]:
+                    break
+                time.sleep(0.05)
+            self.assertFalse(app.job["running"], "インデックス作成が終わりません")
+            self.assertIsNone(app.job["error"], app.job["log"])
+            self.assertTrue(any("プロセスで読みます" in x for x in app.job["log"]), app.job["log"])
+            self.assertEqual(len(app.index.clips), 8)
+        finally:
+            ms.default_workers = orig
+            if httpd is not None:
+                httpd.shutdown()
+                httpd.server_close()
             shutil.rmtree(tmp, ignore_errors=True)
