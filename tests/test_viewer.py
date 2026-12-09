@@ -234,7 +234,7 @@ class ViewerApiTest(unittest.TestCase):
         self.api("prefs", {"key": "searches", "value": v})
         self.assertEqual(self.api("prefs?key=searches")["value"], v)
         self.api("prefs", {"key": "other", "value": 1}, ok=False)
-        lay = {"left": {"w": 300, "collapsed": True}, "right": {"w": 280, "collapsed": False}, "timeline": {"h": 120}, "folded": {"dollBox": True}}
+        lay = {"left": {"w": 300, "collapsed": True}, "right": {"w": 280, "collapsed": False}, "timeline": {"h": 120, "collapsed": True}, "folded": {"dollBox": True}}
         self.api("prefs", {"key": "layout", "value": lay})
         self.assertEqual(self.api("prefs?key=layout")["value"], lay)
 

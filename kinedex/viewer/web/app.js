@@ -446,7 +446,18 @@ function tlF(x) {
   const f0 = m.src[0], f1 = m.src[m.T - 1];
   return f0 + (x - TL.pad) / Math.max(W - 2 * TL.pad, 1) * (f1 - f0);
 }
+function drawTlMini() {
+  const m = S.cur;
+  if (!m || !LY.timeline.collapsed) return;
+  const f0 = m.src[0], f1 = m.src[m.T - 1], pct = (f) => ((f - f0) / Math.max(f1 - f0, 1e-9) * 100) + '%';
+  const rg = $('tlMini').querySelector('.rng'), hd = $('tlMini').querySelector('.head');
+  rg.style.display = S.range ? '' : 'none';
+  if (S.range) { rg.style.left = pct(S.range[0]); rg.style.width = `calc(${pct(S.range[1])} - ${pct(S.range[0])})`; }
+  hd.style.left = pct(curFrame());
+}
 function drawTimeline() {
+  drawTlMini();
+  if (LY.timeline.collapsed) return;
   const dpr = window.devicePixelRatio || 1;
   const W = tl.clientWidth, H = tl.clientHeight;
   if (tl.width !== W * dpr || tl.height !== H * dpr) { tl.width = W * dpr; tl.height = H * dpr; }
@@ -2218,11 +2229,12 @@ window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && S.drawMode) { setDrawMode(false); return; }
   }
   if (tag === 'INPUT' && e.target.type !== 'checkbox' && e.target.type !== 'radio' || tag === 'SELECT' || tag === 'TEXTAREA') return;
-  // パネルの表示・隠す（[ 左 ・ ] 右 ・ \ 両方。JIS の ¥ も）
-  if (!e.ctrlKey && !e.metaKey && !e.altKey && ['[', ']', '\\', '¥'].includes(e.key)) {
+  // パネルの表示・隠す（[ 左 ・ ] 右 ・ L タイムライン ・ \ すべて。JIS の ¥ も）
+  if (!e.ctrlKey && !e.metaKey && !e.altKey && ['[', ']', '\\', '¥', 'l', 'L'].includes(e.key)) {
     if (e.key === '[') setPanel('left', !LY.left.collapsed);
     else if (e.key === ']') setPanel('right', !LY.right.collapsed);
-    else { const c = !(LY.left.collapsed && LY.right.collapsed); LY.left.collapsed = LY.right.collapsed = c; applyLayout(); saveLayout(); }
+    else if (e.key.toLowerCase() === 'l') setPanel('timeline', !LY.timeline.collapsed);
+    else { const c = !(LY.left.collapsed && LY.right.collapsed && LY.timeline.collapsed); LY.left.collapsed = LY.right.collapsed = LY.timeline.collapsed = c; applyLayout(); saveLayout(); }
     return;
   }
   if (e.key === 'Escape') {
@@ -2667,7 +2679,7 @@ function addTrajOverlay(actor, r) {
 //  パネルの幅・畳む（ホームフォルダの設定に残す）
 // ---------------------------------------------------------------------------
 const LY_DEF = { left: { w: 260, min: 180, max: 520 }, right: { w: 320, min: 260, max: 620 }, timeline: { h: 92, min: 44, max: 320 } };
-const LY = { left: { w: 260, collapsed: false }, right: { w: 320, collapsed: false }, timeline: { h: 92 }, folded: {} };
+const LY = { left: { w: 260, collapsed: false }, right: { w: 320, collapsed: false }, timeline: { h: 92, collapsed: false }, folded: {} };
 const RAIL = 40;
 function applyLayout() {
   const lw = LY.left.collapsed ? RAIL : LY.left.w, rw = LY.right.collapsed ? RAIL : LY.right.w;
@@ -2677,6 +2689,9 @@ function applyLayout() {
   $('btnPanelL').classList.toggle('on', !LY.left.collapsed);
   $('btnPanelR').classList.toggle('on', !LY.right.collapsed);
   $('tlCanvas').style.height = LY.timeline.h + 'px';
+  $('timeline').classList.toggle('collapsed', LY.timeline.collapsed);
+  $('btnPanelB').classList.toggle('on', !LY.timeline.collapsed);
+  drawTimeline();
   document.querySelectorAll('[data-fold]').forEach((el) => el.classList.toggle('folded', !!LY.folded[el.id]));
 }
 let layoutTimer = 0;
@@ -2699,6 +2714,7 @@ async function loadLayout() {
       LY[side].collapsed = !!v[side]?.collapsed;
     }
     LY.timeline.h = clamp(v.timeline?.h, LY_DEF.timeline, 'h');
+    LY.timeline.collapsed = !!v.timeline?.collapsed;
     LY.folded = v.folded && typeof v.folded === 'object' ? v.folded : {};
     applyLayout();
   } catch { /* 設定が読めなければ初めの配置のまま */ }
@@ -2712,14 +2728,16 @@ document.querySelectorAll('.splitter').forEach((sp) => {
     sp.setPointerCapture(e.pointerId);
     sp.classList.add('on'); $('layout').classList.add('dragging');
     const x0 = e.clientX, y0 = e.clientY;
-    const w0 = key === 'timeline' ? LY.timeline.h : LY[key].w;
+    const w0 = key === 'timeline' ? (LY.timeline.collapsed ? 0 : LY.timeline.h) : (LY[key].collapsed ? RAIL : LY[key].w);
     const move = (ev) => {
       if (key === 'timeline') {
-        LY.timeline.h = Math.min(d.max, Math.max(d.min, w0 - (ev.clientY - y0)));
+        const h = w0 - (ev.clientY - y0);
+        LY.timeline.collapsed = h < d.min - 30;
+        if (!LY.timeline.collapsed) LY.timeline.h = Math.min(d.max, Math.max(d.min, h));   // 畳んでも開いたときの高さは残す
       } else {
         const w = w0 + (key === 'left' ? 1 : -1) * (ev.clientX - x0);
         LY[key].collapsed = w < d.min - 60;
-        LY[key].w = Math.min(d.max, Math.max(d.min, w));
+        if (!LY[key].collapsed) LY[key].w = Math.min(d.max, Math.max(d.min, w));
         // ビューポートを細くしすぎない
         const other = key === 'left' ? 'right' : 'left';
         const room = window.innerWidth - (LY[other].collapsed ? RAIL : LY[other].w) - 240;
@@ -2735,13 +2753,25 @@ document.querySelectorAll('.splitter').forEach((sp) => {
     sp.addEventListener('pointermove', move); sp.addEventListener('pointerup', up); sp.addEventListener('pointercancel', up);
   });
   sp.addEventListener('dblclick', () => {
-    if (key === 'timeline') LY.timeline.h = d.h;
+    if (key === 'timeline') { LY.timeline.h = d.h; LY.timeline.collapsed = false; }
     else { LY[key].w = d.w; LY[key].collapsed = false; }
     applyLayout(); saveLayout();
   });
 });
 $('btnPanelL').onclick = () => setPanel('left', !LY.left.collapsed);
 $('btnPanelR').onclick = () => setPanel('right', !LY.right.collapsed);
+$('btnPanelB').onclick = () => setPanel('timeline', !LY.timeline.collapsed);
+// 畳んだタイムラインの細い帯: クリック・ドラッグで移動
+$('tlMini').addEventListener('pointerdown', (e) => {
+  if (!S.cur || e.button !== 0) return;
+  const bar = $('tlMini'), seek = (ev) => {
+    const r = bar.getBoundingClientRect(), m = S.cur, a = Math.min(1, Math.max(0, (ev.clientX - r.left) / r.width));
+    setPlaying(false); setT(srcToIdx(m, m.src[0] + a * (m.src[m.T - 1] - m.src[0])));
+  };
+  bar.setPointerCapture(e.pointerId); seek(e);
+  bar.onpointermove = seek;
+  bar.onpointerup = bar.onpointercancel = () => { bar.onpointermove = null; };
+});
 document.querySelectorAll('.rail [data-open]').forEach((b) => (b.onclick = () => setPanel(b.dataset.open, false)));
 document.querySelectorAll('.rail [data-rail]').forEach((b) => (b.onclick = () => $(b.dataset.rail).click()));
 // カードを畳む

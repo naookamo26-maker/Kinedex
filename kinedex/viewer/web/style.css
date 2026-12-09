@@ -375,6 +375,13 @@ table.keys td { padding: 5px 0; }
 #topbar .icon-btn.on { color: var(--text); }
 #topbar .vsep { margin: 0 2px; }
 
+#tlMini { display: none; position: relative; height: 6px; margin: 2px 10px 6px; border-radius: 3px; background: var(--field); cursor: pointer; }
+#tlMini .rng { position: absolute; top: 0; bottom: 0; border-radius: 3px; background: color-mix(in srgb, var(--accent) 35%, transparent); }
+#tlMini .head { position: absolute; top: -2px; bottom: -2px; width: 2px; margin-left: -1px; background: var(--danger); }
+#timeline.collapsed #tlCanvas { display: none; }
+#timeline.collapsed #tlMini { display: block; }
+body.dollview #tlMini { visibility: hidden; }
+
 /* 要らないときは出さない */
 #center:has(#vpEmpty:not(.hidden)) #timeline { display: none; }
 .floatbar:has(#btnEndCompare.hidden) .cmp { display: none; }
