@@ -161,7 +161,7 @@ class App(object):
         except Exception:
             pass
 
-    PREF_KEYS = ("searches",)              # 画面が保存する設定（検索の履歴・保存した検索）
+    PREF_KEYS = ("searches", "layout")    # 画面が保存する設定（検索の履歴・保存した検索、パネルの幅と畳んだ状態）
 
     def get_pref(self, key):
         if key not in self.PREF_KEYS:
