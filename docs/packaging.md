@@ -34,6 +34,22 @@ exe は `_internal/` と一緒でないと動きません。フォルダごと�
 
 `kinedex.ico` は exe のアイコンになるほか、Python から開いたときもウィンドウ・タスクバーのアイコンに使います。
 
+## ビルドのあとの確認
+
+`python build.py` は exe を作ったあと、次を自動で確かめます。
+
+1. 画面のファイル（`kinedex/viewer/web` 以下）がすべて exe に入っているか
+2. exe をサーバーだけで起こし（`--no-browser`）、画面・画面が読むファイル・API（`api/state`）が返るか
+3. 大きいもの上位 12 個の一覧を出す（要らない部品が増えていないかを見るため）
+
+1・2 が通らなければ、zip を作らずに止まります。
+
+## 要らない部品を外す
+
+PySide6 のフックは Qt の部品を広く集めるので、`packaging/Kinedex.spec` の `UNUSED_QT` で、画面（QtWebEngine + QtWidgets）が読まない部品（QML・Quick3D・Charts・Multimedia・PDF・仮想キーボードなど）を外しています。QtQuick・QtQml は QtWebEngine が読むので外せません。
+
+部品を外したら、残した部品が外した部品を読まないことを確かめます（Linux なら `readelf -d` の NEEDED、Windows なら `dumpbin /dependents`）。
+
 ## ファイル
 
 | ファイル | 役割 |

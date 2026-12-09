@@ -106,6 +106,76 @@ def build_exe(clean):
     return folder
 
 
+def free_port():
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def check_exe(folder):
+    """できた exe を確かめる。足りないものがあれば止める。
+
+    1. 画面のファイル（kinedex/viewer/web 以下）がすべて同梱されているか
+    2. exe をサーバーだけで起こし（--no-browser）、画面・画面が読むファイル・API が返るか
+    （Python のモジュールの不足は、ここで exe が起きない・API がエラーになることでわかる）
+    """
+    import re
+    import urllib.request
+
+    step("できた exe を確かめる")
+    web = ROOT / "kinedex" / "viewer" / "web"
+    bundled = folder / "_internal" / "kinedex" / "viewer" / "web"
+    missing = [p.relative_to(web).as_posix() for p in web.rglob("*") if p.is_file() and not (bundled / p.relative_to(web)).is_file()]
+    if missing:
+        sys.exit("画面のファイルが exe に入っていません: " + ", ".join(missing) + "（packaging/Kinedex.spec の datas を直してください）")
+    print(f"   画面のファイル: {sum(1 for p in web.rglob('*') if p.is_file())} 個すべて同梱")
+
+    port = free_port()
+    proc = subprocess.Popen([str(folder / exe_name()), "--no-browser", "--port", str(port)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    base = f"http://127.0.0.1:{port}/"
+    try:
+        html = None
+        for _ in range(60):                         # 起動を最大 30 秒待つ
+            if proc.poll() is not None:
+                err = proc.stderr.read().decode("utf-8", "replace")[-2000:]
+                sys.exit(f"exe が起動直後に終わりました（終了コード {proc.returncode}）:\n{err}")
+            try:
+                html = urllib.request.urlopen(base, timeout=2).read().decode("utf-8")
+                break
+            except OSError:
+                time.sleep(0.5)
+        if html is None:
+            sys.exit("exe のサーバーに 30 秒つながりませんでした")
+        paths = sorted(set(re.findall(r'(?:src|href)="(?!https?:|#|data:)([^"]+)"', html)) | {"api/state"})
+        bad = []
+        for p in paths:
+            try:
+                urllib.request.urlopen(base + p.lstrip("./"), timeout=10).read()
+            except OSError as e:
+                bad.append(f"{p}（{e}）")
+        if bad:
+            sys.exit("exe で読めないものがあります: " + ", ".join(bad))
+        print(f"   起動して画面と API が返ることを確認（{', '.join(paths)}）")
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def report_largest(folder, n=12):
+    """大きいものを並べる。画面に要らない部品が増えていないか見る（減らし方は docs/packaging.md）"""
+    step(f"大きいもの（上位 {n}）")
+    internal = folder / "_internal"
+    items = []
+    for p in internal.rglob("*"):
+        if p.is_file():
+            items.append((p.stat().st_size, p.relative_to(internal).as_posix()))
+    for size, name in sorted(items, reverse=True)[:n]:
+        print(f"   {size / 1024 / 1024:7.1f} MB  {name}")
+
+
 def package(app_folder, make_zip):
     """dist/Kinedex-<版>/ に集めて（exe のフォルダの中身＋EXTRA_FILES）、zip にする。"""
     step("配布用にまとめる")
@@ -153,7 +223,10 @@ def main(argv=None):
     if args.test:
         run_tests()
     make_icon(force=False)
-    outputs = package(build_exe(clean=not args.no_clean), make_zip=not args.no_zip)
+    app_folder = build_exe(clean=not args.no_clean)
+    check_exe(app_folder)
+    report_largest(app_folder)
+    outputs = package(app_folder, make_zip=not args.no_zip)
 
     step(f"できあがり（{time.monotonic() - started:.0f}秒）")
     target = outputs[0]
