@@ -38,6 +38,15 @@ def run_window(url, title):
                 print("[web] %s (%s:%s)" % (msg, src, line))
 
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+    icon = os.path.join(HERE, "icon", "kinedex.ico")
+    if os.path.isfile(icon):
+        app.setWindowIcon(QtGui.QIcon(icon))
+    if sys.platform == "win32":  # python から開いたときも、タスクバーに Python ではなくこのアイコンを出す
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Kinedex.Viewer")
+        except Exception:  # noqa: BLE001
+            pass
     win = QtWidgets.QMainWindow()
     win.setWindowTitle(title)
     view = QWebEngineView()
