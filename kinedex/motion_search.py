@@ -1072,9 +1072,40 @@ class MotionIndex(object):
         return "\n".join(lines)
 
 
+def _read_file(path, rel, prefix, fps, ignore, all_takes, mtime, size):
+    """1 つの FBX → (クリップのリスト, 警告のリスト)。インデックス作成で、別のプロセスでも動かす。
+    クリップは別のプロセスから送りやすいように (名前, meta, F, detail, contacts, src_frames, preview) の組にする。"""
+    scene = fbx_reader.load_fbx(path)
+    takes = usable_takes(scene, prefix) if all_takes else [0]
+    if not takes:
+        raise RuntimeError("骨の動くアニメーションがありません")
+    out, warns = [], []
+    for ti in takes:
+        tname = scene.takes[ti]["name"]
+        try:
+            sk = fbx_reader.sample_skeleton(scene, ti, fps, prefix=prefix)
+            name = rel if len(takes) == 1 else "%s::%s" % (rel, sk["take"])
+            c = extract_clip(sk, name, ignore, {"file": path, "mtime": mtime, "size": size})
+            pv = make_preview(viewer_pose(sk, c))
+        except Exception as e:  # 1テイクの失敗でファイル全体を止めない
+            warns.append("テイク '%s' をスキップ (%s)" % (tname, e))
+            continue
+        out.append((c.name, c.meta, c.F, c.detail, c.contacts, c.src_frames, pv))
+    if not out:
+        raise RuntimeError("読めるテイクがありません" + ("（%s）" % warns[-1] if warns else ""))
+    return out, warns
+
+
+def default_workers():
+    """インデックス作成で FBX を読むプロセスの数（CPU のコア数。多すぎるとメモリを使うので 8 まで）"""
+    return max(1, min(os.cpu_count() or 1, 8))
+
+
 def build_index(folder, index_dir, patterns=("*.fbx",), recursive=True, prefix=None, fps=SAMPLE_FPS,
-                force=False, ignore=DEFAULT_IGNORE, all_takes=True, prune=True):
-    """フォルダ以下の FBX からインデックスを作る（変更のないファイルは飛ばす）。"""
+                force=False, ignore=DEFAULT_IGNORE, all_takes=True, prune=True, workers=None):
+    """フォルダ以下の FBX からインデックスを作る（変更のないファイルは飛ばす）。
+    workers: FBX を並べて読むプロセスの数（None = default_workers()、1 = 並べない）。ファイルは 1 本ずつ独立して読めるので、
+    コアの数に近い分だけ速くなる（ネットワーク上のファイルは読み込みの速さで頭打ちになる）。"""
     idx = MotionIndex(index_dir, create=True)
     folder = os.path.abspath(folder)
     files = []
@@ -1089,7 +1120,8 @@ def build_index(folder, index_dir, patterns=("*.fbx",), recursive=True, prefix=N
     seen = set()
     has_preview = idx.preview_names()
     n_new = n_skip = n_fail = 0
-    t_start = t_saved = time.time()
+    t_start = time.time()
+    todo = []                                       # (番号, パス, 相対パス, stat)
     for i, path in enumerate(files):
         rel = os.path.relpath(path, folder).replace("\\", "/")
         st = os.stat(path)
@@ -1102,36 +1134,69 @@ def build_index(folder, index_dir, patterns=("*.fbx",), recursive=True, prefix=N
             continue
         for n in prev:
             idx.remove(n)
-        try:
-            scene = fbx_reader.load_fbx(path)
-            takes = usable_takes(scene, prefix) if all_takes else [0]
-            if not takes:
-                raise RuntimeError("骨の動くアニメーションがありません")
-            clip = None
-            for ti in takes:
-                tname = scene.takes[ti]["name"]
-                try:
-                    sk = fbx_reader.sample_skeleton(scene, ti, fps, prefix=prefix)
-                    name = rel if len(takes) == 1 else "%s::%s" % (rel, sk["take"])
-                    c = extract_clip(sk, name, ignore, {"file": path, "mtime": st.st_mtime, "size": st.st_size})
-                    c.preview = make_preview(viewer_pose(sk, c))
-                except Exception as e:  # 1テイクの失敗でファイル全体を止めない
-                    _log("(%d/%d) %s: テイク '%s' をスキップ (%s)" % (i + 1, len(files), rel, tname, e))
-                    continue
+        todo.append((i, path, rel, st))
+
+    def args(t):
+        i, path, rel, st = t
+        return (path, rel, prefix, fps, ignore, all_takes, st.st_mtime, st.st_size)
+
+    t_saved = [time.time()]
+
+    def done(t, res, err):
+        nonlocal n_new, n_fail
+        i, path, rel, st = t
+        head = "(%d/%d) %s" % (i + 1, len(files), rel)
+        if err is not None:
+            n_fail += 1
+            _log("%s: スキップ (%s)" % (head, err))
+        else:
+            clips, warns = res
+            for w in warns:
+                _log("%s: %s" % (head, w))
+            for name, meta, F, D, C, S, pv in clips:
+                c = Clip(name, meta, F, D, C, S)
+                c.preview = pv
                 idx.add(c)
                 seen.add(name)
-                clip = c
-            if clip is None:
-                raise RuntimeError("読めるテイクがありません")
             n_new += 1
-            _log("(%d/%d) %s  %d フレーム / 骨 %d / 末端 %d" % (i + 1, len(files), rel, clip.meta["frames"],
-                                                              clip.meta["joints"], len(clip.meta["effectors"])))
-        except Exception as e:  # 1ファイルの失敗で全体を止めない
-            n_fail += 1
-            _log("(%d/%d) スキップ: %s (%s)" % (i + 1, len(files), rel, e))
-        if time.time() - t_saved > BUILD_SAVE_SEC:   # 途中で止まっても、そこまでの分が残るように
+            m = clips[-1][1]
+            _log("%s  %d フレーム / 骨 %d / 末端 %d" % (head, m["frames"], m["joints"], len(m["effectors"])))
+        if time.time() - t_saved[0] > BUILD_SAVE_SEC:   # 途中で止まっても、そこまでの分が残るように
             idx.save()
-            t_saved = time.time()
+            t_saved[0] = time.time()
+
+    workers = default_workers() if workers is None else max(1, int(workers))
+    workers = min(workers, len(todo))
+    pool = None
+    if workers > 1:
+        try:
+            import concurrent.futures as cf
+            pool = cf.ProcessPoolExecutor(max_workers=workers)
+        except Exception as e:  # プロセスを作れない環境では、1 つずつ読む
+            _log("並べて読めないので、1 つずつ読みます (%s)" % e)
+    if pool is not None:
+        _log("%d 本を %d プロセスで読みます" % (len(todo), workers))
+        rest = []
+        with pool:
+            futs = {pool.submit(_read_file, *args(t)): t for t in todo}
+            for f in cf.as_completed(futs):
+                t = futs[f]
+                try:
+                    done(t, f.result(), None)
+                except cf.BrokenExecutor:
+                    rest.append(t)          # プロセスが落ちたものは、あとで 1 つずつ読み直す
+                except Exception as e:  # 1ファイルの失敗で全体を止めない
+                    done(t, None, e)
+        todo = sorted(rest)
+        if todo:
+            _log("並べて読めなかった %d 本を、1 つずつ読みます" % len(todo))
+    for t in todo:
+        try:
+            res = _read_file(*args(t))
+        except Exception as e:  # 1ファイルの失敗で全体を止めない
+            done(t, None, e)
+            continue
+        done(t, res, None)
     if prune:
         for n in [n for n in idx.clips if n not in seen and str(idx.clips[n].get("file", "")).startswith(folder)]:
             idx.remove(n)
@@ -1842,6 +1907,7 @@ def main(argv=None):
     p.add_argument("--prefix", default=None, help="骨の名前の prefix（省略可）")
     p.add_argument("--force", action="store_true", help="すべて作り直す")
     p.add_argument("--first-take-only", action="store_true")
+    p.add_argument("--workers", type=int, default=None, help="FBX を並べて読むプロセスの数（既定: CPU のコア数、8 まで。1 で並べない）")
     p = sub.add_parser("info", help="インデックスの概要")
     p.add_argument("index")
     p = sub.add_parser("skeleton", help="FBX の骨格の自動判定を表示")
@@ -1874,7 +1940,8 @@ def main(argv=None):
     a = ap.parse_args(argv)
 
     if a.cmd == "build":
-        build_index(a.folder, a.index, prefix=a.prefix, force=a.force, all_takes=not a.first_take_only)
+        build_index(a.folder, a.index, prefix=a.prefix, force=a.force, all_takes=not a.first_take_only,
+                    workers=a.workers)
         return
     if a.cmd == "skeleton":
         c = clip_from_fbx(a.fbx, prefix=a.prefix)

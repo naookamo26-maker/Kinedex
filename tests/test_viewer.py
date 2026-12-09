@@ -427,3 +427,27 @@ class WorkspaceApiTest(unittest.TestCase):
         s = self.api("workspace/remove", {"path": self.idx["B"]})
         self.assertEqual(len(s["workspace"]["entries"]), 2)
         self.assertIn("error", self.api("workspace/add", {"index_dir": self.tmp}, ok=False))
+
+
+class ParallelBuildTest(unittest.TestCase):
+    """0.7.0: インデックス作成で FBX を複数のプロセスで読む。1 つずつ読んだときと同じ結果になる"""
+
+    def test_parallel_build(self):
+        tmp = tempfile.mkdtemp(prefix="kinedex_par_")
+        try:
+            anims = make_data(tmp)
+            a = ms.build_index(anims, os.path.join(tmp, "serial"), workers=1)
+            b = ms.build_index(anims, os.path.join(tmp, "parallel"), workers=3)
+            self.assertEqual(a.names(), b.names())
+            for n in a.names():
+                np.testing.assert_array_equal(a.get(n).F, b.get(n).F)
+                np.testing.assert_array_equal(a.preview(n)["P"], b.preview(n)["P"])
+            # 変更のないファイルは読み直さない
+            log = ms._log_sink = []
+            try:
+                ms.build_index(anims, os.path.join(tmp, "parallel"), workers=3)
+            finally:
+                ms._log_sink = None
+            self.assertIn("変更なし %d" % len(set(m["file"] for m in a.clips.values())), log[-1])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
