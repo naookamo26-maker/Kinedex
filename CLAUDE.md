@@ -11,8 +11,8 @@
 | 場所 | 役割 |
 |---|---|
 | `kinedex/fbx_reader.py` | FBX を読む（Maya も FBX SDK も使わない） |
-| `kinedex/motion_search.py` | 特徴量・インデックス・似た動きと複数ポーズの検索・タグ・重複の検出。コマンドライン（`python -m kinedex search …`） |
-| `kinedex/query.py` | 数値の条件・人形のポーズ・軌跡の検索 |
+| `kinedex/motion_search.py` | 特徴量・インデックス・似た動きと複数ポーズの検索・タグ。コマンドライン（`python -m kinedex search …`） |
+| `kinedex/query.py` | 数値の条件・人形のポーズ・軌跡の検索・重複の検出 |
 | `kinedex/workspace.py` | 複数のインデックスをまとめて検索する（ワークスペース） |
 | `kinedex/viewer/server.py` | ビューアの裏側（127.0.0.1 だけで待ち受ける HTTP サーバー。JSON の API） |
 | `kinedex/viewer/app.py` | 専用ウィンドウ（PySide6 があるとき）かブラウザで開く |
