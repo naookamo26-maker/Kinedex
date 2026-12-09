@@ -679,14 +679,14 @@ async function openTransition(i) {
     actors.q = new Actor(qm, 'q');
     actors.main = new Actor(rm, 'r');
     S.t = srcToIdx(rm, S.range[0]);
-    $('vpTitle').innerHTML = head + '<br><span class="muted">脚の数などが違い、つないで再生できないので並べて再生します</span>';
+    $('vpTitle').innerHTML = head;
   } else {
     const lead = Math.max(0.5, +$('transLead').value || 2), blend = +$('transBlend').value, n = Math.round(lead * A.fps);
     const segs = chain ? [...chain, { m: B, from: bi, to: bi + n, pairs }]
       : [{ m: A, from: ai - n, to: ai }, { m: B, from: bi, to: bi + n, pairs }];
     const j = showJoined(segs, blend);
     S.t = Math.max(0, j.seams[j.seams.length - 1] - n);
-    $('vpTitle').innerHTML = head + `<br><span class="muted">つないだプレビュー（${blend ? `ブレンド ${blend} 秒` : 'ブレンドなし'}${$('transAlign').checked ? '・位置と向きをそろえる' : ''}${j.layers[j.layers.length - 1].same ? '' : '・つなぎ目で骨格が切り替わる'}）</span>`;
+    $('vpTitle').innerHTML = head;
   }
   if (S.pinsClip !== S.cur.name) { S.pins = []; S.pinsClip = S.cur.name; }
   layoutActors(); frameActors(true);
