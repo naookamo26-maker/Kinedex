@@ -272,3 +272,129 @@ class ViewerApiTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WorkspaceApiTest(unittest.TestCase):
+    """0.6.0: 複数のインデックスをまとめて検索する（ワークスペース）"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="kinedex_ws_")
+        server.SETTINGS_PATH = os.path.join(cls.tmp, "settings.json")
+        anims = make_data(cls.tmp)
+        cls.idx = {}
+        for k, sub in (("A", "heroA"), ("B", "heroB"), ("C", "quad")):
+            cls.idx[k] = os.path.join(cls.tmp, "char" + k, "_motion_index")
+            ms.build_index(os.path.join(anims, sub), cls.idx[k])
+        # C は古い版の特徴量で作ったことにする
+        p = os.path.join(cls.idx["C"], "index.json")
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for m in data["clips"].values():
+            m["feature_version"] = ms.FEATURE_VERSION - 1
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        cls.httpd = server.make_server(cls.idx["A"], 0)
+        cls.port = cls.httpd.server_address[1]
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    call = ViewerApiTest.call
+    api = ViewerApiTest.api
+    wait_job = ViewerApiTest.wait_job
+
+    def test_workspace(self):
+        s = self.api("open", {"index_dir": self.idx["A"]})
+        self.assertFalse(s["workspace"]["multi"])
+        self.assertIn("punch.fbx", [c["name"] for c in s["clips"]])
+        # 足すと、クリップ名は「ラベル/元の名前」になる（ラベルは _motion_index の上のフォルダ名）
+        s = self.api("workspace/add", {"index_dir": self.idx["B"]})
+        self.assertTrue(s["workspace"]["multi"])
+        self.assertIsNone(s["index_dir"])
+        self.assertTrue(s["has_index"])
+        names = {c["name"]: c for c in s["clips"]}
+        self.assertIn("charA/punch.fbx", names)
+        self.assertEqual(names["charB/walk.fbx"]["source"], "charB")
+        self.assertEqual(names["charB/walk.fbx"]["local"], "walk.fbx")
+
+        # 横断して検索し、由来を返す。対象のインデックスで絞れる
+        r = self.api("search/similar", {"clip": "charA/punch.fbx", "start": 20, "end": 60, "top": 10})
+        top = [x["clip"] for x in r["results"]]
+        self.assertIn("charB/punch.fbx", top[:3])
+        hit = next(x for x in r["results"] if x["clip"] == "charB/punch.fbx")
+        self.assertEqual((hit["source"], hit["local"]), ("charB", "punch.fbx"))
+        r = self.api("search/similar", {"clip": "charA/punch.fbx", "start": 20, "end": 60, "sources": ["charB"]})
+        self.assertTrue(r["results"])
+        self.assertTrue(all(x["source"] == "charB" for x in r["results"]))
+        r = self.api("search/poses", {"clip": "charA/jump.fbx", "frames": [10, 30], "top": 5, "sources": ["charA"]})
+        self.assertTrue(all(x["source"] == "charA" for x in r["results"]))
+        r = self.api("search/filter", {"filter": {"conds": {"speed_mean": [0.3, None]}}, "sources": ["charB"]})
+        self.assertEqual(r["total"], 2)
+        self.assertTrue(r["results"] and all(x["source"] == "charB" for x in r["results"]))
+        r = self.api("search/trajectory", {"points": [[0.3, 1.2, -0.3], [0.5, 1.5, -0.3], [0.3, 1.8, -0.3]],
+                                           "part": "upper", "side": "R", "top": 5})
+        self.assertTrue(all("source" in x for x in r["results"]))
+
+        # タグは元のインデックスの tags.json に書き、名前の揺れはそろえる
+        t = self.api("tags/add", {"clip": "charB/punch.fbx", "tag": "PoseA", "start": 20, "end": 40})
+        self.assertEqual(t["added"], "PoseA")
+        t = self.api("tags/add", {"clip": "charA/punch.fbx", "tag": "ｐｏｓｅａ ", "start": 20, "end": 40})
+        self.assertEqual(t["added"], "PoseA")
+        with open(os.path.join(self.idx["A"], "tags.json"), "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["user"]["punch.fbx"][0]["tag"], "PoseA")
+        found = self.api("find_tag?tag=PoseA")["results"]
+        self.assertEqual({x["index"] for x in found}, {"charA", "charB"})
+        r = self.api("search/filter", {"filter": {"tags": ["PoseA"]}})
+        self.assertEqual({x["clip"] for x in r["results"]}, {"charA/punch.fbx", "charB/punch.fbx"})
+        self.api("tags/suggest", {"min_confidence": 0.3})
+        self.assertIsNone(self.wait_job()["error"])
+
+        # 特徴量の版が古いインデックスは混ぜず、作り直せる
+        s = self.api("workspace/add", {"index_dir": self.idx["C"]})
+        c = next(e for e in s["workspace"]["entries"] if e["label"] == "charC")
+        self.assertEqual(c["stale"], c["clips"])
+        self.assertFalse([x for x in s["clips"] if x["source"] == "charC"])
+        self.assertEqual(os.path.normcase(c["source"]), os.path.normcase(os.path.join(self.tmp, "anims", "quad")))
+        self.api("search/similar", {"clip": "charA/walk.fbx", "top": 5})
+        self.api("workspace/rebuild", {"path": self.idx["C"]})
+        self.assertIsNone(self.wait_job()["error"])
+        s = self.api("state")
+        c = next(e for e in s["workspace"]["entries"] if e["label"] == "charC")
+        self.assertEqual(c["stale"], 0)
+        self.assertIn("charC/walk.fbx", [x["name"] for x in s["clips"]])
+
+        # ラベルを変える・外す
+        s = self.api("workspace/update", {"path": self.idx["C"], "label": "四足/犬"})
+        self.assertIn("四足_犬/walk.fbx", [x["name"] for x in s["clips"]])
+        s = self.api("workspace/update", {"path": self.idx["C"], "enabled": False})
+        self.assertFalse([x for x in s["clips"] if x["source"] == "四足_犬"])
+
+        # 保存して開き直す（パスはファイルからの相対で、共有するタグ名も残る）
+        path = self.api("workspace/save", {"path": os.path.join(self.tmp, "project")})["workspace"]["path"]
+        self.assertTrue(path.endswith(".kinedex.json"))
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        self.assertEqual(data["indexes"][0]["path"], "charA/_motion_index")
+        self.assertIn("PoseA", data["tag_names"])
+        self.assertIn("project.kinedex.json", self.api("ls?path=" + self.tmp.replace("\\", "/"))["workspaces"])
+        self.api("open", {"index_dir": self.idx["B"]})
+        s = self.api("open", {"index_dir": path})
+        self.assertEqual(s["workspace"]["name"], "project")
+        self.assertEqual(len(s["workspace"]["entries"]), 3)
+        self.assertIn("PoseA", s["tag_names"])
+        # 次に起動したときも、前回のワークスペースを開く
+        app = server.App()
+        self.assertEqual(app.ws.path, path)
+        self.assertTrue(app.multi)
+        # 1 つだけ使うときは、クリップ名に頭を付けない
+        s = self.api("workspace/update", {"path": self.idx["B"], "enabled": False})
+        self.assertFalse(s["workspace"]["multi"])
+        self.assertIn("punch.fbx", [x["name"] for x in s["clips"]])
+        s = self.api("workspace/remove", {"path": self.idx["B"]})
+        self.assertEqual(len(s["workspace"]["entries"]), 2)
+        self.assertIn("error", self.api("workspace/add", {"index_dir": self.tmp}, ok=False))

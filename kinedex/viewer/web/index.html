@@ -47,6 +47,9 @@
     <symbol id="i-tag" viewBox="0 0 24 24"><path d="M3 12l9-9h8v8l-9 9zM16 8h.01"/></symbol>
     <symbol id="i-info" viewBox="0 0 24 24"><path d="M12 3a9 9 0 100 18 9 9 0 000-18zM12 11v6M12 7.5h.01"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12l4 4 10-10"/></symbol>
+    <symbol id="i-stack" viewBox="0 0 24 24"><path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM16.5 13.5v6M13.5 16.5h6"/></symbol>
+    <symbol id="i-save" viewBox="0 0 24 24"><path d="M5 3h11l3 3v15H5zM8 3v5h7V3M8 21v-7h8v7"/></symbol>
+    <symbol id="i-warn" viewBox="0 0 24 24"><path d="M12 3l10 18H2zM12 10v5M12 18h.01"/></symbol>
     <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0M14 4v4M8 10v4M16 16v4"/></symbol>
   </defs>
 </svg>
@@ -54,6 +57,7 @@
 <header id="topbar">
   <div class="brand"><span class="logo"><svg class="i"><use href="#i-logo"/></svg></span><b>Kinedex</b></div>
   <button id="indexPath" class="pathchip" title="インデックスを開く">インデックスを開く</button>
+  <button id="btnWorkspace" class="icon-btn" title="ワークスペース: 複数のインデックスをまとめて検索する"><svg class="i"><use href="#i-stack"/></svg></button>
   <span class="spacer"></span>
   <span id="jobStatus" class="job hidden"></span>
   <button id="btnBuild" class="icon-btn" title="FBX のフォルダからインデックスを作る・更新する"><svg class="i"><use href="#i-build"/></svg></button>
@@ -67,6 +71,7 @@
   <section id="left" class="panel">
     <div class="panel-head">
       <div class="searchbox"><svg class="i"><use href="#i-search"/></svg><input id="filterText" type="search" placeholder="クリップを探す"></div>
+      <select id="filterSrc" class="hidden" title="インデックスで絞り込み"><option value="">すべてのインデックス</option></select>
       <div class="row tight">
         <select id="filterTag" title="タグで絞り込み"><option value="">すべてのタグ</option></select>
         <select id="filterSkel" title="骨格で絞り込み"><option value="">すべての骨格</option></select>
@@ -223,6 +228,9 @@
       </section>
 
       <section class="card" id="optsBox">
+        <div class="field hidden" id="srcRow" title="検索するインデックス"><span class="fl">対象</span>
+          <select id="optSources" class="grow"><option value="">すべてのインデックス</option></select>
+        </div>
         <div class="field"><span class="fl">骨格</span>
           <select id="optSkeleton" class="grow">
             <option value="">すべて</option><option value="same">同じ骨格</option><option value="other">違う骨格</option>
@@ -299,6 +307,21 @@
   </div>
 </div>
 
+<!-- ワークスペース（開いているインデックスの一覧） -->
+<div id="wsDlg" class="modal hidden">
+  <div class="dialog">
+    <div class="dlg-title"><svg class="i"><use href="#i-stack"/></svg> <span id="wsTitle"></span></div>
+    <ul id="wsList" class="list wslist"></ul>
+    <div class="row tight">
+      <button id="wsAdd" class="btn" title="インデックスを足して、まとめて検索する"><svg class="i"><use href="#i-plus"/></svg>足す</button>
+      <span class="spacer"></span>
+      <button id="wsOpen" class="icon-btn" title="開く（インデックスかワークスペース）"><svg class="i"><use href="#i-folder"/></svg></button>
+      <button id="wsSave" class="icon-btn" title="一覧をファイル（*.kinedex.json）に保存する。共有するタグ名も入ります"><svg class="i"><use href="#i-save"/></svg></button>
+      <button id="wsClose" class="btn primary">閉じる</button>
+    </div>
+  </div>
+</div>
+
 <div id="help" class="modal hidden">
   <div class="dialog">
     <div class="dlg-title">操作方法</div>
@@ -310,6 +333,7 @@
       <tr><th>人形</th><td>末端・関節をドラッグ ・ 白い球（ハブ）で全体 ・ Enter ポーズに足す ・ Ctrl+Z 戻す</td></tr>
       <tr><th>軌跡</th><td>［描く］で人形の前をドラッグ（描いた順が時間の順）。結果では描いた線＝紫、実際の通り道＝橙</td></tr>
       <tr><th>色</th><td><span class="sw" style="background:#4aa3ff"></span>左 <span class="sw" style="background:#ff5a5a"></span>右 <span class="sw" style="background:#ffd24a"></span>中央 <span class="sw" style="background:#fff"></span>ハブ ・ クエリ<span class="sw" style="background:#7fc0ff"></span> 結果<span class="sw" style="background:#ffb366"></span> ・ タグ 人<span class="sw" style="background:#49b36b"></span> 自動<span class="sw" style="background:#6f6f6f"></span> 提案<span class="sw" style="background:#9168cc"></span></td></tr>
+      <tr><th>複数</th><td>上のバーの重ねたアイコンで、インデックスを足してまとめて検索できます。結果の色付きの印が、どのインデックスのクリップかを表します。</td></tr>
       <tr><th>単位</th><td>大きさは体格（ハブから末端までの骨の道のり）でそろえています。人も四足も同じ物差しです。</td></tr>
     </table>
     <div class="row end"><button id="helpClose" class="btn primary">閉じる</button></div>

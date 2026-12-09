@@ -6,6 +6,7 @@
   --text: #e4e8ee; --text-muted: #8e98a5; --text-faint: #646d78;
   --accent: #5b9bff; --accent-soft: #1d2d4a; --accent-text: #0b1320;
   --q: #6fb5ff; --r: #ffa851; --user: #49b36b; --auto: #7a828c; --sug: #a77be0; --draw: #c28bff;
+  --src-1: #7fb8ff; --src-2: #ffb36b; --src-3: #74d6a0; --src-4: #e59af0; --src-5: #f2d46b; --src-6: #8fe0e8;
   --danger: #ff8a80; --ok: #5fd08f; --warn: #f0b356;
   --radius: 10px; --radius-sm: 6px;
   --shadow: 0 12px 32px rgba(0, 0, 0, .55), 0 2px 6px rgba(0, 0, 0, .4);
@@ -125,6 +126,8 @@ input[type=radio] { accent-color: var(--accent); }
 .chip.sug { background: color-mix(in srgb, var(--sug) 25%, transparent); color: #e3d6f5; }
 .chip.ext { background: color-mix(in srgb, var(--warn) 22%, transparent); color: #f5dcae; }
 .chip.more { background: transparent; }
+.chip.src { background: color-mix(in srgb, var(--c) 20%, transparent); color: var(--c); max-width: 90px; overflow: hidden; text-overflow: ellipsis; vertical-align: 1px; margin-right: 2px; }
+.pathchip.warn { border-color: color-mix(in srgb, var(--warn) 60%, var(--border)); color: var(--warn); }
 
 #center { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 #viewport { position: relative; flex: 1; min-height: 0; }
@@ -245,6 +248,7 @@ details summary svg.i { width: 14px; height: 14px; }
 
 /* ダイアログ・お知らせ */
 .modal { position: fixed; inset: 0; background: rgba(0,0,0,.55); display: flex; align-items: center; justify-content: center; z-index: 10; }
+#dlg { z-index: 11; }   /* ワークスペースの画面から開くので、その上に出す */
 .dialog { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 16px; width: 620px; max-width: 94vw; max-height: 86vh; display: flex; flex-direction: column; box-shadow: var(--shadow); }
 .dlg-title { font-weight: 600; font-size: 14px; margin-bottom: 10px; }
 .browse { flex: 1; min-height: 220px; max-height: 46vh; border: 1px solid var(--border); border-radius: 8px; background: var(--field); padding: 4px; margin-top: 4px; }
@@ -256,6 +260,17 @@ details summary svg.i { width: 14px; height: 14px; }
 .recent .chip { cursor: pointer; max-width: 280px; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: left; }
 .recent .chip:hover { color: var(--text); }
 #dlgExtra .field .fl { width: 110px; }
+.dlg-title svg.i { vertical-align: -3px; color: var(--text-muted); }
+.wslist { margin-bottom: 10px; max-height: 50vh; }
+.wslist li { display: grid; grid-template-columns: auto 10px 150px 1fr auto; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 8px; }
+.wslist li:hover { background: var(--hover); }
+.wslist li.off { opacity: .55; }
+.wslist .switch { margin: 0; }
+.wslist .path { font-size: 11px; color: var(--text-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+.wslist .acts { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-muted); white-space: nowrap; }
+.wslist .warn { color: var(--warn); display: inline-flex; align-items: center; gap: 3px; }
+.wslist .err { color: var(--danger); }
+.wslist .empty { display: block; color: var(--text-muted); text-align: center; padding: 18px; }
 table.keys { border-collapse: collapse; font-size: 12px; }
 table.keys th { text-align: left; white-space: nowrap; padding: 5px 14px 5px 0; color: var(--text-muted); vertical-align: top; font-weight: 600; }
 table.keys td { padding: 5px 0; }

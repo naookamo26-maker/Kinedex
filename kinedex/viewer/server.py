@@ -31,12 +31,13 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(HERE, "web")
 try:
-    from .. import fbx_reader, motion_search as ms, query as qy
+    from .. import fbx_reader, motion_search as ms, query as qy, workspace as wsp
 except ImportError:  # server.py をスクリプトとして直接動かすとき
     sys.path.insert(0, os.path.dirname(HERE))
     import fbx_reader  # noqa: E402
     import motion_search as ms  # noqa: E402
     import query as qy  # noqa: E402
+    import workspace as wsp  # noqa: E402
 
 try:
     from ..version import __version__ as VIEWER_VERSION
@@ -114,12 +115,31 @@ class App(object):
         self.job = {"running": False, "kind": None, "log": [], "error": None, "done_at": None}
         self.tags_md = _find_tags_md()
         self.settings = self._load_settings()
+        self.ws = wsp.Workspace()           # 開いているインデックスの一覧（1 つだけのときも）
+        self.ws_status = []
         if index_dir:
-            self.open_index(index_dir, create=False)
-        elif self.settings.get("last_index") and os.path.exists(
-                os.path.join(self.settings["last_index"], "index.json")):
+            if os.path.isfile(index_dir):
+                self.open_workspace(index_dir)
+            else:
+                self.open_index(index_dir, create=False)
+        else:
+            self._restore()
+
+    def _restore(self):
+        """前回の状態（ワークスペースか、インデックス 1 つ）を開く。"""
+        w = self.settings.get("workspace") or {}
+        try:
+            if w.get("path") and os.path.exists(w["path"]):
+                return self.open_workspace(w["path"])
+            if w.get("indexes"):
+                self.ws = wsp.Workspace().read(w)
+                return self._reopen()
+        except Exception:
+            pass
+        last = self.settings.get("last_index")
+        if last and os.path.exists(os.path.join(last, "index.json")):
             try:
-                self.open_index(self.settings["last_index"])
+                self.open_index(last)
             except Exception:
                 pass
 
@@ -144,15 +164,88 @@ class App(object):
 
     # ---- インデックス ----------------------------------------------------
     def open_index(self, index_dir, create=False):
+        """インデックスを 1 つだけ開く（ワークスペースは閉じる）。"""
         index_dir = os.path.abspath(os.path.expanduser(index_dir))
+        ms.MotionIndex(index_dir, create=create)          # 開けないときはここでエラーにする
         with self.lock:
-            self.index = ms.MotionIndex(index_dir, create=create)
-            self.index_dir = index_dir
+            self.ws = wsp.Workspace()
+            self.ws.add(index_dir)
+            self._remember("recent_indexes", index_dir)
+            self._reopen()
+
+    @property
+    def multi(self):
+        return isinstance(self.index, wsp.MultiIndex)
+
+    def _reopen(self, reload=None):
+        """ワークスペースの一覧からインデックスを開き直す。reload: 読み直すインデックスのフォルダ"""
+        with self.lock:
+            if reload:
+                self.ws.forget(reload)
+            self.index, self.ws_status = self.ws.open()
+            self.index_dir = self.index.dir if self.index is not None and not self.multi else None
             self.motion_cache = {k: v for k, v in self.motion_cache.items() if k.startswith(EXTERNAL_PREFIX)}
             self.stats_cache = {}
-            self.settings["last_index"] = index_dir
-            self._remember("recent_indexes", index_dir)
+            if self.index_dir:
+                self.settings["last_index"] = self.index_dir
+            self.settings["workspace"] = dict(self.ws.to_dict(), path=self.ws.path)
             self._save_settings()
+
+    def _ws_changed(self, reload=None):
+        """一覧を変えたあと: 開き直し、保存済みのワークスペースならファイルにも書く。"""
+        self._reopen(reload)
+        if self.ws.path:
+            self.ws.save()
+        return self.state()
+
+    # ---- ワークスペース（複数のインデックス）------------------------------
+    def open_workspace(self, path):
+        path = os.path.abspath(os.path.expanduser(path))
+        ws = wsp.Workspace(path)
+        with self.lock:
+            self.ws = ws
+            self._remember("recent_workspaces", path)
+            self._reopen()
+        return self.state()
+
+    def ws_add(self, index_dir):
+        index_dir = os.path.abspath(os.path.expanduser(index_dir))
+        ms.MotionIndex(index_dir)
+        with self.lock:
+            self.ws.add(index_dir)
+            self._remember("recent_indexes", index_dir)
+            return self._ws_changed()
+
+    def ws_remove(self, index_dir):
+        with self.lock:
+            self.ws.remove(index_dir)
+            return self._ws_changed()
+
+    def ws_update(self, p):
+        with self.lock:
+            self.ws.update(p["path"], enabled=p.get("enabled"), label=p.get("label"))
+            return self._ws_changed()
+
+    def ws_save(self, path):
+        with self.lock:
+            if self.index is not None:     # 今使っているタグ名を、共有するタグ名に入れておく
+                used = set(ms.tag_store(self.index).tag_names()) - set(ms.TAG_NAMES)
+                self.ws.tag_names = sorted(set(self.ws.tag_names) | used)
+            path = self.ws.save(path)
+            self._remember("recent_workspaces", path)
+            self.settings["workspace"] = dict(self.ws.to_dict(), path=self.ws.path)
+            self._save_settings()
+        return self.state()
+
+    def ws_rebuild(self, index_dir):
+        """特徴量の版が古いインデックスを、元の FBX のフォルダから作り直す。"""
+        st = next((s for s in self.ws_status if os.path.normcase(s["path"]) ==
+                   os.path.normcase(os.path.abspath(index_dir))), None)
+        if st is None:
+            raise ValueError("ワークスペースにないインデックスです: %s" % index_dir)
+        if not st["source"] or not os.path.isdir(st["source"]):
+            raise ValueError("元の FBX のフォルダが見つかりません。［インデックスを作る］から作り直してください")
+        return self.build(st["source"], st["path"])
 
     def _need_index(self):
         if self.index is None:
@@ -165,12 +258,22 @@ class App(object):
         return self._need_index().get(name)
 
     def store(self):
-        return ms.TagStore(self._need_index().dir)
+        return ms.tag_store(self._need_index())
+
+    def _source(self, name):
+        """クリップ名 → (インデックスのラベル, 元の名前)。インデックスが 1 つなら (None, 名前)。"""
+        return self.index.source_of(name) if self.multi else (None, name)
+
+    def _with_source(self, res):
+        if self.multi:
+            for r in res:
+                r["source"], r["local"] = self.index.source_of(r["clip"])
+        return res
 
     def state(self):
         clips = []
         counts = {}
-        tag_names = set()
+        tag_names = set(self.ws.tag_names)
         if self.index is not None:
             st = self.store()
             for src in ("user", "auto", "suggested"):
@@ -185,13 +288,17 @@ class App(object):
                         tag_names.add(t["tag"])
             for name, m in self.index.clips.items():
                 c = counts.get(name, {"user": [], "auto": [], "suggested": 0})
-                clips.append(self._clip_info(name, m, c))
+                clips.append(self._clip_info(name, m, c, source=self._source(name)))
         for name, clip in self.external.items():
             clips.append(self._clip_info(name, clip.meta, {"user": [], "auto": [], "suggested": 0}, external=True))
         clips.sort(key=lambda c: (c["external"] is False, c["name"].lower()))
         return {
             "version": VIEWER_VERSION,
             "index_dir": self.index_dir,
+            "has_index": self.index is not None,
+            "workspace": {"path": self.ws.path, "name": self.ws.name, "multi": self.multi,
+                          "entries": self.ws_status, "feature_version": ms.FEATURE_VERSION},
+            "recent_workspaces": self.settings.get("recent_workspaces", []),
             "clips": clips,
             "tag_names": sorted(tag_names | set(ms.TAG_NAMES)),
             "auto_tag_names": list(ms.TAG_NAMES),
@@ -208,8 +315,9 @@ class App(object):
         }
 
     @staticmethod
-    def _clip_info(name, m, tags, external=False):
+    def _clip_info(name, m, tags, external=False, source=(None, None)):
         return {
+            "source": source[0], "local": source[1] or name,
             "name": name, "file": m.get("file"), "take": m.get("take"), "frames": m.get("frames"),
             "fps": m.get("fps"), "src_fps": m.get("src_fps"), "start": m.get("start"), "end": m.get("end"),
             "duration": (m.get("frames", 1) - 1) / max(m.get("fps", 30.0), 1e-9),
@@ -258,9 +366,20 @@ class App(object):
 
         def fn():
             ms.build_index(folder, index_dir, prefix=prefix or None, force=force)
-            self.open_index(index_dir)
+            self._after_build(index_dir)
 
         return self.start_job("インデックス作成", fn)
+
+    def _after_build(self, index_dir):
+        """作ったインデックスを開く。ワークスペースにあれば読み直し、複数を開いていれば足す。"""
+        with self.lock:
+            if self.ws.find(index_dir) is not None:
+                self._ws_changed(reload=index_dir)
+            elif len(self.ws.entries) > 1:
+                self.ws.add(index_dir)
+                self._ws_changed()
+            else:
+                self.open_index(index_dir)
 
     def run_auto_tags(self):
         idx = self._need_index()
@@ -356,16 +475,29 @@ class App(object):
         idx = self._need_index()
         f = p.get("filter") or p
         t0 = time.time()
-        res = qy.filter_clips(idx, f.get("conds") or {}, f.get("tags") or None, cache=self.stats_cache)
-        return {"results": res, "seconds": time.time() - t0, "total": len(idx.clips)}
+        names = self._source_names(p)
+        res = qy.filter_clips(idx, f.get("conds") or {}, f.get("tags") or None, names=names, cache=self.stats_cache)
+        return {"results": self._with_source(res), "seconds": time.time() - t0,
+                "total": len(idx.clips) if names is None else len(names)}
+
+    def _source_names(self, p):
+        """検索する対象のインデックス（p["sources"]: ラベルのリスト）のクリップ名。指定が無ければ None = すべて"""
+        src = set(s for s in (p.get("sources") or []) if s)
+        if not src or not self.multi:
+            return None
+        names = [n for n in self.index.names() if self.index.source_of(n)[0] in src]
+        if not names:
+            raise ValueError("対象のインデックスにクリップがありません")
+        return names
 
     def _include_names(self, p):
-        """検索の前に、数値の条件・タグでクリップを絞る（条件が無ければ None = すべて）"""
+        """検索の前に、対象のインデックスと、数値の条件・タグでクリップを絞る（条件が無ければ None = すべて）"""
         f = p.get("filter") or {}
+        names = self._source_names(p)
         if not (f.get("conds") or f.get("tags")):
-            return None
+            return names
         names = [r["clip"] for r in qy.filter_clips(self._need_index(), f.get("conds") or {}, f.get("tags") or None,
-                                                     cache=self.stats_cache)]
+                                                     names=names, cache=self.stats_cache)]
         if not names:
             raise ValueError("絞り込みの条件に合うクリップがありません")
         return names
@@ -388,7 +520,7 @@ class App(object):
                                     exclude=p.get("exclude") or None,
                                     include=self._patterns(self._include_names(p)) or p.get("include") or None,
                                     per_clip=int(p.get("per_clip", 2)))
-        return {"results": res, "seconds": time.time() - t0, "query_frames": len(q)}
+        return {"results": self._with_source(res), "seconds": time.time() - t0, "query_frames": len(q)}
 
     def search_poses(self, p):
         idx = self._need_index()
@@ -404,7 +536,7 @@ class App(object):
                                   same_skeleton=self._same(p.get("skeleton")),
                                   velocity_weight=float(p.get("velocity_weight", 0.3)),
                                   include=self._patterns(self._include_names(p)))
-        return {"results": res, "seconds": time.time() - t0}
+        return {"results": self._with_source(res), "seconds": time.time() - t0}
 
     # ---- 人形 ------------------------------------------------------------
     @staticmethod
@@ -429,7 +561,7 @@ class App(object):
                                        top=int(p.get("top", 20)), weights=self._weights(p.get("weights")),
                                        mirror=bool(p.get("mirror", True)), same_skeleton=self._same(p.get("skeleton")),
                                        include=self._patterns(self._include_names(p)))
-        return {"results": res, "seconds": time.time() - t0}
+        return {"results": self._with_source(res), "seconds": time.time() - t0}
 
     def search_trajectory(self, p):
         idx = self._need_index()
@@ -442,7 +574,7 @@ class App(object):
                                        view=p.get("view", "front"), duration=(float(dur[0]), float(dur[1])),
                                        position=bool(p.get("position", True)), top=int(p.get("top", 20)),
                                        mirror=bool(p.get("mirror", True)), include=self._include_names(p))
-        return {"results": res, "seconds": time.time() - t0}
+        return {"results": self._with_source(res), "seconds": time.time() - t0}
 
     # ---- タグ ------------------------------------------------------------
     @staticmethod
@@ -457,6 +589,13 @@ class App(object):
             out.append(t)
         return out
 
+    def known_tags(self):
+        """共有するタグ名（ワークスペースの一覧・使っている名前・自動タグ・タグ案）"""
+        names = self.ws.known_tags(self.index)
+        for g in parse_tag_md(self.tags_md):
+            names |= {t["tag"] for t in g["tags"]}
+        return names
+
     def tags(self, clip):
         if clip.startswith(EXTERNAL_PREFIX):
             return {"user": [], "auto": [], "suggested": []}
@@ -470,12 +609,19 @@ class App(object):
             raise ValueError("インデックスの外のクリップにはタグを付けられません")
         with self.lock:
             st = self.store()
+            added = None
             if op == "add":
                 tag = str(p["tag"]).strip()
                 if not tag:
                     raise ValueError("タグの名前が空です")
+                # 全角・半角や大文字・小文字だけが違う名前は、すでにある名前にそろえる（インデックスごとに揺れないように）
+                tag = added = wsp.canonical_tag(tag, self.known_tags())
                 a, b = sorted((float(p["start"]), float(p["end"])))
                 st.add(clip, a, b, tag)
+                if tag not in self.ws.tag_names and tag not in ms.TAG_NAMES:
+                    self.ws.tag_names.append(tag)
+                    if self.ws.path:
+                        self.ws.save()
             elif op == "remove":
                 st.remove(clip, p["tag"], float(p["start"]) if p.get("start") is not None else None)
                 st.data["user"] = {k: v for k, v in st.data["user"].items() if v}
@@ -498,12 +644,19 @@ class App(object):
             else:
                 raise ValueError("不明な操作: %s" % op)
             st.save()
-        return self.tags(clip)
+        r = self.tags(clip)
+        if added is not None:
+            r["added"] = added
+        return r
 
     def find_tag(self, tag):
         st = self.store()
         res = st.find(tag)
         res = [t for t in res if t.get("source") != "suggested" or self._visible(st, t["clip"], [t])]
+        res = [t for t in res if t["clip"] in self.index.clips]
+        if self.multi:
+            for t in res:
+                t["index"] = self.index.source_of(t["clip"])[0]
         return {"results": res}
 
     # ---- フォルダの中を見る（パスの入力の手助け）---------------------------
@@ -512,7 +665,7 @@ class App(object):
         path = os.path.abspath(os.path.expanduser(path or os.path.expanduser("~")))
         if not os.path.isdir(path):
             path = os.path.dirname(path)
-        dirs, files = [], []
+        dirs, files, wss = [], [], []
         try:
             for e in sorted(os.scandir(path), key=lambda e: e.name.lower()):
                 if e.name.startswith("."):
@@ -521,13 +674,15 @@ class App(object):
                     dirs.append(e.name)
                 elif e.name.lower().endswith(".fbx"):
                     files.append(e.name)
+                elif e.name.lower().endswith(wsp.SUFFIX):
+                    wss.append(e.name)
         except PermissionError:
             pass
         parent = os.path.dirname(path)
         drives = []
         if os.name == "nt":
             drives = ["%s:\\" % c for c in "CDEFGHIJKLMNOPQRSTUVWXYZ" if os.path.exists("%s:\\" % c)]
-        return {"path": path, "parent": parent if parent != path else None, "dirs": dirs, "files": files,
+        return {"path": path, "parent": parent if parent != path else None, "dirs": dirs, "files": files, "workspaces": wss,
                 "is_index": os.path.exists(os.path.join(path, "index.json")), "drives": drives}
 
 
@@ -605,8 +760,21 @@ class Handler(BaseHTTPRequestHandler):
             elif method != "POST":
                 return self._json({"error": "不明な API: %s" % route}, 404)
             elif route == "open":
-                a.open_index(p["index_dir"])
-                r = a.state()
+                if os.path.isfile(p["index_dir"]):
+                    r = a.open_workspace(p["index_dir"])
+                else:
+                    a.open_index(p["index_dir"])
+                    r = a.state()
+            elif route == "workspace/add":
+                r = a.ws_add(p["index_dir"])
+            elif route == "workspace/remove":
+                r = a.ws_remove(p["path"])
+            elif route == "workspace/update":
+                r = a.ws_update(p)
+            elif route == "workspace/save":
+                r = a.ws_save(p["path"])
+            elif route == "workspace/rebuild":
+                r = a.ws_rebuild(p["path"])
             elif route == "build":
                 r = a.build(p["folder"], p["index_dir"], bool(p.get("force")), p.get("prefix"))
             elif route == "load_fbx":
@@ -659,7 +827,7 @@ def make_server(index_dir=None, port=8765):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="kinedex viewer", description="Kinedex のビューア（ブラウザで開く）")
-    ap.add_argument("index", nargs="?", help="開くインデックスのフォルダ（省略時は前回のもの）")
+    ap.add_argument("index", nargs="?", help="開くインデックスのフォルダかワークスペース（*.kinedex.json）。省略時は前回のもの")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--no-browser", action="store_true", help="ブラウザを開かない")
     a = ap.parse_args(argv)
