@@ -35,13 +35,14 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(HERE, "web")
 try:
-    from .. import fbx_reader, motion_map as mm, motion_search as ms, query as qy, workspace as wsp
+    from .. import fbx_reader, motion_map as mm, motion_search as ms, query as qy, transition as tr, workspace as wsp
 except ImportError:  # server.py をスクリプトとして直接動かすとき
     sys.path.insert(0, os.path.dirname(HERE))
     import fbx_reader  # noqa: E402
     import motion_map as mm  # noqa: E402
     import motion_search as ms  # noqa: E402
     import query as qy  # noqa: E402
+    import transition as tr  # noqa: E402
     import workspace as wsp  # noqa: E402
 
 try:
@@ -339,6 +340,7 @@ class App(object):
             "tags_md": self.tags_md,
             "feature_names": ms.FEATURE_NAMES,
             "feature_groups": list(ms.FEATURE_GROUPS),
+            "transition_parts": [{"key": k, "label": tr.PART_NAMES[k], "weight": tr.DEFAULT_WEIGHTS[k]} for k in tr.PARTS],
             "stat_defs": [{"key": k, "label": l, "unit": u, "help": h} for k, l, u, h in qy.STAT_DEFS],
             "templates": [{"key": k, "label": v[0]} for k, v in qy.TEMPLATES.items()],
             "trajectory_views": qy.AXIS_NAMES,
@@ -627,7 +629,7 @@ class App(object):
             "joints": names, "parents": parents, "role": role.tolist(), "effector_of": eff_of.tolist(),
             "effectors": [{"name": e, "side": body.side[e], "lower": bool(sub.meta["lower"][i]),
                            "joint": jidx[e]} for i, e in enumerate(body.effectors)],
-            "hub": jidx[body.hub], "L": L, "unit_scale": sk.get("unit_scale"),
+            "hub": jidx[body.hub], "L": L, "leg_chain": float(sub.meta.get("leg_chain") or L), "unit_scale": sk.get("unit_scale"),
             "positions": _b64(P.reshape(T, -1)),
             "forward": _b64(fwd[:, [0, 2]]),
             "contacts": _b64(sub.contacts[:n], np.uint8),
@@ -757,6 +759,48 @@ class App(object):
                                        position=bool(p.get("position", True)), top=int(p.get("top", 20)),
                                        mirror=bool(p.get("mirror", True)), include=self._include_names(p))
         return {"results": self._with_source(res), "seconds": time.time() - t0}
+
+    def search_transition(self, p):
+        """接続候補: p["clip"] の後（direction=next）か前（prev）につながるクリップ。外部のクリップもクエリにできる。"""
+        idx = self._need_index()
+        qc = self.get_clip(p["clip"])
+        clip = p["clip"] if p["clip"] in idx.clips else qc
+        frame = p.get("frame")              # つなぐ点（元ファイルのフレーム番号）。無ければ端
+        frame = None if frame is None else qc.frame_to_index(float(frame))
+        w = {k: float(v) for k, v in (p.get("weights") or {}).items() if k in tr.PARTS}
+        t0 = time.time()
+        with self.lock:
+            names = self._include_names(p)
+            tags = (p.get("filter") or {}).get("tags") or []
+            spans = self._tag_spans(idx, names, tags) if tags else None     # タグで絞ったら、入り口をタグの区間に限る
+            res = tr.search_transitions(idx, clip, direction=p.get("direction", "next"), top=int(p.get("top", 20)),
+                                        weights=w or None, same_skeleton=self._same(p.get("skeleton")),
+                                        names=names, frame=frame, anywhere=bool(p.get("anywhere")),
+                                        per_clip=int(p.get("per_clip", 1)), spans=spans)
+        for r in res:          # ほかの検索の結果と同じ形（区間・スコア）も付ける（コレクション・似た動きへ渡すため）
+            c = idx.get(r["clip"])
+            fr, fps = c.src_frames, float(c.meta["fps"])
+            a, b = (r["frame"], len(fr) - 1) if p.get("direction", "next") == "next" else (0, r["frame"])
+            r.update(start=float(fr[a]), end=float(fr[b]), start_sec=a / fps, end_sec=b / fps, score=r["cost"])
+        return {"results": self._with_source(res), "seconds": time.time() - t0,
+                "parts": [{"key": k, "label": tr.PART_NAMES[k], "weight": tr.DEFAULT_WEIGHTS[k]} for k in tr.PARTS]}
+
+    @staticmethod
+    def _tag_spans(idx, names, tags, sources=("user", "auto")):
+        """クリップごとに、tags のすべてが付いている区間 [(最初, 最後), ...]（元ファイルのフレーム。区間どうしの重なり）"""
+        store = ms.tag_store(idx)
+        out = {}
+        for n in (names if names is not None else idx.names()):
+            cur = None
+            for tag in tags:
+                sp = sorted((float(t["start"]), float(t["end"])) for src in sources
+                            for t in store.data.get(src, {}).get(n, []) if t["tag"] == tag)
+                if cur is None:
+                    cur = sp
+                else:
+                    cur = [(max(a, c), min(b, d)) for a, b in cur for c, d in sp if max(a, c) <= min(b, d)]
+            out[n] = cur or []
+        return out
 
     # ---- タグ ------------------------------------------------------------
     @staticmethod
@@ -1122,6 +1166,8 @@ class Handler(BaseHTTPRequestHandler):
                 r = a.search_doll(p)
             elif route == "search/trajectory":
                 r = a.search_trajectory(p)
+            elif route == "search/transition":
+                r = a.search_transition(p)
             elif route == "search/filter":
                 r = a.filter(p)
             elif route == "doll/template":
