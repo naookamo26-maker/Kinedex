@@ -1,19 +1,21 @@
 # -*- coding: utf-8 -*-
 """
-transition.py ― アニメーションの接続候補の検索（A の末尾に自然につながる B の冒頭を探す）
+transition.py ― アニメーションの接続候補の検索（A のある点のあとに、自然につながる B の入り口を探す）
 
-「姿勢が近い」ことと「自然につながる」ことは同じではないので、端の 1 フレームではなく端の短い時間窓
-（TRANSITION_WINDOW 秒）に直線を当てはめ、端での値（姿勢）と傾き（速さ）の両方を比べる。
+「姿勢が近い」ことと「自然につながる」ことは同じではないので、つなぐ点の 1 フレームだけでなく、その前後の
+短い時間の動き（速さ・移動の加速）も比べる。つなぐ元の点はクリップの末尾（既定）か途中の任意のフレーム、
+入り口は候補の冒頭（既定）か候補の途中のどこでもよい（一番つながる点を探す）。
 
-  姿勢 : 同じ骨格なら末端ごとの位置（ハブの向きを基準。motion_search の詳細な特徴）、
-         違う骨格なら姿勢の特徴（ハブの高さ・脚の高さと広がり・上の末端の高さと位置）
-  速さ : 同じ骨格なら末端ごとの速さ（向きつき。窓の傾き）、違う骨格なら手足の速さの特徴
-  移動 : ハブの前・横・上の速さと旋回の速さ（体の向きが基準なので、向き・位置の違いは見ない）と、前への加速
-  接地 : 同じ骨格なら脚ごとの接地、違う骨格なら接地の割合と空中かどうか
+  姿勢 : 末端ごとの位置（体の向きが基準。脚の先の中心からの位置）。末端は役割（脚・上の末端 × 左・右・中央）で
+         対応を取るので、末端の数・背骨や首の骨の数が違う骨格どうしでも比べられる（「同じ系統」の骨格）
+  速さ : 末端ごとの速さ（向きつき。つなぐ点の前／後 VELOCITY_WINDOW 秒の傾き）
+  移動 : ハブの前・横・上の速さと旋回の速さと、前への加速（向き・位置の違いは見ない）
+  接地 : 脚ごとの接地（移動の速さと接地は、つなぐ点の 1 フレームで比べる）
+  脚の数が違うなど、末端の役割が対応しない骨格（人と四足など）は、骨格をまたぐ特徴（motion_search の 22 次元の
+  うち姿勢・手足の速さ・接地の次元）で比べる。
 
 接続コスト = 重み × 各項目の距離 の合計。小さいほどつながりやすい。確率ではなく、候補の順位を決めるための値。
-順位は「補正なし」の相性で決める（ブレンドで見た目をごまかした相性にしない）。ブレンドとルートの位置合わせは
-ビューアのプレビューだけで行う。
+順位は「補正なし」の相性で決める。ブレンドとルートの位置合わせはビューアのプレビューだけで行う。
 
 端の止まった余白（キーが同じ値のまま続くフレーム）は読み飛ばし、動きの最後（最初）を端とみなす。
 
@@ -28,10 +30,10 @@ try:
 except ImportError:  # 同じフォルダに置いてスクリプトとして使うとき
     import motion_search as ms
 
-TRANSITION_WINDOW = 0.3     # 端の時間窓（秒）。移動の加速を見る
-VELOCITY_WINDOW = 0.1       # 末端の速さを見る端の時間（秒）
-CONTACT_WINDOW = 0.1        # 接地を比べる端の時間（秒）
+TRANSITION_WINDOW = 0.3     # 移動の加速を見る時間（秒）
+VELOCITY_WINDOW = 0.1       # 末端の速さを見る時間（秒）
 FROZEN_TOL = 0.002          # 1 フレームの末端の動きがこれ（×L）未満で、ハブも動かないなら「止まった余白」
+SELF_GAP = 1.0              # 同じクリップの途中に入る候補は、つなぐ点からこの秒数以上離れたものだけ
 POSE_DIMS = [4, 8, 9, 12, 13, 14, 17, 18, 19]
 SPEED_DIMS = [6, 7, 10, 11, 15]
 ROOT_DIMS = [0, 1, 2, 3]
@@ -43,18 +45,6 @@ ACCEL_SCALE = 2.0           # 前への加速の差の物差し（×L/秒²）
 PARTS = ("pose", "velocity", "root", "contact")
 PART_NAMES = {"pose": "姿勢", "velocity": "速さ", "root": "移動", "contact": "接地"}
 DEFAULT_WEIGHTS = {"pose": 1.0, "velocity": 0.5, "root": 0.5, "contact": 0.25}   # docs/motion_search.md の検証で決めた
-
-
-def _fit(X, t):
-    """X (W, D) に直線を当てはめ、t=0 での値と傾きを返す（t は端からの秒）。"""
-    X = np.asarray(X, dtype=float)
-    if len(X) < 2:
-        return X[0], np.zeros(X.shape[1])
-    tm = t.mean()
-    dt = t - tm
-    slope = (dt[:, None] * (X - X.mean(axis=0))).sum(axis=0) / max((dt * dt).sum(), 1e-12)
-    value = X.mean(axis=0) - slope * tm
-    return value, slope
 
 
 def trim_frozen(clip):
@@ -77,61 +67,154 @@ def trim_frozen(clip):
     return a, b
 
 
-class Edge(object):
-    """クリップの端（end=True なら末尾、False なら冒頭）の状態。
-    姿勢は端のフレーム、速さは端の VELOCITY_WINDOW 秒の傾き、移動の加速は端の TRANSITION_WINDOW 秒の傾きで見る。"""
+def _slope(X, W, fps, backward):
+    """各フレームで終わる（backward）／始まる W フレームに直線を当てはめた傾き（/秒）。端は端の値をのばす。"""
+    X = np.asarray(X, dtype=float)
+    T = len(X)
+    W = int(max(2, min(W, T)))
+    k = np.arange(W) - (W - 1) / 2.0
+    w = k / (k * k).sum() * fps
+    pad = ((W - 1, 0) if backward else (0, W - 1),) + ((0, 0),) * (X.ndim - 1)
+    Xp = np.pad(X, pad, mode="edge")
+    out = np.zeros_like(X)
+    for i in range(W):
+        out += w[i] * Xp[i:i + T]
+    return out
 
-    def __init__(self, clip, end, stats, window=TRANSITION_WINDOW, vel_window=VELOCITY_WINDOW):
+
+def _half(X, out):
+    """出口はその点と次のフレームの、入り口は前のフレームとその点の平均（つなぎ目の半フレームの所の値）。
+    クリップの端で隣が無ければ、その点の値。出口の点と入り口の点のあいだ（つなぎ目）の同じ瞬間で比べるため。"""
+    X = np.asarray(X, dtype=float)
+    nb = np.concatenate([X[1:], X[-1:]]) if out else np.concatenate([X[:1], X[:-1]])
+    return 0.5 * (X + nb)
+
+
+def _rate(X, W, fps, out):
+    """つなぎ目（出口と次のフレームのあいだ／前のフレームと入り口のあいだ）での変わる速さ（/秒）。前後のデータが
+    あれば点を中心にした W フレーム（奇数にする）の傾き、クリップの端で足りなければ、出口（out）はその点までの、
+    入り口はその点からの W フレームの傾き。（片側だけの傾きだと、本来の続きでも加速の途中ではずれる）"""
+    X = np.asarray(X, dtype=float)
+    T = len(X)
+    h = max(1, int(W) // 2)
+    k = np.arange(-h, h + 1, dtype=float)
+    w = k / (k * k).sum() * fps
+    pad = ((h, h),) + ((0, 0),) * (X.ndim - 1)
+    Xp = np.pad(X, pad, mode="edge")
+    cen = sum(w[i] * Xp[i:i + T] for i in range(2 * h + 1))
+    side = _slope(X, 2 * h + 1, fps, out)
+    t = np.arange(T)
+    use = (t + h <= T - 1) if out else (t - h >= 0)
+    return _half(np.where(use.reshape((T,) + (1,) * (X.ndim - 1)), cen, side), out)
+
+
+def slots(meta, detail=None):
+    """末端の役割: [(脚か上か, 左右, 同じ役割の中の順番)]。同じ役割が 2 つ以上（四足の左の脚など）なら、
+    前にあるほうから並べる（クリップの中の前後の位置の中央値）。"""
+    lower = meta.get("lower") or []
+    sides = meta.get("sides") or []
+    E = len(sides)
+    fx = np.zeros(E)
+    if detail is not None and E and detail.shape[1] == 3 * E:
+        fx = np.median(np.asarray(detail, dtype=float).reshape(len(detail), E, 3)[:, :, 0], axis=0)
+    keys = [("lower" if (lower[e] if e < len(lower) else False) else "upper", sides[e]) for e in range(E)]
+    out = [None] * E
+    for k in set(keys):
+        idx = sorted([e for e in range(E) if keys[e] == k], key=lambda e: -fx[e])
+        for r, e in enumerate(idx):
+            out[e] = (k[0], k[1], r)
+    return out
+
+
+def match_slots(sa, sb):
+    """2 つのクリップの末端の役割の対応。戻り値: (A の番号, B の番号) か、対応しなければ None。
+    脚はすべて対応し、上の末端は 2 つ以上（片方に 1 つしか無ければそれ）が対応すること。"""
+    pa = {s: i for i, s in enumerate(sa)}
+    pb = {s: i for i, s in enumerate(sb)}
+    la = {s for s in sa if s[0] == "lower"}
+    lb = {s for s in sb if s[0] == "lower"}
+    if not la or la != lb:
+        return None
+    common = sorted(s for s in sa if s in pb)
+    up = [s for s in common if s[0] == "upper"]
+    need = min(2, sum(1 for s in sa if s[0] == "upper"), sum(1 for s in sb if s[0] == "upper"))
+    if len(up) < need:
+        return None
+    return np.array([pa[s] for s in common]), np.array([pb[s] for s in common])
+
+
+class ClipStates(object):
+    """クリップの全フレームの「つなぐ点」としての状態（出口 = その点までの動き、入り口 = その点からの動き）。"""
+
+    def __init__(self, clip, stats, window=TRANSITION_WINDOW, vel_window=VELOCITY_WINDOW):
         fps = float(clip.meta.get("fps", ms.SAMPLE_FPS))
-        a, b = trim_frozen(clip)
-        edge = b - 1 if end else a
-        self.frame = edge
+        self.name = clip.name
+        self.fps = fps
         self.dt = 1.0 / fps
-
-        def rows_of(sec, minimum):
-            W = int(min(max(minimum, round(sec * fps) + 1), b - a))
-            rows = np.arange(b - W, b) if end else np.arange(a, a + W)
-            return rows, (rows - edge) / fps
-
+        self.T = len(clip)
+        self.a, self.b = trim_frozen(clip)
+        self.src_frames = clip.src_frames
+        self.signature = (clip.signature, clip.meta.get("hub"))
+        E = len(clip.meta.get("sides") or [])
+        self.slots = slots(clip.meta, clip.detail)
+        lower = np.array([s[0] == "lower" for s in self.slots], dtype=bool)
+        self.lower = lower
+        D = clip.detail.astype(float).reshape(self.T, E, 3) if E else np.zeros((self.T, 0, 3))
+        # 脚の先の中心からの位置にする（ハブの骨が骨格で違っても、同じ物差しになる。地面の高さの見積もりにもよらない）
+        if lower.any():
+            D = D - D[:, lower].mean(axis=1)[:, None]
+            # 大きさは脚の長さでそろえる（体格 L はハブの骨で変わるため）
+            lc = float(clip.meta.get("leg_chain") or 0.0)
+            L = float(clip.meta.get("L") or 0.0)
+            if lc > 0 and L > 0:
+                D = D * (L / lc)
+        Wv = max(2, int(round(vel_window * fps)) + 1)
+        Wr = max(3, int(round(window * fps)) + 1)
+        self.P = (D / POSE_SCALE).astype(np.float32)
+        self.Vout = (_rate(D, Wv, fps, True) / VEL_SCALE).astype(np.float32)      # 出口での速さ
+        self.Vin = (_rate(D, Wv, fps, False) / VEL_SCALE).astype(np.float32)      # 入り口での速さ
+        # 移動の速さと接地は、つなぐ点の 1 フレームで比べる（前後の数フレームの平均にすると、本来の続きでも
+        # 加速・踏み切りの途中では出口と入り口の値がずれ、途中に入る検索で本来の続きが上に来にくい）
+        self.C = (clip.contacts.astype(float) if clip.contacts.size else np.zeros((self.T, E))).astype(np.float32)
         mu, sd = stats
         F = clip.F.astype(float)
-        rows3, _ = rows_of(0.0, 3)            # 移動の速さ（微分でぶれる）は端の 3 フレームの平均
         Z = (F - mu) / sd
-        self.pose_f = Z[edge, POSE_DIMS]
-        self.contact_f = Z[edge, CONTACT_DIMS]
-        rv, tv = rows_of(vel_window, 3)
-        rw, tw = rows_of(window, 3)
-        _, acc = _fit(F[rw][:, :1], tw)
-        _, zs = _fit(Z[rv][:, POSE_DIMS], tv)       # 姿勢の特徴の変わる向き（骨格をまたいでも、動きの向きが分かる）
-        self.speed_f = np.concatenate([Z[rv][:, SPEED_DIMS].mean(axis=0), zs * POSE_RATE_SCALE])
-        self.root = np.concatenate([Z[rows3][:, ROOT_DIMS].mean(axis=0), acc / ACCEL_SCALE])
-        D = clip.detail.astype(float)
-        self.detail = D[edge] / POSE_SCALE
-        _, dvel = _fit(D[rv], tv)
-        self.detail_vel = dvel / VEL_SCALE
-        nc = max(1, int(round(CONTACT_WINDOW * fps)))
-        crow = np.arange(b - nc, b) if end else np.arange(a, a + nc)
-        self.contacts = clip.contacts[crow].mean(axis=0) if clip.contacts.size else np.zeros(0)
-        self.lower = np.asarray(clip.meta.get("lower", []), dtype=bool)
-        self.signature = (clip.signature, clip.meta.get("hub"))
-        self.name = clip.name
-        self.length = len(clip)
-        self.src_frame = float(clip.src_frames[edge])
-        self.trimmed = (int(a), int(len(clip) - b))
+        self.pose_f = Z[:, POSE_DIMS].astype(np.float32)
+        self.contact_f = Z[:, CONTACT_DIMS].astype(np.float32)
+        rate_out = _rate(Z[:, POSE_DIMS], Wv, fps, True) * POSE_RATE_SCALE
+        rate_in = _rate(Z[:, POSE_DIMS], Wv, fps, False) * POSE_RATE_SCALE
+        self.speed_out = np.concatenate([_half(Z[:, SPEED_DIMS], True), rate_out], axis=1).astype(np.float32)
+        self.speed_in = np.concatenate([_half(Z[:, SPEED_DIMS], False), rate_in], axis=1).astype(np.float32)
+        acc_out = _rate(F[:, :1], Wr, fps, True) / ACCEL_SCALE
+        acc_in = _rate(F[:, :1], Wr, fps, False) / ACCEL_SCALE
+        self.root_out = np.concatenate([_half(Z[:, ROOT_DIMS], True), acc_out], axis=1).astype(np.float32)
+        self.root_in = np.concatenate([_half(Z[:, ROOT_DIMS], False), acc_in], axis=1).astype(np.float32)
+
+    def end(self):
+        """末尾（止まった余白を除く）のサンプル番号"""
+        return self.b - 1
+
+    def start(self):
+        """冒頭（止まった余白を除く）のサンプル番号"""
+        return self.a
+
+    def moving(self):
+        """止まった余白を除いた、すべてのサンプル番号（途中に入る・途中から出る候補）"""
+        return np.arange(self.a, self.b)
 
 
-def edges(index, window=TRANSITION_WINDOW):
-    """インデックスの全クリップの端（名前 → (冒頭, 末尾)）。インデックスが変わるまで使い回す。"""
+def states(index, window=TRANSITION_WINDOW):
+    """インデックスの全クリップの状態（名前 → ClipStates）。インデックスが変わるまで使い回す。"""
     stats = index.stats()
-    cache = getattr(index, "_transition_edges", None)
-    key = (index.packed(), window)           # packed() はインデックスが変わると作り直される
-    if cache is None or cache[0][0] is not key[0] or cache[0][1] != window:
-        cache = (key, {})
-        index._transition_edges = cache
-    out = cache[1]
+    cache = getattr(index, "_transition_states", None)
+    pk = index.packed()                      # packed() はインデックスが変わると作り直される
+    if cache is None or cache[0] is not pk or cache[1] != window:
+        cache = (pk, window, {})
+        index._transition_states = cache
+    out = cache[2]
     for c in index.all():
         if c.name not in out and len(c) >= 3:
-            out[c.name] = (Edge(c, False, stats, window), Edge(c, True, stats, window))
+            out[c.name] = ClipStates(c, stats, window)
     return out
 
 
@@ -142,66 +225,106 @@ def _rms(X):
     return np.sqrt((X * X).mean(axis=-1))
 
 
-def edge_cost(ea, eb, same=None):
-    """端 ea（つなぐ元の末尾）と端 eb（つなぐ先の冒頭）の項目ごとの距離。"""
-    if same is None:
-        same = ea.signature == eb.signature and ea.detail.shape == eb.detail.shape
-    if same:
-        # 次のフレームの位置を、元の末尾の速さで先へ、先の冒頭の速さで手前へ延ばして比べる（動きの向きが逆なら離れる）
-        step = ea.dt * VEL_SCALE / POSE_SCALE
-        pose = 0.5 * (_rms(ea.detail + ea.detail_vel * step - eb.detail) + _rms(ea.detail - (eb.detail - eb.detail_vel * step)))
-        vel = _rms(ea.detail_vel - eb.detail_vel)
-        lw = ea.lower if ea.lower.any() and len(ea.lower) == len(ea.contacts) else np.ones(len(ea.contacts), bool)
-        contact = float(np.abs(ea.contacts[lw] - eb.contacts[lw]).mean()) if lw.any() else 0.0
+def pair_costs(sa, ta, sb, tb, pairs="auto"):
+    """出口（sa のサンプル ta）から入り口（sb のサンプル tb）への項目ごとの距離。ta か tb のどちらかは配列でもよい。
+    pairs: match_slots(sa.slots, sb.slots) の結果（"auto" なら求める。None なら骨格をまたぐ特徴で比べる）。
+    戻り値: ({項目: 配列}, 末端の役割で比べたか)"""
+    ta = np.atleast_1d(np.asarray(ta, dtype=int))
+    tb = np.atleast_1d(np.asarray(tb, dtype=int))
+    if isinstance(pairs, str):
+        pairs = match_slots(sa.slots, sb.slots)
+    n = max(len(ta), len(tb))
+    out = {}
+    if pairs is not None:
+        ia, ib = pairs
+        PA = sa.P[ta][:, ia].reshape(len(ta), -1).astype(float)
+        VA = sa.Vout[ta][:, ia].reshape(len(ta), -1).astype(float)
+        PB = sb.P[tb][:, ib].reshape(len(tb), -1).astype(float)
+        VB = sb.Vin[tb][:, ib].reshape(len(tb), -1).astype(float)
+        # 次のフレームの位置を、元の速さで先へ、先の速さで手前へ延ばして比べる（動きの向きが逆なら離れる）
+        step = sa.dt * VEL_SCALE / POSE_SCALE
+        out["pose"] = 0.5 * (_rms(PA + VA * step - PB) + _rms(PA - (PB - VB * step)))
+        out["velocity"] = _rms(VA - VB)
+        la = sa.lower[ia]
+        if la.any():
+            out["contact"] = np.abs(sa.C[ta][:, ia[la]] - sb.C[tb][:, ib[la]]).mean(axis=1)
+        else:
+            out["contact"] = np.zeros(n)
     else:
-        pose = _rms(ea.pose_f - eb.pose_f)
-        vel = _rms(ea.speed_f - eb.speed_f)
-        contact = float(np.abs(ea.contact_f - eb.contact_f).mean()) * 0.5
-    root = _rms(ea.root - eb.root)
-    return {"pose": float(pose), "velocity": float(vel), "root": float(root), "contact": float(contact)}
+        out["pose"] = _rms(sa.pose_f[ta] - sb.pose_f[tb])
+        out["velocity"] = _rms(sa.speed_out[ta] - sb.speed_in[tb])
+        out["contact"] = np.abs(sa.contact_f[ta] - sb.contact_f[tb]).mean(axis=1) * 0.5
+    out["root"] = _rms(sa.root_out[ta] - sb.root_in[tb])
+    return {k: np.broadcast_to(v, (n,)) for k, v in out.items()}, pairs is not None
 
 
 def search_transitions(index, clip, direction="next", top=20, weights=None, same_skeleton=None,
-                       exclude_self=False, window=TRANSITION_WINDOW, names=None):
+                       exclude_self=False, window=TRANSITION_WINDOW, names=None, frame=None, anywhere=False,
+                       per_clip=1, self_gap=SELF_GAP):
     """clip（インデックスの中のクリップ名か Clip）の後（direction="next"）または前（"prev"）につながるクリップを探す。
-    next: clip の末尾 → 候補の冒頭。prev: 候補の末尾 → clip の冒頭。
+    next: clip の出口 → 候補の入り口。prev: 候補の出口 → clip の入り口。
+    frame   : つなぐ点（clip のサンプル番号）。None なら末尾（next）／冒頭（prev）
+    anywhere: True なら候補の途中のサンプルも入り口（出口）にする（クリップごとに一番つながる点。per_clip 個まで）
     same_skeleton: None=すべて / True=同じ骨格だけ / False=違う骨格だけ。names: 候補をこの名前に絞る。
-    戻り値: cost の小さい順。parts は項目ごとの距離（重みを掛ける前）、weighted は重みを掛けたもの。"""
+    戻り値: cost の小さい順。parts は項目ごとの距離（重みを掛ける前）、weighted は重みを掛けたもの。
+    matched: 末端の役割で比べたか（False なら骨格をまたぐ特徴で比べた）。
+    pairs: 対応した末端の番号の組 [クエリの番号, 候補の番号]"""
     if direction not in ("next", "prev"):
         raise ValueError("direction は next か prev です")
+    nxt = direction == "next"
     w = dict(DEFAULT_WEIGHTS)
     w.update(weights or {})
-    allx = edges(index, window)
+    allx = states(index, window)
     if isinstance(clip, str):
         if clip not in allx:
             raise KeyError("クリップがありません: %s" % clip)
-        qname = clip
-        qa, qb = allx[clip]
+        q = allx[clip]
     else:
-        qname = clip.name
-        stats = index.stats()
-        qa, qb = Edge(clip, False, stats, window), Edge(clip, True, stats, window)
-    q = qb if direction == "next" else qa
-    qfps = float((index.get(qname) if isinstance(clip, str) else clip).meta.get("fps", ms.SAMPLE_FPS))
+        q = ClipStates(clip, index.stats(), window)
+    qname = q.name
+    if frame is None:
+        qt = q.end() if nxt else q.start()
+    else:
+        qt = int(np.clip(int(round(frame)), 0, q.T - 1))
     pool = names if names is not None else list(allx)
     out = []
+    pair_cache = {}
     for n in pool:
         if n not in allx or (exclude_self and n == qname):
             continue
-        ca, cb = allx[n]
-        e_from, e_to = (q, ca) if direction == "next" else (cb, q)
-        same = e_from.signature == e_to.signature and e_from.detail.shape == e_to.detail.shape
+        c = allx[n]
+        same = c.signature == q.signature and c.P.shape[1] == q.P.shape[1]
         if same_skeleton is True and not same or same_skeleton is False and same:
             continue
-        parts = edge_cost(e_from, e_to, same)
-        weighted = {k: w.get(k, 0.0) * v for k, v in parts.items()}
-        c = index.get(n)
-        cand = ca if direction == "next" else cb
-        out.append({"clip": n, "file": c.meta.get("file"), "take": c.meta.get("take"),
-                    "cost": float(sum(weighted.values())), "parts": parts, "weighted": weighted,
-                    "same_skeleton": bool(same), "self": n == qname,
-                    "frame": cand.frame, "src_frame": cand.src_frame, "sec": cand.frame / c.meta["fps"],
-                    "query_frame": q.frame, "query_src_frame": q.src_frame,
-                    "query_sec": q.frame / qfps})
+        cand = c.moving() if anywhere else np.array([c.start() if nxt else c.end()])
+        if n == qname and anywhere:        # 同じクリップでは、つなぐ点のそば（そのまま続く所）は外す
+            cand = cand[np.abs(cand - qt) >= self_gap * q.fps]
+        if not len(cand):
+            continue
+        key = (tuple(q.slots), tuple(c.slots))
+        if key not in pair_cache:
+            pair_cache[key] = match_slots(q.slots, c.slots)
+        pairs = pair_cache[key]
+        if nxt:
+            parts, matched = pair_costs(q, qt, c, cand, pairs)
+        else:
+            parts, matched = pair_costs(c, cand, q, qt, None if pairs is None else (pairs[1], pairs[0]))
+        cost = sum(w.get(k, 0.0) * parts[k] for k in PARTS)
+        picked = []
+        for i in np.argsort(cost, kind="stable"):
+            if len(picked) >= max(1, per_clip):
+                break
+            if all(abs(int(cand[i]) - int(cand[j])) >= self_gap * c.fps for j in picked):
+                picked.append(i)
+        meta = index.get(n).meta
+        for i in picked:
+            p = {k: float(parts[k][i]) for k in PARTS}
+            t = int(cand[i])
+            out.append({"clip": n, "file": meta.get("file"), "take": meta.get("take"),
+                        "cost": float(cost[i]), "parts": p, "weighted": {k: w.get(k, 0.0) * p[k] for k in PARTS},
+                        "same_skeleton": bool(same), "matched": bool(matched), "self": n == qname,
+                        "pairs": [[int(a), int(b)] for a, b in zip(*pairs)] if pairs is not None else [],
+                        "frame": t, "src_frame": float(c.src_frames[t]), "sec": t / c.fps,
+                        "query_frame": int(qt), "query_src_frame": float(q.src_frames[qt]), "query_sec": qt / q.fps})
     out.sort(key=lambda r: r["cost"])
     return out[:top] if top else out

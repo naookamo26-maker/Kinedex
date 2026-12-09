@@ -629,7 +629,7 @@ class App(object):
             "joints": names, "parents": parents, "role": role.tolist(), "effector_of": eff_of.tolist(),
             "effectors": [{"name": e, "side": body.side[e], "lower": bool(sub.meta["lower"][i]),
                            "joint": jidx[e]} for i, e in enumerate(body.effectors)],
-            "hub": jidx[body.hub], "L": L, "unit_scale": sk.get("unit_scale"),
+            "hub": jidx[body.hub], "L": L, "leg_chain": float(sub.meta.get("leg_chain") or L), "unit_scale": sk.get("unit_scale"),
             "positions": _b64(P.reshape(T, -1)),
             "forward": _b64(fwd[:, [0, 2]]),
             "contacts": _b64(sub.contacts[:n], np.uint8),
@@ -763,13 +763,17 @@ class App(object):
     def search_transition(self, p):
         """接続候補: p["clip"] の後（direction=next）か前（prev）につながるクリップ。外部のクリップもクエリにできる。"""
         idx = self._need_index()
-        clip = p["clip"] if p["clip"] in idx.clips else self.get_clip(p["clip"])
+        qc = self.get_clip(p["clip"])
+        clip = p["clip"] if p["clip"] in idx.clips else qc
+        frame = p.get("frame")              # つなぐ点（元ファイルのフレーム番号）。無ければ端
+        frame = None if frame is None else qc.frame_to_index(float(frame))
         w = {k: float(v) for k, v in (p.get("weights") or {}).items() if k in tr.PARTS}
         t0 = time.time()
         with self.lock:
             res = tr.search_transitions(idx, clip, direction=p.get("direction", "next"), top=int(p.get("top", 20)),
                                         weights=w or None, same_skeleton=self._same(p.get("skeleton")),
-                                        names=self._include_names(p))
+                                        names=self._include_names(p), frame=frame, anywhere=bool(p.get("anywhere")),
+                                        per_clip=int(p.get("per_clip", 1)))
         for r in res:          # ほかの検索の結果と同じ形（区間・スコア）も付ける（コレクション・似た動きへ渡すため）
             c = idx.get(r["clip"])
             fr, fps = c.src_frames, float(c.meta["fps"])

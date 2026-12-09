@@ -157,6 +157,14 @@ class ViewerApiTest(unittest.TestCase):
         self.assertIn("error", r)
         err = self.api("search/transition", {"clip": "heroA/walk.fbx", "direction": "up"}, ok=False)
         self.assertIn("error", err)
+        # 途中のフレームからつなぐ・候補の途中に入る。対応した末端の組・入り口のフレームを返す
+        r = self.api("search/transition", {"clip": "heroA/walk.fbx", "frame": 30, "anywhere": True, "top": 10})
+        x = r["results"][0]
+        self.assertEqual(x["query_src_frame"], 30.0)
+        self.assertTrue(x["matched"] and x["pairs"])
+        mine = [y for y in r["results"] if y["self"]]
+        self.assertTrue(all(abs(y["frame"] - 30) >= 30 for y in mine))
+        self.assertIn("leg_chain", self.api("motion?clip=heroA/walk.fbx"))
 
     def test_search_poses(self):
         r = self.api("search/poses", {"clip": "heroA/jump.fbx", "frames": [10, 30], "top": 5})
@@ -270,6 +278,11 @@ class ViewerApiTest(unittest.TestCase):
         self.assertEqual(res["results"][0]["clip"], "heroA/run.fbx")
         err = self.api("tags/add", {"clip": r["name"], "tag": "x", "start": 0, "end": 10}, ok=False)
         self.assertIn("error", err)
+        # 読み込んだ FBX（インデックスの外）につながる候補も探せる。途中のフレームから・候補の途中へも
+        res = self.api("search/transition", {"clip": r["name"], "top": 5})
+        self.assertTrue(res["results"])
+        res = self.api("search/transition", {"clip": r["name"], "frame": 40, "anywhere": True, "top": 5})
+        self.assertEqual(res["results"][0]["query_src_frame"], 40.0)
 
     def test_upload_fbx(self):
         """0.7.0: 画面にドロップした FBX を受け取り、参考にして似た動きを探せる"""

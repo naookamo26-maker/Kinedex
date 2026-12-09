@@ -94,7 +94,7 @@ except ImportError:
         import fbx_reader
 
 INDEX_VERSION = 2          # 2: 特徴量を features.npz の 1 ファイルにまとめる（1: clips/*.npz も読める）
-FEATURE_VERSION = 4          # 4: ハブの選び方（道のりの合計が同じ骨は根元に近いほう）
+FEATURE_VERSION = 4          # 4: ハブの選び方（道のりの合計が同じ骨は根元に近いほう）、脚の長さ（leg_chain）、名前の左右
 SAMPLE_FPS = 30.0
 PREVIEW_TOL = 0.02         # プレビューの骨の位置を間引くときの許す誤差（×L）。速い動きほどキーが多く残る
 BUILD_SAVE_SEC = 30.0
@@ -177,6 +177,10 @@ def side_of_name(name):
 
 
 def _swap_name(name):
+    # 「Left」「left」を先に見る（char_LeftHand の「_L」を先に見ると char_ReftHand になる）
+    for a, b in (("Left", "Right"), ("left", "right")):
+        if a in name:
+            return name.replace(a, b)
     for a, b in SIDE_SWAPS:
         if a in name:
             return name.replace(a, b)
@@ -671,6 +675,15 @@ def extract_clip(sk, name, ignore=DEFAULT_IGNORE, extra_meta=None):
     order = [names.index(k) for k in body.keys]
     Pb = P[:, order]
     fe = compute_features(body, Pb, sk["fps"])
+    # 脚の長さ: 脚の分かれる骨から脚の先までの骨の道のりの中央値。ハブの骨（背骨・首の骨の数で変わる）に
+    # よらない大きさで、背骨や首の数の違う骨格どうしの位置をそろえるのに使う（transition.py）
+    legs = [e for e, m in zip(body.effectors, fe["lower"]) if m]
+    leg_chain = fe["leg_len"]
+    if len(legs) >= 2:
+        top = legs[0]
+        for e in legs[1:]:
+            top = body.lca(top, e) or top
+        leg_chain = float(np.median([body.pathdist(top, e) for e in legs]))
     meta = {
         "take": sk.get("take"), "fps": sk["fps"], "src_fps": sk["src_fps"], "frames": int(len(P)),
         "start": float(sk["src_frames"][0]), "end": float(sk["src_frames"][-1]),
@@ -678,7 +691,7 @@ def extract_clip(sk, name, ignore=DEFAULT_IGNORE, extra_meta=None):
         "effectors": list(body.effectors), "sides": [body.side[e] for e in body.effectors],
         "pairs": [list(p) for p in body.pairs], "mirror_perm": body.mirror_perm.tolist(),
         "lower": [bool(x) for x in fe["lower"]], "leg_len": fe["leg_len"], "ground": fe["ground"],
-        "n_lower": int(np.sum(fe["lower"])), "feature_version": FEATURE_VERSION,
+        "n_lower": int(np.sum(fe["lower"])), "leg_chain": leg_chain, "feature_version": FEATURE_VERSION,
     }
     meta.update(extra_meta or {})
     clip = Clip(name, meta, fe["F"], fe["detail"], fe["contacts"], sk["src_frames"])
