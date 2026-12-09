@@ -258,6 +258,8 @@ class ViewerApiTest(unittest.TestCase):
         self.assertEqual(post("../../evil.fbx", data)[0], 200)                  # 名前のフォルダは捨てる
         self.assertFalse(os.path.exists(os.path.join(tempfile.gettempdir(), "..", "evil.fbx")))
         self.assertEqual(post("a.fbx", data, origin="https://evil.example")[0], 403)   # ほかのサイトから
+        self.assertEqual(post("a.fbx", data, origin="http://127.0.0.1:%d" % (self.port + 1))[0], 403)  # 同じ PC のほかのアプリから
+        self.assertEqual(post("a.fbx", data, origin="http://localhost:%d" % self.port)[0], 200)
 
     def test_ls_and_errors(self):
         ls = self.api("ls?path=" + self.tmp.replace("\\", "/"))
@@ -508,6 +510,44 @@ class WorkspaceApiTest(unittest.TestCase):
         s = self.api("workspace/remove", {"path": self.idx["B"]})
         self.assertEqual(len(s["workspace"]["entries"]), 2)
         self.assertIn("error", self.api("workspace/add", {"index_dir": self.tmp}, ok=False))
+
+
+class PortTest(unittest.TestCase):
+    """0.8.2: ほかのアプリ（ローカルサーバー）と同時に起動しても、ポートを取り合わない"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="kinedex_port_")
+        server.SETTINGS_PATH = os.path.join(self.tmp, "settings.json")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_port_in_use(self):
+        import socket
+        other = socket.socket()                        # ほかのアプリ（SO_REUSEADDR で開く Python のサーバーと同じ）
+        other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        other.bind(("127.0.0.1", 0))
+        other.listen(1)
+        busy = other.getsockname()[1]
+        servers = []
+        try:
+            a = server.make_server(None, busy)
+            servers.append(a)
+            self.assertNotEqual(a.server_address[1], busy, "使用中のポートに割り込んだ")
+            b = server.make_server(None, a.server_address[1])   # Kinedex を 2 つ起動しても別のポートになる
+            servers.append(b)
+            self.assertNotIn(b.server_address[1], (busy, a.server_address[1]))
+            # 後から来た SO_REUSEADDR のソケットも、Kinedex のポートには割り込めない
+            late = socket.socket()
+            late.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            with self.assertRaises(OSError):
+                late.bind(("127.0.0.1", a.server_address[1]))
+                late.listen(1)
+            late.close()
+        finally:
+            other.close()
+            for s in servers:
+                s.server_close()
 
 
 class ParallelBuildTest(unittest.TestCase):

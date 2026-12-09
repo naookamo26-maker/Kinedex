@@ -17,6 +17,7 @@ import json
 import mimetypes
 import os
 import re
+import socket
 import sys
 import tempfile
 import threading
@@ -932,11 +933,17 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, f.read(), ctype)
 
     def _origin_ok(self):
-        """ほかのサイトのページから送られた POST は断る（Origin が付いていれば、このサーバーのものだけ）"""
+        """ほかのサイトのページから送られた POST は断る（Origin が付いていれば、このサーバーのものだけ）。
+        同じ PC のほかのアプリ（別のポートのページ）からも受け付けない。"""
         o = self.headers.get("Origin")
         if not o:
             return True
-        return (urllib.parse.urlparse(o).hostname or "") in ("127.0.0.1", "localhost")
+        u = urllib.parse.urlparse(o)
+        try:
+            port = u.port or (443 if u.scheme == "https" else 80)
+        except ValueError:
+            return False
+        return (u.hostname or "") in ("127.0.0.1", "localhost") and port == self.server.server_address[1]
 
     def do_POST(self):
         if not self._host_ok() or not self._origin_ok():
@@ -1043,16 +1050,30 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "%s: %s" % (type(e).__name__, e)}, 500)
 
 
+class LocalServer(ThreadingHTTPServer):
+    """127.0.0.1 だけで待ち受けるサーバー。ポートはほかのアプリと共有しない。
+    Windows では SO_REUSEADDR を付けると、ほかのアプリが使用中のポートにも割り込めてしまう
+    （どちらにつながるかが不定になる）。代わりに SO_EXCLUSIVEADDRUSE で開き、使用中なら次のポートに進む。
+    相手が SO_REUSEADDR で割り込んでくることも、これで防ぐ。"""
+    daemon_threads = True
+    if os.name == "nt":
+        allow_reuse_address = False
+
+        def server_bind(self):
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            super().server_bind()
+
+
 def make_server(index_dir=None, port=8765):
     app = App(index_dir)
     handler = type("BoundHandler", (Handler,), {"app": app})
     for p in [port] + list(range(port + 1, port + 20)) + [0]:
         try:
-            httpd = ThreadingHTTPServer(("127.0.0.1", p), handler)
+            httpd = LocalServer(("127.0.0.1", p), handler)
             break
         except OSError:
             continue
-    httpd.daemon_threads = True
     httpd.app = app
     return httpd
 
