@@ -698,7 +698,7 @@ async function openTransition(i) {
 }
 // つないだ動きを作って、区間ごとの動きを置く（最後の区間が actors.main。青と橙が交互）
 function showJoined(segs, blend) {
-  const j = buildChain(segs, { blend, align: $('transAlign').checked });
+  const j = buildChain(segs, { blend, align: $('transAlign').checked, anchor: $('transAnchor').value });
   const n = j.layers.length;
   const list = j.layers.map((L, k) => { const a = new Actor(L.m, (n - 1 - k) % 2 ? 'q' : 'r'); if (k < n - 1) a.noTrail = true; return a; });
   actors.main = list[n - 1];
@@ -802,6 +802,11 @@ $('btnChainPop').onclick = () => guard(async () => {
   await openChain(true);
 });
 $('btnChainClear').onclick = () => { S.chain = null; renderChain(); };
+// 基準・ブレンド・位置合わせを変えたら、開いているつないだプレビューを作り直す
+for (const id of ['transAnchor', 'transBlend', 'transAlign']) $(id).addEventListener('change', () => {
+  if (!S.joined) return;
+  guard(() => (S.cur.chainView ? openChain() : S.query?.mode === 'transition' && S.selResult >= 0 ? openTransition(S.selResult) : null));
+});
 function sameRig(A, B) {
   return A.J === B.J && A.parents.every((p, j) => p === B.parents[j]) && A.hub === B.hub;
 }
@@ -811,8 +816,9 @@ function sameRig(A, B) {
 // 骨格が違うときは、大きさを脚の長さで前の区間にそろえる。align: 位置と向きを、前の区間の端から 1 フレーム進んだところに
 // そろえる。blend: つなぎ目の段差（脚の先の中心に対する位置の差）を、つないだ後の blend 秒で少しずつ消す。
 // 同じ骨格ならすべての骨、違う骨格なら対応した末端とその枝（体の中心の骨から末端まで、遠いほど大きく）を動かす。
+// anchor: 位置を合わせる基準（planted = A のつなぎ目で接地している足、feet = 両足の中心、hub = 腰）。
 // 元のクリップは変えない（プレビューだけ）
-function buildChain(segs, { blend = 0.2, align = true } = {}) {
+function buildChain(segs, { blend = 0.2, align = true, anchor = 'planted' } = {}) {
   const fps = segs[0].m.fps;
   const sg = segs.map((s) => {
     const from = Math.max(0, Math.min(s.m.T - 1, Math.round(s.from)));
@@ -826,16 +832,17 @@ function buildChain(segs, { blend = 0.2, align = true } = {}) {
   for (const s of sg) {
     const M = s.m, J = M.J, same = prev ? sameRig(prev.M, M) : true;
     // 大きさ（最初の区間の単位）・向き・位置
-    let scale = 1, rot = 0, tx = 0, tz = 0;
+    let scale = 1, rot = 0, tx = 0, tz = 0, effs = null;
     if (prev) {
-      const A = prev.M;
+      const A = prev.M, ta = s.start - 1;
+      effs = anchorEffs(A, prev.con, ta, M, s.pairs || [], same, anchor);
       scale = prev.scale * (same ? 1 : (M.L / (M.leg_chain || M.L)) / (A.L / (A.leg_chain || A.L)));
       if (align) {
-        const ta = s.start - 1, tp = Math.max(0, ta - 1), P = prev.pos, h = A.hub;
-        const ax = P[(ta * A.J + h) * 3], az = P[(ta * A.J + h) * 3 + 2], px = P[(tp * A.J + h) * 3], pz = P[(tp * A.J + h) * 3 + 2];
+        const tp = Math.max(0, ta - 1);
+        const [ax, , az] = anchorAt(A, prev.pos, ta, effs[0]), [px, , pz] = anchorAt(A, prev.pos, tp, effs[0]);
         rot = Math.atan2(prev.fwd[ta * 2], prev.fwd[ta * 2 + 1]) - Math.atan2(M.fwd[s.from * 2], M.fwd[s.from * 2 + 1]);
-        const o = (s.from * J + M.hub) * 3, c = Math.cos(rot), sn = Math.sin(rot);
-        const bx = M.pos[o] * scale, bz = M.pos[o + 2] * scale;
+        const c = Math.cos(rot), sn = Math.sin(rot);
+        const [bx, , bz] = anchorAt(M, M.pos, s.from, effs[1]).map((v) => v * scale);
         tx = 2 * ax - px - (c * bx + sn * bz); tz = 2 * az - pz - (-sn * bx + c * bz);
       }
     }
@@ -854,7 +861,7 @@ function buildChain(segs, { blend = 0.2, align = true } = {}) {
     if (prev) {
       const nbl = Math.min(s.n, Math.round(blend * fps));
       bands.push([s.start - 1, s.start - 1 + Math.max(1, nbl)]);
-      if (nbl > 0) blendSeam(prev.M, prev.pos, M, pos, s.start, nbl, same, s.pairs || []);
+      if (nbl > 0) blendSeam(prev.M, prev.pos, M, pos, s.start, nbl, same, s.pairs || [], effs);
     }
     const cur = { M, pos, fwd, con, scale };
     layers.push({ ...s, same, motion: cur });
@@ -866,19 +873,34 @@ function buildChain(segs, { blend = 0.2, align = true } = {}) {
   for (const L of layers) L.m = { ...L.motion.M, ...common, name, pos: L.motion.pos, fwd: L.motion.fwd, contacts: L.motion.con };
   return { layers: layers.map(({ m, start, end, same }) => ({ m, start, end, same })), T, bands, seams: layers.slice(1).map((L) => L.start - 1) };
 }
+// 位置を合わせる基準の末端 [A の番号の列, B の番号の列]（null なら腰）。planted: A のフレーム ta で接地している足と、
+// それに対応する B の足（無ければ両足の中心）
+function anchorEffs(A, conA, ta, B, pairs, same, anchor) {
+  if (anchor === 'hub') return [null, null];
+  const lowA = A.effectors.map((e, k) => (e.lower ? k : -1)).filter((k) => k >= 0);
+  const lowB = B.effectors.map((e, k) => (e.lower ? k : -1)).filter((k) => k >= 0);
+  if (!lowA.length || !lowB.length) return [null, null];
+  if (anchor === 'planted') {
+    const map = new Map(pairs.length ? pairs : same ? A.effectors.map((_, k) => [k, k]) : []);
+    const pa = lowA.filter((k) => conA[ta * A.E + k] && map.has(k));
+    if (pa.length && pa.length < lowA.length) return [pa, pa.map((k) => map.get(k))];
+  }
+  return [lowA, lowB];
+}
+// 基準の位置（末端の骨の位置の平均。effs が null なら腰）
+function anchorAt(m, P, t, effs) {
+  const o = [0, 0, 0];
+  if (!effs) { for (let a = 0; a < 3; a++) o[a] = P[(t * m.J + m.hub) * 3 + a]; return o; }
+  for (const k of effs) for (let a = 0; a < 3; a++) o[a] += P[(t * m.J + m.effectors[k].joint) * 3 + a] / effs.length;
+  return o;
+}
 // つなぎ目の段差を消す: 前の区間（posA、つなぎ目は ta = na - 1）を 1 フレーム先へ延ばした姿勢と、この区間の最初の姿勢
-// （posB のフレーム na）の差を、na から nbl フレームで 1 → 0 に減らしながら posB に足す
-function blendSeam(A, posA, B, posB, na, nbl, same, pairs) {
+// （posB のフレーム na）の、基準 effs からの位置の差を、na から nbl フレームで 1 → 0 に減らしながら posB に足す
+function blendSeam(A, posA, B, posB, na, nbl, same, pairs, effs) {
   const JA = A.J, JB = B.J;
-  // 脚の先の中心（の骨の位置の平均）に対する位置
-  const feet = (m, P, J, t) => {
-    const ls = m.effectors.filter((e) => e.lower), o = [0, 0, 0];
-    if (!ls.length) { for (let a = 0; a < 3; a++) o[a] = P[(t * J + m.hub) * 3 + a]; return o; }
-    for (const e of ls) for (let a = 0; a < 3; a++) o[a] += P[(t * J + e.joint) * 3 + a] / ls.length;
-    return o;
-  };
+  // 基準（接地している足・両足の中心・腰）に対する位置で比べる
   const ta = na - 1, tp = Math.max(0, na - 2);
-  const fa = feet(A, posA, JA, ta), fp = feet(A, posA, JA, tp), fb = feet(B, posB, JB, na);
+  const fa = anchorAt(A, posA, ta, effs[0]), fp = anchorAt(A, posA, tp, effs[0]), fb = anchorAt(B, posB, na, effs[1]);
   const predA = (j, a) => 2 * (posA[(ta * JA + j) * 3 + a] - fa[a]) - (posA[(tp * JA + j) * 3 + a] - fp[a]);
   const d = new Float32Array(JB * 3), wt = new Float32Array(JB);
   if (same) {
