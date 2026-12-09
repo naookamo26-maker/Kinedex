@@ -628,7 +628,7 @@ async function openResult(i) {
   const r = S.results[i], q = S.query;
   if (!r || !q) return;
   if (q.mode === 'dupes') Object.assign(q, { clip: r.q.clip, start: r.q.start, end: r.q.end });   // 組ごとに a をクエリにする
-  if (q.mode === 'filter' || q.mode === 'collection' || q.mode === 'map') {
+  if (q.mode === 'filter' || q.mode === 'collection' || q.mode === 'map' || q.mode === 'shelf') {
     S.selResult = i;
     await openClip(r.clip, { keepResult: true, range: q.mode === 'collection' ? [r.start, r.end] : undefined });
     return;
@@ -954,7 +954,7 @@ function blendSeam(A, posA, B, posB, na, nbl, same, pairs, effs) {
 function isAncestorIn(parents, a, b) { for (let p = b; p >= 0; p = parents[p]) if (p === a) return true; return false; }
 
 // ---------------------------------------------------------------------------
-//  左: クリップ一覧
+//  左: 棚（どこを探すか）。選ぶとその中のクリップを結果に並べる
 // ---------------------------------------------------------------------------
 // インデックス（ワークスペースの一覧）のラベル → 色
 const wsEntries = () => S.state?.workspace?.entries || [];
@@ -974,12 +974,11 @@ function renderIndexChip() {
   if (bad.length) chip.title += '\n⚠ 作り直しが必要なインデックスがあります';
   chip.classList.toggle('warn', bad.length > 0);
   // 対象・絞り込みのインデックス（複数のときだけ出す）
-  for (const [id, first] of [['filterSrc', 'すべてのインデックス'], ['optSources', 'すべてのインデックス']]) {
+  for (const [id, first] of [['optSources', 'すべてのインデックス']]) {
     const sel = $(id), v = sel.value;
     sel.innerHTML = `<option value="">${first}</option>` + on.map((e) => `<option>${esc(e.label)}</option>`).join('');
     sel.value = on.some((e) => e.label === v) ? v : '';
   }
-  $('filterSrc').classList.toggle('hidden', !ws.multi);
   $('srcRow').classList.toggle('hidden', !ws.multi);
   if (!$('wsDlg').classList.contains('hidden')) renderWsDlg();
 }
@@ -987,21 +986,6 @@ async function refreshState() {
   S.state = await api('state');
   S.clipsByName = new Map(S.state.clips.map((c) => [c.name, c]));
   renderIndexChip();
-  const tagSel = $('filterTag'), skSel = $('filterSkel');
-  const tv = tagSel.value, sv = skSel.value;
-  const used = new Set();
-  S.state.clips.forEach((c) => [...c.user_tags, ...c.auto_tags].forEach((t) => used.add(t)));
-  tagSel.innerHTML = '<option value="">すべてのタグ</option><option value="__none">人のタグなし</option><option value="__sug">提案あり</option>' +
-    [...used].sort().map((t) => `<option>${esc(t)}</option>`).join('');
-  tagSel.value = tv;
-  const sigs = new Map();
-  S.state.clips.forEach((c) => { const s = sigs.get(c.signature) || { n: 0, ex: c, j: c.joints }; s.n++; sigs.set(c.signature, s); });
-  skSel.innerHTML = '<option value="">すべての骨格</option>' + [...sigs.entries()].sort((a, b) => b[1].n - a[1].n)
-    .map(([s, v]) => `<option value="${esc(s)}">骨 ${v.j}・${v.n} 本（${esc(v.ex.name.split('/').pop())}）</option>`).join('');
-  skSel.value = sv;
-  const oneSkel = sigs.size <= 1 && !skSel.value;
-  skSel.classList.toggle('hidden', oneSkel);
-  $('btnSkels').classList.toggle('hidden', oneSkel);
   const opts = new Set([...S.state.tag_names]);
   S.state.tag_presets.forEach((g) => g.tags.forEach((t) => opts.add(t.tag)));
   $('tagOptions').innerHTML = [...opts].sort().map((t) => `<option value="${esc(t)}">`).join('');
@@ -1013,42 +997,98 @@ async function refreshState() {
   MP.data = null;                 // 開き直し・作成のあとは点を取り直す（軸は保存したものを使う）
   if (MP.open) await loadMap();
 }
+const SHELF = { kind: 'all', value: '' };          // 選んでいる棚
+function shelfHas(c, kind = SHELF.kind, value = SHELF.value) {
+  if (kind === 'src') return c.source === value;
+  if (kind === 'skel') return c.signature === value;
+  if (kind === 'tag') return value === '__none' ? !c.user_tags.length : value === '__sug' ? c.suggested > 0 : c.user_tags.includes(value) || c.auto_tags.includes(value);
+  return true;
+}
+function shelfLabel(kind = SHELF.kind, value = SHELF.value) {
+  if (kind === 'src') return `インデックス ${value}`;
+  if (kind === 'skel') { const g = skeletonGroups().find((x) => x.sig === value); return g ? `${bodyType(g)}・骨 ${g.joints}` : '骨格'; }
+  if (kind === 'tag') return value === '__none' ? '人のタグなし' : value === '__sug' ? '提案あり' : `タグ ${value}`;
+  return 'すべてのクリップ';
+}
+const SHELF_ICON = { all: 'list', src: 'stack', skel: 'doll', tag: 'tag', col: 'star' };
+// 棚と名前の絞り込みに入るクリップ（分布マップの薄さ・重複の対象にも使う）
+function shelfClips() {
+  const words = $('filterText').value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  return (S.state?.clips || []).filter((c) => shelfHas(c) && (!words.length || words.every((w) => c.name.toLowerCase().includes(w))));
+}
 function renderClipList() {
   if (!S.state) return;
-  const ft = $('filterText').value.trim().toLowerCase();
-  const tag = $('filterTag').value, sk = $('filterSkel').value, src = isMulti() ? $('filterSrc').value : '';
-  const words = ft.split(/\s+/).filter(Boolean);
-  const list = S.state.clips.filter((c) => {
-    if (words.length && !words.every((w) => c.name.toLowerCase().includes(w))) return false;
-    if (sk && c.signature !== sk) return false;
-    if (src && c.source !== src) return false;
-    if (tag === '__none') return !c.user_tags.length;
-    if (tag === '__sug') return c.suggested > 0;
-    if (tag && !c.user_tags.includes(tag) && !c.auto_tags.includes(tag)) return false;
-    return true;
-  });
-  S.visibleClips = list;
-  $('clipCount').textContent = `${list.length} / ${S.state.clips.length} 本`;
-  const qn = S.query?.clip;
-  const LIMIT = 3000;
-  $('clipList').innerHTML = list.slice(0, LIMIT).map((c) => {
-    const all = [
-      ...(c.external ? ['<span class="chip ext">外部</span>'] : []),
-      ...c.user_tags.map((t) => `<span class="chip user">${esc(t)}</span>`),
-      ...(c.suggested ? [`<span class="chip sug">提案 ${c.suggested}</span>`] : []),
-      ...c.auto_tags.map((t) => `<span class="chip auto">${esc(t)}</span>`),
-    ];
-    const chips = all.slice(0, 3).join('') + (all.length > 3 ? `<span class="chip more">+${all.length - 3}</span>` : '');
-    return `<li data-name="${esc(c.name)}" class="${S.cur?.name === c.name ? 'sel' : ''} ${qn === c.name ? 'query' : ''}" title="${esc(c.file || '')}">
-      <div class="name">${srcChip(c.source)} ${esc(shortName(c))}</div>
-      <div class="meta"><span class="dot" style="background:${sigColor(c.signature)}" title="骨格 ${esc(c.signature)}"></span>${c.duration.toFixed(1)}s ${chips}</div></li>`;
-  }).join('') + (list.length > LIMIT ? `<li class="muted">ほか ${list.length - LIMIT} 本（絞り込んでください）</li>` : '');
+  const clips = S.state.clips;
+  S.visibleClips = SHELF.kind === 'col' ? clips : shelfClips();
+  const nameOn = !!$('filterText').value.trim();
+  $('clipCount').textContent = SHELF.kind === 'col' ? `全 ${clips.length} 本` : `${shelfLabel()} ・ ${S.visibleClips.length}${nameOn || SHELF.kind !== 'all' ? ` / ${clips.length}` : ''} 本`;
+  const row = (kind, value, label, n, extra = '') => `<li data-kind="${kind}" data-value="${esc(value)}" class="${SHELF.kind === kind && SHELF.value === value ? 'sel' : ''}" title="${esc(label)}">
+    ${extra}<span class="nm">${esc(label)}</span><span class="n">${n}</span></li>`;
+  const count = (kind, value) => clips.reduce((a, c) => a + (shelfHas(c, kind, value) ? 1 : 0), 0);
+  $('shelfTop').innerHTML = row('all', '', 'すべてのクリップ', clips.length, icon('list'));
+  // インデックス（複数のときだけ）
+  const ents = wsEntries().filter((e) => e.enabled !== false && e.label);
+  $('shelf-src').classList.toggle('hidden', !isMulti());
+  $('shelf-src').querySelector('ul').innerHTML = isMulti() ? ents.map((e) => row('src', e.label, e.label, count('src', e.label), srcChip(e.label).replace(/>[^<]*</, '><'))).join('') : '';
+  // 骨格（1 種類だけなら出さない）
+  const G = skeletonGroups();
+  $('shelf-skel').classList.toggle('hidden', G.length <= 1);
+  $('shelf-skel').querySelector('ul').innerHTML = G.map((g) => row('skel', g.sig, `${bodyType(g)}・骨 ${g.joints}`, g.clips.length,
+    `<span class="dot" style="background:${sigColor(g.sig)}" title="${esc(g.rep.name)}"></span>`)).join('');
+  // タグ（人のタグが先、自動のタグが後）
+  const user = new Map(), auto = new Map();
+  let none = 0, sug = 0;
+  for (const c of clips) {
+    c.user_tags.forEach((t) => user.set(t, (user.get(t) || 0) + 1));
+    c.auto_tags.forEach((t) => { if (!c.user_tags.includes(t)) auto.set(t, (auto.get(t) || 0) + 1); });
+    if (!c.user_tags.length) none++;
+    if (c.suggested > 0) sug++;
+  }
+  const tagRows = [...new Set([...user.keys(), ...auto.keys()])]
+    .sort((a, b) => (user.has(b) - user.has(a)) || a.localeCompare(b))
+    .map((t) => row('tag', t, t, count('tag', t), `<span class="swatch" style="background:var(--${user.has(t) ? 'user' : 'auto'})"></span>`));
+  $('shelf-tag').querySelector('ul').innerHTML = tagRows.join('') +
+    (sug ? row('tag', '__sug', '提案あり', sug, '<span class="swatch" style="background:var(--sug)"></span>') : '') +
+    (clips.length ? row('tag', '__none', '人のタグなし', none, '<span class="swatch"></span>') : '');
+  $('shelf-tag').classList.toggle('hidden', !clips.length);
+  renderShelfCols();
+  document.querySelectorAll('#shelves [data-fold]').forEach((el) => el.classList.toggle('folded', !!LY.folded[el.id]));
 }
-$('clipList').addEventListener('click', (e) => {
-  const li = e.target.closest('li[data-name]');
-  if (li) guard(() => openClip(li.dataset.name));
+function renderShelfCols() {
+  $('shelf-col').querySelector('ul').innerHTML = CL.list.map((c) => `<li data-kind="col" data-value="${esc(c.name)}" class="${SHELF.kind === 'col' && SHELF.value === c.name ? 'sel' : ''}" title="${esc(c.name)}">
+    ${icon('star')}<span class="nm">${esc(c.name)}</span><span class="n">${c.items.length}</span></li>`).join('') ||
+    '<li class="empty">結果の ☆ か B キーで加えます</li>';
+}
+// 棚を選ぶ: その中のクリップを結果に並べる（箱は区間ごと）
+const SHELF_SHOW = 1000;                 // 結果に並べる数の上限（多いときは名前で絞る）
+function showShelf() {
+  if (!S.state) return;
+  if (SHELF.kind === 'col') {
+    const c = CL.list.find((x) => x.name === SHELF.value); if (!c) return;
+    CL.sel = c.name; renderCollections();
+    S.query = { mode: 'collection', desc: c.name }; S.results = c.items.map((x) => ({ ...x }));
+  } else {
+    const list = shelfClips(), name = $('filterText').value.trim();
+    S.query = { mode: 'shelf', desc: shelfLabel() + (name ? ` ・ 「${name}」` : ''), total: list.length, icon: SHELF_ICON[SHELF.kind] };
+    S.results = list.slice(0, SHELF_SHOW).map((c) => ({ clip: c.name, source: c.source, local: c.local, file: c.file, start: c.start ?? 0, end: c.end ?? 0, start_sec: 0, end_sec: c.duration, score: null, same_skeleton: true, tags: c.user_tags }));
+  }
+  S.selResult = -1;
+  renderClipList(); renderResults(); renderTiles(); drawMap(); showTab('results');
+}
+function setShelf(kind, value = '') {
+  Object.assign(SHELF, { kind, value });
+  showShelf();
+}
+$('shelves').addEventListener('click', (e) => {
+  const li = e.target.closest('.shelf-list li[data-kind]'); if (!li) return;
+  setShelf(li.dataset.kind, li.dataset.value);
 });
-['filterText', 'filterTag', 'filterSkel', 'filterSrc'].forEach((id) => $(id).addEventListener('input', () => { renderClipList(); drawMap(); }));
+let nameTimer = 0;
+$('filterText').addEventListener('input', () => {
+  clearTimeout(nameTimer);
+  nameTimer = setTimeout(() => { if (SHELF.kind === 'col') Object.assign(SHELF, { kind: 'all', value: '' }); showShelf(); }, 200);
+});
+$('filterText').addEventListener('keydown', (e) => { if (e.key === 'Escape' && $('filterText').value) { $('filterText').value = ''; showShelf(); } });
 
 // ---------------------------------------------------------------------------
 //  右: 検索
@@ -1218,7 +1258,7 @@ function searchFromResult(i) {
 }
 
 // ---------------------------------------------------------------------------
-//  重複・ほぼ同じ動きのクリップ（左の一覧で絞り込んでいれば、その中から探す）
+//  重複・ほぼ同じ動きのクリップ（棚と名前で絞っていれば、その中から探す）
 // ---------------------------------------------------------------------------
 $('btnDupes').onclick = () => guard(async () => {
   const vis = (S.visibleClips || []).filter((c) => !c.external);
@@ -1320,6 +1360,7 @@ function renderCollections() {
     `<li class="muted small">結果の ${icon('star')} か［今の範囲を足す］で加えます</li>`;
   $('colCount').textContent = items.length || '';
   $('btnColDel').disabled = $('btnColRename').disabled = CL.sel === 'お気に入り';
+  renderShelfCols();
 }
 async function addToCollection(clip, start, end) {
   await loadCollections(await api('collections/add', { name: CL.sel, clip, start, end }));
@@ -1418,6 +1459,19 @@ function renderResults() {
   $('resultCount').textContent = S.results.length || '';
   const q = S.query;
   if (!q) return;
+  if (q.mode === 'shelf') {
+    $('resultHead').innerHTML = `${icon(q.icon || 'list')} ${esc(q.desc)} ・ ${q.total} 本` + (q.total > S.results.length ? `<span class="muted small">（先頭の ${S.results.length} 本。名前で絞ってください）</span>` : '');
+    $('resultHead').title = '左の棚の中のクリップです。名前の欄で絞れます。クリックで開きます';
+    $('resultList').innerHTML = S.results.map((r, i) => {
+      const c = S.clipsByName.get(r.clip) || { user_tags: [], auto_tags: [] };
+      const chips = [...(c.external ? ['<span class="chip ext">外部</span>'] : []), ...c.user_tags.map((t) => `<span class="chip user">${esc(t)}</span>`),
+        ...(c.suggested ? [`<span class="chip sug">提案 ${c.suggested}</span>`] : []), ...c.auto_tags.map((t) => `<span class="chip auto">${esc(t)}</span>`)];
+      return `<li data-i="${i}" class="${i === S.selResult ? 'sel' : ''}">
+      <div class="top"><span class="dot" style="background:${sigColor(c.signature)}"></span>${srcChip(r.source)}<span class="name" title="${esc(r.file || '')}">${esc(shortName(r))}</span><span class="rowacts">${resultActs()}</span></div>
+      <div class="sub"><span>${(r.end_sec - r.start_sec).toFixed(1)}s</span>${chips.slice(0, 4).join('')}${chips.length > 4 ? `<span class="chip more">+${chips.length - 4}</span>` : ''}</div></li>`;
+    }).join('') || '<li class="muted">この棚にクリップはありません</li>';
+    return;
+  }
   if (q.mode === 'filter' || q.mode === 'collection' || q.mode === 'map') {
     const col = q.mode !== 'filter';
     $('resultHead').innerHTML = col ? `${icon(q.mode === 'map' ? 'scatter' : 'star')} ${esc(q.desc)} ・ ${S.results.length} 件` : `${icon('filter')} ${esc(q.desc)} ・ ${S.results.length} / ${q.total} 本`;
@@ -1620,7 +1674,7 @@ function showSkels(on) {
   $('btnSkels').classList.toggle('active', on);
   skelState.list = []; skelState.hover = null;
   if (!on) return;
-  const G = skeletonGroups(), cur = $('filterSkel').value;
+  const G = skeletonGroups(), cur = SHELF.kind === 'skel' ? SHELF.value : '';
   $('skels').innerHTML = G.map((g, i) => `<div class="tile ${g.sig === cur ? 'sel' : ''}" data-i="${i}" title="例: ${esc(g.rep.name)}">
     <canvas></canvas><div class="cap"><div class="top"><span class="dot" style="background:${sigColor(g.sig)}"></span><span class="name">${bodyType(g)}・骨 ${g.joints}</span></div>
     <div class="sub"><span>${g.clips.length} 本</span><span>${fmtDur(g.dur)}</span><span title="末端（手先・足先・頭・尾の先など）の数">末端 ${g.eff}</span></div>
@@ -1645,8 +1699,8 @@ $('skels').addEventListener('mouseleave', () => { if (skelState.hover) drawTile(
 $('skels').addEventListener('click', (e) => {
   const el = e.target.closest('.tile'); if (!el) return;
   const g = skelState.list[+el.dataset.i].g;
-  $('filterSkel').value = $('filterSkel').value === g.sig ? '' : g.sig;
-  renderClipList(); showSkels(false);
+  showSkels(false);
+  if (SHELF.kind === 'skel' && SHELF.value === g.sig) setShelf('all'); else setShelf('skel', g.sig);
 });
 window.addEventListener('resize', () => tileState.list.forEach((tl) => tl && drawTile(tl)));
 
@@ -1766,7 +1820,7 @@ function drawMap() {
     : l.color ? `<div class="lg"><span class="dot" style="background:${l.color}"></span><span class="ellipsis">${esc(l.label)}</span>${l.n != null ? `<span class="n">${l.n}</span>` : ''}</div>`
       : `<div class="muted">${esc(l.label)}</div>`).join('') +
     (inRes.size ? `<div class="lg"><span class="dot" style="background:none;border:1.5px solid ${pal.r}"></span><span>今の結果</span></div>` : '') +
-    (filtered ? `<div class="lg"><span class="dot" style="background:${pal.dim}"></span><span>左の絞り込みの外</span></div>` : '');
+    (filtered ? `<div class="lg"><span class="dot" style="background:${pal.dim}"></span><span>棚・名前の絞り込みの外</span></div>` : '');
 }
 function mapPick(mx, my) {
   let best = -1, bd = 10 * 10;
