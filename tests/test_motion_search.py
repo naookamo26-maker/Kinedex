@@ -627,6 +627,18 @@ def test_body_type(idx, root):
     for nm, ex in [("指", fingers), ("顔", face), ("髪（名前なし）", hair), ("スカート", skirt), ("すべて", fingers + face + hair + skirt)]:
         t, r = _spec_type(list(qy._BIPED) + qy._mirror_side(ex))
         check(t == bt.HUMAN, "人型に%sの骨を足しても人型（%s）" % (nm, r["reason"]))
+    # 首・肩（鎖骨）・つま先・頭の先の骨が無くても人型のまま（親は残った一番近い骨につなぎ直す）
+    for nm, drop in [("首", ("Neck",)), ("肩", ("LeftShoulder", "RightShoulder")), ("つま先", ("LeftToe", "RightToe")),
+                     ("首・肩・つま先・頭の先", ("Neck", "LeftShoulder", "RightShoulder", "LeftToe", "RightToe", "HeadTop"))]:
+        spec = []
+        for n, par, pos in qy._BIPED:
+            if n in drop:
+                continue
+            while par in drop:
+                par = next(q for m, q, _ in qy._BIPED if m == par)
+            spec.append((n, par, pos))
+        t, r = _spec_type(spec)
+        check(t == bt.HUMAN, "人型から%sの骨を外しても人型（%s）" % (nm, r["reason"]))
     tail = [("Tail1", "Hips", (0, 0.9, -0.15)), ("Tail2", "Tail1", (0, 0.7, -0.35)), ("Tail3", "Tail2", (0, 0.5, -0.5))]
     wings = [("LeftWing1", "Chest", (0.08, 1.4, -0.1)), ("LeftWing2", "LeftWing1", (0.4, 1.6, -0.2)),
              ("LeftWing3", "LeftWing2", (0.8, 1.7, -0.25))]
