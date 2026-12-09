@@ -393,3 +393,33 @@ def edit_skeleton(sk, drop=(), add=None, in_place=False):
     out = dict(sk)
     out.update(names=names, parent_of=par, P=P)
     return out
+
+
+def bird_motion(kind, dur=3.0, fps=30.0, freq=3.0):
+    """鳥（翼2本・頭・尾・たたんだ脚2本）。kind: fly（左右そろって羽ばたく）/ glide（翼を広げたまま）"""
+    T = int(dur * fps) + 1
+    names = ["body", "neck", "head", "tail", "tail_end", "l_thigh", "l_foot", "r_thigh", "r_foot"]
+    parent = {"body": None, "neck": "body", "head": "neck", "tail": "body", "tail_end": "tail",
+              "l_thigh": "body", "l_foot": "l_thigh", "r_thigh": "body", "r_foot": "r_thigh"}
+    for sd in ("l", "r"):
+        for i, n in enumerate(("wing1", "wing2", "wing3")):
+            names.append("%s_%s" % (sd, n))
+            parent["%s_%s" % (sd, n)] = "body" if i == 0 else "%s_wing%d" % (sd, i)
+    P = np.zeros((T, len(names), 3))
+    ix = {n: i for i, n in enumerate(names)}
+    for t in range(T):
+        tt = t / fps
+        b = np.array([0.0, 100.0, 30.0 * tt])                     # 前へ飛ぶ
+        P[t, ix["body"]] = b
+        P[t, ix["neck"]] = b + [0, 5, 10]
+        P[t, ix["head"]] = b + [0, 8, 16]
+        P[t, ix["tail"]] = b + [0, 0, -10]
+        P[t, ix["tail_end"]] = b + [0, -1, -18]
+        for sd, sg in (("l", 1.0), ("r", -1.0)):
+            P[t, ix["%s_thigh" % sd]] = b + [3 * sg, -4, -2]
+            P[t, ix["%s_foot" % sd]] = b + [3 * sg, -8, -6]
+            a = (0.9 * math.sin(2 * math.pi * freq * tt)) if kind == "fly" else 0.1
+            for i in range(3):
+                r = 8.0 * (i + 1)
+                P[t, ix["%s_wing%d" % (sd, i + 1)]] = b + [sg * r * math.cos(a), r * math.sin(a), 0]
+    return {"names": names, "parent_of": parent, "P": P, "fps": fps}

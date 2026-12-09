@@ -123,6 +123,20 @@ def test_real_world(root):
           % (c.meta["L"], ref.meta["L"]))
 
 
+def test_flight():
+    print("[羽ばたき]")
+    def clip(sk, name):
+        return ms.extract_clip(dict(sk, src_frames=np.arange(len(sk["P"])), src_fps=sk["fps"],
+                                    up=np.array([0, 1.0, 0]), front=np.array([0, 0, 1.0])), name)
+    fly, glide = clip(synth.bird_motion("fly"), "fly"), clip(synth.bird_motion("glide"), "glide")
+    walk = clip(synth.biped_motion("walk", synth.BIPED_A), "walk")
+    f = {k: c.F[:, 20:22].mean(axis=0) for k, c in (("fly", fly), ("glide", glide), ("walk", walk))}
+    print("   上下の速さ・左右そろった上下: " + ", ".join("%s %.2f %.2f" % (k, v[0], v[1]) for k, v in f.items()))
+    check(f["fly"][0] > 3 * max(f["glide"][0], f["walk"][0]), "羽ばたきは上の末端の上下が速い")
+    check(f["fly"][1] > 3 * max(f["glide"][1], f["walk"][1]), "羽ばたきは左右がそろって上下する")
+    check(np.allclose(ms.mirror_features(fly.F)[:, 20:22], fly.F[:, 20:22]), "羽ばたきの次元は左右反転で変わらない")
+
+
 def top_names(res, n):
     return [r["clip"] for r in res[:n]]
 
@@ -135,7 +149,9 @@ def test_search(idx):
         print("   " + ms._fmt(r, i))
     # 脚の長さでそろえた物差しでは、人型B の同じ速さの歩きは、人型A の速い歩きより近い
     check(top_names(res, 1)[0] in ("heroA/walk.fbx", "heroB/walk.fbx"), "歩き（同じクリップの別の区間か人型B）が1位")
-    check(set(top_names(res, 3)) == {"heroA/walk.fbx", "heroB/walk.fbx"}, "上位3つが人型A・B の歩き（速い歩きより上）")
+    names = top_names(res, 10)
+    k = names.index("heroA/walk_fast.fbx") if "heroA/walk_fast.fbx" in names else len(names)
+    check(set(names[:k]) == {"heroA/walk.fbx", "heroB/walk.fbx"}, "人型A・B の歩きが、速い歩きより上（%s）" % names[:k + 1])
     res_o = ms.search_similar(idx, q, top=10, same_skeleton=False)
     for i, r in enumerate(res_o[:5]):
         print("   " + ms._fmt(r, i))
@@ -224,6 +240,7 @@ def main():
         test_reader(root)
         test_body()
         test_real_world(root)
+        test_flight()
         data = make_data(root)
         print("[インデックス作成]")
         idx = ms.build_index(data, os.path.join(root, "index"))
