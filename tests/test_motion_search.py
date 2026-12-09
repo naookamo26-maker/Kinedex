@@ -1,0 +1,205 @@
+# -*- coding: utf-8 -*-
+"""motion_search / fbx_reader のテスト（Maya 不要）。 python tests/test_motion_search.py"""
+import os
+import shutil
+import sys
+import tempfile
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "kinedex"))
+sys.path.insert(0, HERE)
+import fbx_reader  # noqa: E402
+import motion_search as ms  # noqa: E402
+import synth  # noqa: E402
+
+FAILS = []
+
+
+def check(cond, msg):
+    print(("  OK   " if cond else "  NG   ") + msg)
+    if not cond:
+        FAILS.append(msg)
+
+
+def make_data(root):
+    d = os.path.join(root, "anims")
+    for sub in ("heroA", "heroB", "quad", "misc"):
+        os.makedirs(os.path.join(d, sub), exist_ok=True)
+    for k in ("idle", "walk", "walk_fast", "run", "jump", "wave", "punch", "turn"):
+        synth.write_ascii_fbx(os.path.join(d, "heroA", k + ".fbx"), synth.biped_motion(k, synth.BIPED_A))
+    synth.write_ascii_fbx(os.path.join(d, "heroA", "wave_left.fbx"),
+                          synth.biped_motion("wave", synth.BIPED_A, hand="Left"))
+    for k in ("idle", "walk", "run", "jump", "wave", "punch"):
+        synth.write_ascii_fbx(os.path.join(d, "heroB", k + ".fbx"),
+                              synth.biped_motion(k, synth.BIPED_B, yaw0=0.7, offset=(300, 0, -200)))
+    for k in ("idle", "walk", "run", "jump"):
+        synth.write_ascii_fbx(os.path.join(d, "quad", k + ".fbx"), synth.quad_motion(k))
+    synth.write_ascii_fbx(os.path.join(d, "misc", "snake.fbx"), synth.snake_motion())
+    return d
+
+
+def test_reader(root):
+    print("[FBX の読み込み]")
+    sk = synth.biped_motion("walk", synth.BIPED_B)
+    p = os.path.join(root, "rt.fbx")
+    synth.write_ascii_fbx(p, sk)
+    sc = fbx_reader.load_fbx(p)
+    out = fbx_reader.sample_skeleton(sc, 0, fps=24.0)
+    order = [sk["names"].index(n) for n in out["names"]]
+    err = np.abs(out["P"] - sk["P"][:, order]).max()
+    check(err < 1e-3, "ASCII FBX の位置が元と一致（最大誤差 %.2e）" % err)
+    out30 = fbx_reader.sample_skeleton(sc, 0, fps=30.0)
+    check(abs(len(out30["P"]) - (4.0 * 30 + 1)) <= 1, "24fps のファイルを 30fps でサンプリング（%d フレーム）" % len(out30["P"]))
+    # 回転・PreRotation の計算（手計算と比較）
+    m = {"props": {"Lcl Translation": [1.0, 2.0, 3.0], "Lcl Rotation": [0.0, 90.0, 0.0],
+                   "PreRotation": [90.0, 0.0, 0.0], "RotationActive": [1]}}
+    M, _ = fbx_reader.local_matrices(m, None, np.array([0.0]))
+    v = M[0] @ np.array([1.0, 0, 0, 1])
+    # Rpre(X90) * R(Y90) * x = Rx90 * (0,0,-1) = (0, 1, 0)  → + T
+    check(np.allclose(v[:3], [1.0, 3.0, 3.0], atol=1e-9), "PreRotation と回転の掛ける順（%s）" % np.round(v[:3], 6))
+    m["props"]["RotationActive"] = [0]
+    M, _ = fbx_reader.local_matrices(m, None, np.array([0.0]))
+    v = M[0] @ np.array([1.0, 0, 0, 1])
+    check(np.allclose(v[:3], [1.0, 2.0, 2.0], atol=1e-9), "RotationActive=0 なら PreRotation を使わない")
+    c = fbx_reader.Curve([0.0, 1.0], [0.0, 10.0], flags=[0x02, 0x02])
+    check(np.allclose(c.evaluate([0.5, 1.0]), [0.0, 10.0]), "定数補間")
+
+
+def test_body():
+    print("[骨格の自動解析]")
+    q = synth.quad_motion("walk")
+    clip = ms.extract_clip(dict(q, src_frames=np.arange(len(q["P"])), src_fps=30.0, up=np.array([0, 1.0, 0]),
+                                front=np.array([0, 0, 1.0])), "quad")
+    b = clip.body
+    print("   " + b.describe().replace("\n", "\n   "))
+    check(len(b.effectors) == 6, "四足の末端 = 足4 + 頭 + 尾（%d 個）" % len(b.effectors))
+    check(len(b.pairs) == 2, "名前が無くても左右の組を2つ見つける（%d 組）" % len(b.pairs))
+    check(sum(clip.meta["lower"]) == 4, "脚（下の末端）が4本（%d 本）" % sum(clip.meta["lower"]))
+    fwd = b.forward_series(clip.body and q["P"][:, [q["names"].index(k) for k in b.keys]])
+    check(np.mean(fwd[:, 2]) > 0.95, "正面 = +Z（平均 %.2f）" % np.mean(fwd[:, 2]))
+    sn = synth.snake_motion()
+    c2 = ms.extract_clip(dict(sn, src_frames=np.arange(len(sn["P"])), src_fps=30.0, up=np.array([0, 1.0, 0]),
+                              front=np.array([0, 0, 1.0])), "snake")
+    check(len(c2.body.effectors) >= 1 and np.isfinite(c2.F).all(), "脚の無い骨格（ヘビ）でも特徴量を作れる")
+
+
+def top_names(res, n):
+    return [r["clip"] for r in res[:n]]
+
+
+def test_search(idx):
+    print("[似た動きの検索]")
+    q = idx.get("heroA/walk.fbx").slice_frames(15, 75)
+    res = ms.search_similar(idx, q, top=10)
+    for i, r in enumerate(res[:6]):
+        print("   " + ms._fmt(r, i))
+    check(top_names(res, 1)[0].startswith("heroA/walk"), "同じクリップの別の区間か、速い歩きが1位")
+    res_o = ms.search_similar(idx, q, top=10, same_skeleton=False)
+    for i, r in enumerate(res_o[:5]):
+        print("   " + ms._fmt(r, i))
+    check(top_names(res_o, 1)[0] == "heroB/walk.fbx", "別の骨格では、人型B の歩きが1位")
+    res_q = ms.search_similar(idx, q, top=10, include=["quad/*"], per_clip=1)
+    check(top_names(res_q, 1)[0] == "quad/walk.fbx", "四足だけで探すと「歩き」が1位（%s）" % top_names(res_q, 3))
+
+    q = idx.get("heroA/run.fbx").slice_frames(10, 70)
+    res_o = ms.search_similar(idx, q, top=20, same_skeleton=False)
+    check(top_names(res_o, 1)[0] == "heroB/run.fbx", "走りのクエリ → 人型B の走りが1位（%s）" % top_names(res_o, 1)[0])
+    res_q = ms.search_similar(idx, q, top=10, include=["quad/*"], per_clip=1)
+    check(top_names(res_q, 1)[0] == "quad/run.fbx", "走りのクエリ → 四足だけなら走りが1位（%s）" % top_names(res_q, 3))
+
+    q = idx.get("heroA/wave.fbx").slice_frames(20, 70)
+    res = ms.search_similar(idx, q, top=10)
+    for i, r in enumerate(res[:5]):
+        print("   " + ms._fmt(r, i))
+    hit = next((r for r in res if r["clip"] == "heroA/wave_left.fbx"), None)
+    check(hit is not None and hit["mirrored"], "右手を振るクエリ → 左手を振るクリップが「左右反転」で見つかる")
+    res_o = ms.search_similar(idx, q, top=10, same_skeleton=False)
+    check(top_names(res_o, 1)[0] == "heroB/wave.fbx", "手を振る → 人型B の手を振るが1位（%s）" % top_names(res_o, 1)[0])
+
+    q = idx.get("heroA/punch.fbx").slice_frames(0, 45)
+    res_o = ms.search_similar(idx, q, top=10, same_skeleton=False)
+    check(top_names(res_o, 1)[0] == "heroB/punch.fbx", "パンチ → 人型B のパンチが1位（%s）" % top_names(res_o, 1)[0])
+
+
+def test_poses(idx):
+    print("[複数ポーズの検索]")
+    qc = idx.get("heroA/jump.fbx")
+    poses = ms.poses_from_clip(qc, [9, 20, 33])             # しゃがむ → 空中 → 着地
+    res = ms.search_poses(idx, poses, max_gap=1.0, top=10, same_skeleton=False)
+    for i, r in enumerate(res[:5]):
+        print("   " + ms._fmt(r, i))
+    check(top_names(res, 1)[0] == "heroB/jump.fbx", "しゃがむ→空中→着地 で人型B のジャンプが1位")
+    res_q = ms.search_poses(idx, poses, max_gap=1.0, top=10, include=["quad/*"])
+    check(top_names(res_q, 1)[0] == "quad/jump.fbx", "四足だけならジャンプが1位（%s）" % top_names(res_q, 3))
+    r = res[0]
+    pf = r["pose_frames"]
+    check(pf[0] < pf[1] < pf[2], "見つかったポーズのフレームが順番どおり（%s）" % pf)
+    res2 = ms.search_poses(idx, poses, min_gap=0.0, max_gap=0.1, top=5, same_skeleton=False)
+    check(not res2 or res2[0]["score"] > res[0]["score"], "間隔の制約を厳しくすると一致度が下がる")
+
+
+def test_tags(idx):
+    print("[タグ付け]")
+    expect = {"heroA/idle.fbx": "静止", "heroA/walk.fbx": "歩き", "heroA/run.fbx": "走り",
+              "heroA/jump.fbx": "ジャンプ", "heroA/turn.fbx": "旋回", "heroB/walk.fbx": "歩き",
+              "heroB/run.fbx": "走り", "quad/walk.fbx": "歩き", "quad/run.fbx": "走り", "quad/jump.fbx": "ジャンプ",
+              "quad/idle.fbx": "静止", "heroA/punch.fbx": "上半身の動作"}
+    for name, tag in expect.items():
+        c = idx.get(name)
+        tags = ms.auto_tags(c)
+        cover = sum(t["end"] - t["start"] for t in tags if t["tag"] == tag) / max(c.src_frames[-1] - c.src_frames[0], 1)
+        need = 0.3 if tag == "ジャンプ" else (0.15 if tag == "上半身の動作" else 0.4)
+        check(cover > need, "%s → 「%s」（クリップの %.0f%%）  他: %s" % (name, tag, 100 * cover,
+              ", ".join(sorted({t["tag"] for t in tags} - {tag}))))
+    wrong = [t["tag"] for t in ms.auto_tags(idx.get("heroA/walk.fbx")) if t["tag"] in ("走り", "ジャンプ")]
+    check(not wrong, "歩きに「走り」「ジャンプ」が付かない")
+    ms.tag_index_auto(idx)
+    store = ms.TagStore(idx.dir)
+    store.data["user"] = {}
+    store.add("heroA/wave.fbx", 0, 120, "手を振る")
+    for st in (6, 36, 66, 96):                       # パンチの瞬間だけ
+        store.add("heroA/punch.fbx", st, st + 8, "パンチ")
+    store.add("heroA/walk.fbx", 0, 120, "歩く")
+    store.save()
+    store = ms.suggest_tags(idx)
+    sug = store.data["suggested"]
+    for c, lst in sorted(sug.items()):
+        print("   提案: %s  %s" % (c, ", ".join("%s(%.0f〜%.0f, %.2f)" % (t["tag"], t["start"], t["end"], t["confidence"])
+                                             for t in lst)))
+    check(any(t["tag"] == "手を振る" for t in sug.get("heroB/wave.fbx", [])), "「手を振る」が人型B の手を振るに提案される")
+    check(any(t["tag"] == "手を振る" for t in sug.get("heroA/wave_left.fbx", [])), "「手を振る」が左手版にも提案される")
+    check(any(t["tag"] == "パンチ" for t in sug.get("heroB/punch.fbx", [])), "「パンチ」が人型B のパンチに提案される")
+    bad = [(c, t["tag"]) for c, lst in sug.items() for t in lst
+           if (t["tag"] == "手を振る" and "wave" not in c) or (t["tag"] == "パンチ" and "punch" not in c)]
+    check(not bad, "的外れな提案が無い（%s）" % bad)
+    store.accept("heroB/wave.fbx", "手を振る")
+    check(any(t["tag"] == "手を振る" for t in store.data["user"].get("heroB/wave.fbx", [])), "提案を採用できる")
+
+
+def main():
+    root = tempfile.mkdtemp(prefix="ms_test_")
+    try:
+        test_reader(root)
+        test_body()
+        data = make_data(root)
+        print("[インデックス作成]")
+        idx = ms.build_index(data, os.path.join(root, "index"))
+        print("   " + idx.summary().replace("\n", "\n   "))
+        check(len(idx.clips) == 20, "20 本のクリップ（%d）" % len(idx.clips))
+        idx2 = ms.build_index(data, os.path.join(root, "index"))
+        check(len(idx2.clips) == 20, "2回目は変更なしで飛ばす")
+        idx = ms.MotionIndex(os.path.join(root, "index"))
+        test_search(idx)
+        test_poses(idx)
+        test_tags(idx)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    print()
+    print("失敗 %d 件" % len(FAILS) if FAILS else "すべて OK")
+    return 1 if FAILS else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

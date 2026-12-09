@@ -1,0 +1,188 @@
+# -*- coding: utf-8 -*-
+"""ビューア（kinedex/viewer/server.py）の API のテスト。合成モーションでインデックスを作って、HTTP で呼ぶ。
+    python -m unittest tests.test_viewer"""
+import base64
+import http.client
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+sys.path.insert(0, HERE)
+from kinedex import motion_search as ms  # noqa: E402
+from kinedex.viewer import server  # noqa: E402
+import synth  # noqa: E402
+
+
+def make_data(root):
+    d = os.path.join(root, "anims")
+    for sub in ("heroA", "heroB", "quad"):
+        os.makedirs(os.path.join(d, sub), exist_ok=True)
+    for k in ("idle", "walk", "run", "jump", "punch"):
+        synth.write_ascii_fbx(os.path.join(d, "heroA", k + ".fbx"), synth.biped_motion(k, synth.BIPED_A))
+    for k in ("walk", "punch"):
+        synth.write_ascii_fbx(os.path.join(d, "heroB", k + ".fbx"),
+                              synth.biped_motion(k, synth.BIPED_B, yaw0=0.7, offset=(300, 0, -200)))
+    synth.write_ascii_fbx(os.path.join(d, "quad", "walk.fbx"), synth.quad_motion("walk"))
+    return d
+
+
+class ViewerApiTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="kinedex_viewer_")
+        server.SETTINGS_PATH = os.path.join(cls.tmp, "settings.json")
+        cls.anims = make_data(cls.tmp)
+        cls.index = os.path.join(cls.tmp, "index")
+        ms.build_index(cls.anims, cls.index)
+        cls.httpd = server.make_server(cls.index, 0)
+        cls.port = cls.httpd.server_address[1]
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def call(self, route, body=None, host="127.0.0.1"):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
+        hdr = {"Host": "%s:%d" % (host, self.port)}
+        if body is None:
+            c.request("GET", route, headers=hdr)
+        else:
+            hdr["Content-Type"] = "application/json"
+            c.request("POST", route, json.dumps(body), hdr)
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r.status, data
+
+    def api(self, route, body=None, ok=True):
+        st, data = self.call("/api/" + route, body)
+        js = json.loads(data.decode("utf-8"))
+        if ok:
+            self.assertEqual(st, 200, js)
+        return js
+
+    def wait_job(self):
+        for _ in range(600):
+            j = self.api("job")
+            if not j["running"]:
+                return j
+            time.sleep(0.1)
+        self.fail("裏の処理が終わりません")
+
+    def test_static(self):
+        st, data = self.call("/")
+        self.assertEqual(st, 200)
+        self.assertIn(b"Kinedex", data)
+        self.assertEqual(self.call("/app.js")[0], 200)
+        self.assertEqual(self.call("/vendor/three.module.min.js")[0], 200)
+        self.assertEqual(self.call("/../server.py")[0], 404)
+        self.assertEqual(self.call("/%2e%2e/server.py")[0], 404)
+        # 別のホスト名からの呼び出し（DNS リバインディング）は断る
+        self.assertEqual(self.call("/api/state", host="evil.example")[0], 403)
+
+    def test_state(self):
+        s = self.api("state")
+        self.assertEqual(len([c for c in s["clips"] if not c["external"]]), 8)
+        self.assertEqual(s["index_dir"], os.path.abspath(self.index))
+        self.assertEqual(len(s["feature_names"]), ms.NF)
+        self.assertTrue(s["tag_presets"], "docs/motion_tags.md のタグリストが読めていない")
+        tags = {t["tag"]: t for g in s["tag_presets"] for t in g["tags"]}
+        self.assertEqual(tags["jab"]["parent"], "punch")
+        self.assertEqual(tags["seiken"]["label"], "正拳突き・ストレート")
+
+    def test_motion(self):
+        m = self.api("motion?clip=heroA/walk.fbx")
+        J, T = len(m["joints"]), m["frames"]
+        P = np.frombuffer(base64.b64decode(m["positions"]), np.float32).reshape(T, J, 3)
+        self.assertEqual(len(m["parents"]), J)
+        self.assertEqual(len(m["src_frames"]), T)
+        self.assertEqual(m["role"][m["hub"]], 2)
+        # 体格 L でそろえ、床（Y=0）に立っている
+        self.assertGreater(P[..., 1].min(), -0.1)
+        self.assertLess(P[..., 1].min(), 0.2)
+        self.assertTrue(1.0 < P[..., 1].max() < 4.0)
+        C = np.frombuffer(base64.b64decode(m["contacts"]), np.uint8).reshape(-1, len(m["effectors"]))
+        self.assertEqual(len(C), T)
+        lower = [i for i, e in enumerate(m["effectors"]) if e["lower"]]
+        self.assertEqual(len(lower), 2)
+        self.assertTrue(C[:, lower].any())
+        # Z が上のファイル（四足）も Y が上に直す
+        q = self.api("motion?clip=quad/walk.fbx")
+        Q = np.frombuffer(base64.b64decode(q["positions"]), np.float32).reshape(q["frames"], -1, 3)
+        self.assertGreater(Q[..., 1].max(), 0.5)
+        self.assertGreater(Q[..., 1].min(), -0.1)
+
+    def test_search_similar(self):
+        r = self.api("search/similar", {"clip": "heroA/punch.fbx", "start": 20, "end": 60, "top": 10})
+        names = [x["clip"] for x in r["results"]]
+        self.assertIn("heroB/punch.fbx", names[:4])
+        r2 = self.api("search/similar", {"clip": "heroA/punch.fbx", "start": 20, "end": 60, "skeleton": "other",
+                                         "weights": {"移動": 2.0}})
+        self.assertTrue(all(not x["same_skeleton"] for x in r2["results"]))
+
+    def test_search_poses(self):
+        r = self.api("search/poses", {"clip": "heroA/jump.fbx", "frames": [10, 30], "top": 5})
+        self.assertTrue(r["results"])
+        self.assertEqual(len(r["results"][0]["pose_frames"]), 2)
+        err = self.api("search/poses", {"clip": "heroA/jump.fbx", "frames": []}, ok=False)
+        self.assertIn("error", err)
+
+    def test_tags(self):
+        c = "heroA/punch.fbx"
+        t = self.api("tags/add", {"clip": c, "tag": "punch", "start": 40, "end": 20})
+        self.assertEqual(t["user"][0]["start"], 20.0)       # 逆向きの範囲はそろえる
+        self.api("tags/auto", {})
+        self.assertIsNone(self.wait_job()["error"])
+        self.assertTrue(self.api("tags?clip=heroA/walk.fbx")["auto"])
+        self.api("tags/suggest", {"min_confidence": 0.3})
+        self.assertIsNone(self.wait_job()["error"])
+        sug = self.api("tags?clip=heroB/punch.fbx")["suggested"]
+        self.assertTrue(sug, "heroB/punch に punch の提案が出ていない")
+        s0 = sug[0]
+        t = self.api("tags/reject", {"clip": "heroB/punch.fbx", "tag": s0["tag"], "start": s0["start"]})
+        self.assertFalse([x for x in t["suggested"] if x["start"] == s0["start"]])
+        # 提案を作り直しても、却下したものは出ない
+        self.api("tags/suggest", {"min_confidence": 0.3})
+        self.wait_job()
+        again = self.api("tags?clip=heroB/punch.fbx")["suggested"]
+        self.assertFalse([x for x in again if x["tag"] == s0["tag"] and abs(x["start"] - s0["start"]) < 1e-6])
+        found = self.api("find_tag?tag=punch")["results"]
+        self.assertEqual(found[0]["source"], "user")
+        t = self.api("tags/remove", {"clip": c, "tag": "punch", "start": 20.0})
+        self.assertFalse(t["user"])
+        a = self.api("tags?clip=heroA/walk.fbx")["auto"][0]
+        t = self.api("tags/accept_auto", {"clip": "heroA/walk.fbx", "tag": a["tag"], "start": a["start"]})
+        self.assertEqual(t["user"][0]["tag"], a["tag"])
+
+    def test_external_fbx(self):
+        r = self.api("load_fbx", {"path": os.path.join(self.anims, "heroA", "run.fbx")})
+        self.assertTrue(r["name"].startswith(server.EXTERNAL_PREFIX))
+        self.assertIn(r["name"], [c["name"] for c in self.api("state")["clips"]])
+        res = self.api("search/similar", {"clip": r["name"], "top": 5})
+        self.assertEqual(res["results"][0]["clip"], "heroA/run.fbx")
+        err = self.api("tags/add", {"clip": r["name"], "tag": "x", "start": 0, "end": 10}, ok=False)
+        self.assertIn("error", err)
+
+    def test_ls_and_errors(self):
+        ls = self.api("ls?path=" + self.tmp.replace("\\", "/"))
+        self.assertIn("index", ls["dirs"])
+        self.assertTrue(self.api("ls?path=" + self.index.replace("\\", "/"))["is_index"])
+        self.assertIn("error", self.api("motion?clip=nothing.fbx", ok=False))
+        self.assertIn("error", self.api("open", {"index_dir": self.tmp}, ok=False))
+
+
+if __name__ == "__main__":
+    unittest.main()

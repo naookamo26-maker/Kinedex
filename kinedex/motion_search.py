@@ -1,0 +1,1372 @@
+# -*- coding: utf-8 -*-
+"""
+motion_search.py ― 骨格の違うキャラクター（人型・四足・クリーチャー・メカ）をまたいで、アニメーションを検索するツール
+
+FBX を直接読み（Maya は使わない。fbx_reader.py が必要）、骨の動きを「骨格に依存しない特徴量」にしてインデックスを作る。
+AI にデータを渡さず、手作りの特徴量と近傍検索・DTW・DP だけで動く。numpy だけで動く。
+
+■ 使い方（コマンドライン。Python 3.8 以降 + numpy）
+    # 1) インデックス作成（フォルダ以下の FBX をまとめて処理。2回目以降は変更のあったファイルだけ）
+    python motion_search.py build  D:/anims  D:/motion_index
+    python motion_search.py info   D:/motion_index
+    python motion_search.py skeleton D:/anims/dragon_walk.fbx      # 骨格の自動判定の確認（末端・左右・正面）
+
+    # 2) 似た動きの検索（クエリは FBX かインデックス内のクリップ名。範囲は元ファイルのフレーム番号）
+    python motion_search.py similar D:/motion_index D:/query/kick.fbx --start 10 --end 40 --top 20
+    python motion_search.py similar D:/motion_index "hero/run_01.fbx" --other-skeletons   # 骨格の違うものだけ
+
+    # 3) 複数ポーズの検索（クエリの中のフレームを順番に。ポーズの間隔は最大 2 秒）
+    python motion_search.py poses D:/motion_index D:/query/combo.fbx --at 12 30 55 --max-gap 2.0
+
+    # 4) タグ付け
+    python motion_search.py tag auto    D:/motion_index                  # ルールで自動タグ（歩き・走り・ジャンプ…）
+    python motion_search.py tag add     D:/motion_index "hero/atk_03.fbx" 20 48 "パンチ"   # 人が付けるタグ
+    python motion_search.py tag suggest D:/motion_index                  # 人のタグを近い動きに広げて提案
+    python motion_search.py tag find    D:/motion_index パンチ
+
+  Python から:
+    import motion_search as ms
+    idx = ms.MotionIndex(r"D:/motion_index")
+    q = ms.clip_from_fbx(r"D:/query/kick.fbx").slice_frames(10, 40)
+    for r in ms.search_similar(idx, q, top=10):
+        print(r["clip"], r["start"], r["end"], r["score"])
+
+■ 「似ている」の定義（骨格をまたぐ共通の特徴量）
+  骨の名前には頼らず、骨の木の形と位置から次を自動で決める。
+  - 末端（エフェクター）: 「小さくまとまった枝」の根元（手首・足首・頭・尾の先など）。指や顔の骨はまとめて1つの末端になる。
+  - ハブ: すべての末端への骨の道のりの合計が最小の骨（腰〜胸のあたり）。体の中心として使う。
+  - 体格 L: ハブから末端までの骨の道のりの中央値。速さ・高さはすべて L で割る（体の大きさをそろえる）。
+  - 左右: 名前（_L/_R など）→ 無ければ「同じ形の枝の組」から推定。左右の組から正面方向を毎フレーム求める。
+  - 下の末端（脚）/ 上の末端（腕・頭・尾）: クリップの中での高さで分ける。
+  毎フレームの特徴量（20 次元）:
+    移動（前・横・上の速さ、旋回の速さ）、ハブの高さ、脚の接地の割合・速さ・高さ・広がり・前後位置、
+    空中にいるか、上の末端の速さ・高さ・届く距離・前後・左右の偏り、全身の動きの大きさ。
+  左右反転したクエリも同時に探す（左手のパンチで右手のパンチも見つかる）。
+  同じ骨格どうし（骨の名前の組が同じ）のときは、末端ごとの位置（詳細な特徴）も比べに加える。
+
+■ 検索の仕組み
+  似た動き : クエリと同じくらいの長さ（0.7〜1.4 倍）の区間を全クリップから要約ベクトル（前半の平均・後半の平均・ばらつき）で
+             総当たりに比べて候補を集め（累積和で高速）、上位を DTW（速さの違いを吸収）で並べ替える。
+  複数ポーズ: ポーズごとに全フレームとの距離を出し、「順番どおり・間隔は min〜max 秒」を満たす並びを DP で探す。
+  タグ      : ルール（速さ・接地・空中・旋回・高さ）で自動タグを付ける。人が付けたタグは、その区間をクエリにした
+             「似た動きの検索」で広げて「提案」として出す（人が確認して採用する）。
+
+■ 前提・制限（v0）
+  - FBX の読み込みは fbx_reader.py の制限に従う（バイナリ / ASCII、骨の変換のみ）。
+  - 地面は「ワールドの原点の高さ」。クリップの一番低い点が原点から大きく離れていれば、その高さを地面とみなす。
+    空中でホバリングするだけのクリップでは、足が「接地」と判定されることがある。
+  - 左右の組が無い骨格（ヘビ・1本腕のメカなど）は、正面方向をファイルの正面の軸に固定する。
+  - 近傍探索は総当たり（numpy）。数万クリップを超えるようなら FAISS などへの置き換えを検討する。
+"""
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import glob
+import hashlib
+import json
+import math
+import os
+import re
+import sys
+import time
+
+import numpy as np
+
+try:
+    from . import fbx_reader            # パッケージ（kinedex）として読むとき
+except ImportError:
+    try:
+        import fbx_reader
+    except ImportError:  # 同じフォルダに置いて、スクリプトとして使うとき
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import fbx_reader
+
+INDEX_VERSION = 1
+FEATURE_VERSION = 1
+SAMPLE_FPS = 30.0
+DEFAULT_IGNORE = ("*twist*", "*roll*", "*helper*", "*corrective*", "*_cor_*", "*adjust*", "*_end_site*")
+EFFECTOR_EXTENT = 0.25     # 骨格の大きさに対する、末端とみなす「まとまった枝」の広がり
+CONTACT_HEIGHT = 0.08      # 地面からこの高さ（×L）以内で…
+CONTACT_SPEED = 0.8        # …速さがこれ（×L/秒）未満なら接地
+SIDE_SWAPS = [("_L", "_R"), ("_l", "_r"), ("L_", "R_"), ("l_", "r_"), ("Left", "Right"), ("left", "right"),
+              ("_lf", "_rt"), (".L", ".R"), (".l", ".r")]
+
+FEATURE_NAMES = [
+    "移動_前", "移動_横", "移動_上", "旋回", "ハブの高さ",
+    "脚_接地の割合", "脚_平均の速さ", "脚_最大の速さ", "脚_高さ", "脚_広がり",
+    "上_平均の速さ", "上_最大の速さ", "上_平均の高さ", "上_最大の高さ", "上_届く距離",
+    "全身の動き", "空中", "上_前後", "上_左右の偏り", "脚_前後",
+]
+NF = len(FEATURE_NAMES)
+MIRROR_SIGN = np.ones(NF)
+MIRROR_SIGN[[1, 3, 18]] = -1.0
+VELOCITY_DIMS = [0, 1, 2, 3, 6, 7, 10, 11, 15]
+FEATURE_GROUPS = {          # 重みを部位ごとに変えるときのまとまり
+    "移動": [0, 1, 2, 3],
+    "高さ・姿勢": [4, 8, 12, 13, 14, 17, 18, 19, 9],
+    "接地": [5, 16],
+    "手足の速さ": [6, 7, 10, 11, 15],
+}
+SD_FLOOR = 0.05
+
+_log_sink = None
+
+
+def _log(msg):
+    if _log_sink is not None:
+        _log_sink.append(msg)
+    print("[motion_search] " + msg)
+
+
+def _unit(v):
+    v = np.asarray(v, dtype=float)
+    n = np.linalg.norm(v, axis=-1, keepdims=True)
+    return np.where(n > 1e-12, v / np.maximum(n, 1e-12), 0.0)
+
+
+# =============================================================================
+#  名前の左右（あれば使う。無くても動く）
+# =============================================================================
+_LEFT_TOKENS = {"l", "lf", "lft", "left"}
+_RIGHT_TOKENS = {"r", "rt", "rgt", "right"}
+
+
+def side_of_name(name):
+    tokens = [t for t in re.split(r"[_\.\-:\s\d]+", name) if t]
+    low = name.lower()
+    tl = {t.lower() for t in tokens}
+    if tl & _LEFT_TOKENS or "left" in low:
+        return "L"
+    if tl & _RIGHT_TOKENS or "right" in low:
+        return "R"
+    if re.match(r"^L[A-Z]", name) or re.search(r"[a-z]L$", name):
+        return "L"
+    if re.match(r"^R[A-Z]", name) or re.search(r"[a-z]R$", name):
+        return "R"
+    return None
+
+
+def _swap_name(name):
+    for a, b in SIDE_SWAPS:
+        if a in name:
+            return name.replace(a, b)
+    if name.startswith("Left"):
+        return "Right" + name[4:]
+    if re.match(r"^L[A-Z]", name):
+        return "R" + name[1:]
+    if re.search(r"[a-z]L$", name):
+        return name[:-1] + "R"
+    return None
+
+
+# =============================================================================
+#  骨格の自動解析（Maya・名前に非依存）
+# =============================================================================
+class Body(object):
+    """骨の木と1つのポーズから、末端・ハブ・体格・左右の組を決める。
+    parent_of: {名前: 親 or None}   P0: {名前: ワールド位置}"""
+
+    def __init__(self, parent_of, P0, up=(0, 1, 0), fwd_default=(0, 0, 1), ignore=DEFAULT_IGNORE,
+                 extent=EFFECTOR_EXTENT):
+        ign = [p.lower() for p in (ignore or ())]
+        names = list(parent_of)
+        keep = [n for n in names if not any(fnmatch.fnmatchcase(n.lower(), p) for p in ign)]
+        ks = set(keep)
+        par = {}
+        for n in keep:
+            q = parent_of.get(n)
+            while q is not None and q not in ks:
+                q = parent_of.get(q)
+            par[n] = q
+        children = {k: [] for k in keep}
+        for k in keep:
+            if par[k] is not None:
+                children[par[k]].append(k)
+        # 一番大きな木だけを使う
+        roots = [k for k in keep if par[k] is None]
+
+        def subtree(r):
+            out, st = [], [r]
+            while st:
+                x = st.pop()
+                out.append(x)
+                st.extend(children[x])
+            return out
+
+        trees = [subtree(r) for r in roots]
+        tree = max(trees, key=len)
+        self.ignored = sorted(set(names) - set(tree))
+        depth = {}
+        for k in sorted(tree, key=lambda k: self._depth(k, par)):
+            depth[k] = 0 if par[k] is None else depth[par[k]] + 1
+        self.keys = sorted(tree, key=lambda k: (depth[k], k))
+        self.idx = {k: i for i, k in enumerate(self.keys)}
+        self.parent = {k: par[k] for k in self.keys}
+        self.children = {k: sorted(children[k]) for k in self.keys}
+        self.up = _unit(np.asarray(up, dtype=float))
+        f = np.asarray(fwd_default, dtype=float)
+        self.fwd_default = _unit(f - self.up * np.dot(f, self.up))
+        P = {k: np.asarray(P0[k], dtype=float) for k in self.keys}
+
+        # 根元からの骨の道のり・子孫・広がり
+        self.cum = {}
+        for k in self.keys:
+            p = self.parent[k]
+            self.cum[k] = 0.0 if p is None else self.cum[p] + float(np.linalg.norm(P[k] - P[p]))
+        desc = {}
+        for k in reversed(self.keys):
+            desc[k] = [k] + [d for c in self.children[k] for d in desc[c]]
+        self.desc = desc
+        self.anc = {}
+        for k in self.keys:
+            a, q = [], k
+            while q is not None:
+                a.append(q)
+                q = self.parent[q]
+            self.anc[k] = a
+        # 大きさ = 末端の骨どうしの一番長い道のりの半分（地面にある root などの影響を受けない）
+        leaves = [k for k in self.keys if not self.children[k]] or [self.keys[0]]
+        far = max(leaves, key=lambda k: self.pathdist(leaves[0], k))
+        self.size = max(max(self.pathdist(far, k) for k in leaves) * 0.5, 1e-6)
+        ext = {k: max(float(np.linalg.norm(P[d] - P[k])) for d in desc[k]) for k in self.keys}
+
+        eps = extent * self.size
+        cands = [k for k in self.keys if ext[k] <= eps and (self.parent[k] is None or ext[self.parent[k]] > eps)]
+        if not cands or (len(cands) == 1 and self.parent[cands[0]] is None):
+            cands = [k for k in self.keys if not self.children[k]]
+        # 太い枝から生えた小さな骨（小物・補助の骨など）は末端にしない:
+        # 他の末端と分かれる骨から、まとまりの一番遠い骨までの道のりが短いもの
+        cset = set(cands)
+
+        def reach(e):
+            a = self.parent[e]
+            while a is not None and not any(d in cset and d != e for d in desc[a]):
+                a = self.parent[a]
+            if a is None:
+                return self.size
+            return max(self.cum[m] - self.cum[a] for m in desc[e])
+
+        eff = [e for e in cands if reach(e) >= 0.15 * self.size]
+        self.effectors = eff or cands
+        self.hub, self.L = self._hub(self.effectors)
+        self.members = {e: desc[e] for e in self.effectors}
+        self.member_idx = [np.array([self.idx[m] for m in desc[e]]) for e in self.effectors]
+        self.eff_idx = np.array([self.idx[e] for e in self.effectors])
+        self._find_pairs(P)
+
+    @staticmethod
+    def _depth(k, par):
+        d, q = 0, par.get(k)
+        while q is not None:
+            d += 1
+            q = par.get(q)
+        return d
+
+    def lca(self, a, b):
+        sa = set(self.anc[a])
+        for q in self.anc[b]:
+            if q in sa:
+                return q
+        return None
+
+    def pathdist(self, a, b):
+        c = self.lca(a, b)
+        if c is None:
+            return float("inf")
+        return self.cum[a] + self.cum[b] - 2.0 * self.cum[c]
+
+    def _hub(self, effs):
+        inside = set(m for e in effs for m in self.desc[e])
+        cand = [k for k in self.keys if k not in inside] or [self.keys[0]]
+        best = min(cand, key=lambda k: (sum(self.pathdist(k, e) for e in effs), k))
+        L = float(np.median([self.pathdist(best, e) for e in effs])) if effs else self.size
+        return best, max(L, 1e-6)
+
+    def _branch(self, top, e):
+        """top から e までの骨の長さの並び。"""
+        path = []
+        q = e
+        while q is not None and q != top:
+            path.append(self.cum[q] - self.cum[self.parent[q]])
+            q = self.parent[q]
+        return path[::-1]
+
+    def _find_pairs(self, P):
+        """左右の組（左, 右）。名前 → 骨の木の形の順に探す。"""
+        effs = list(self.effectors)
+        pairs, used = [], set()
+        named = False
+        for e in effs:
+            if side_of_name(e) == "L":
+                o = _swap_name(e)
+                if o in self.members and o not in used and e not in used and side_of_name(o) == "R":
+                    pairs.append((e, o))
+                    used |= {e, o}
+                    named = True
+        # 骨の木の形: 共通の祖先から同じ数・同じ長さの骨でつながり、高さが近く、横に離れている組
+        u = self.up
+        topo = []
+        rest = [e for e in effs if e not in used]
+        for i, a in enumerate(rest):
+            for b in rest[i + 1:]:
+                c = self.lca(a, b)
+                if c is None:
+                    continue
+                ba, bb = self._branch(c, a), self._branch(c, b)
+                if len(ba) != len(bb) or not ba:
+                    continue
+                la, lb = np.array(ba), np.array(bb)
+                if np.any(np.abs(la - lb) > 0.15 * np.maximum(np.maximum(la, lb), 0.02 * self.L)):
+                    continue
+                d = P[a] - P[b]
+                dh = abs(float(np.dot(d, u)))
+                lat = float(np.linalg.norm(d - u * np.dot(d, u)))
+                if dh > 0.25 * self.L or lat < 0.05 * self.L:
+                    continue
+                topo.append((float(np.abs(la - lb).sum()) / self.L + dh / self.L, a, b))
+        topo.sort()
+        tp = []
+        for _, a, b in topo:
+            if a in used or b in used:
+                continue
+            tp.append((a, b))
+            used |= {a, b}
+        # 向きをそろえる（名前の組が基準。無ければ最初の組を基準に、正面が既定の正面に近くなるよう選ぶ）
+        def lat_of(a, b):
+            d = P[a] - P[b]
+            return d - u * np.dot(d, u)
+
+        ref = sum((lat_of(a, b) for a, b in pairs), np.zeros(3)) if pairs else None
+        out = list(pairs)
+        for a, b in tp:
+            if ref is None:
+                ref = lat_of(a, b)
+                if np.dot(np.cross(ref, u), self.fwd_default) < 0:
+                    ref = -ref
+            out.append((a, b) if np.dot(lat_of(a, b), ref) >= 0 else (b, a))
+        self.pairs = out
+        self.named_sides = named
+        # 正面の計算に使う骨の組: 左右の枝が分かれたすぐ下で、横に十分離れている骨（脚の先は歩くと前後にずれるので使わない）
+        self.lat_pairs = []
+        for a, b in out:
+            c = self.lca(a, b)
+            pa = self.anc[a][:self.anc[a].index(c)][::-1] if c in self.anc[a] else [a]
+            pb = self.anc[b][:self.anc[b].index(c)][::-1] if c in self.anc[b] else [b]
+            pick = (a, b)
+            for x, y in zip(pa, pb):
+                d = P[x] - P[y]
+                if np.linalg.norm(d - u * np.dot(d, u)) > 0.05 * self.L:
+                    pick = (x, y)
+                    break
+            self.lat_pairs.append(pick)
+        self.side = {e: "C" for e in effs}
+        for a, b in out:
+            self.side[a], self.side[b] = "L", "R"
+        pos = {e: i for i, e in enumerate(effs)}
+        perm = list(range(len(effs)))
+        for a, b in out:
+            perm[pos[a]], perm[pos[b]] = pos[b], pos[a]
+        self.mirror_perm = np.array(perm)
+
+    def signature(self):
+        return hashlib.sha1(",".join(sorted(self.keys)).encode("utf-8")).hexdigest()[:12]
+
+    def forward_series(self, P):
+        """毎フレームの正面方向 (T, 3)。P: (T, J, 3)"""
+        u = self.up
+        T = len(P)
+        if not self.pairs:
+            return np.tile(self.fwd_default, (T, 1))
+        ia = [self.idx[a] for a, _ in self.lat_pairs]
+        ib = [self.idx[b] for _, b in self.lat_pairs]
+        lat = (P[:, ia] - P[:, ib]).sum(axis=1)
+        lat = lat - np.outer(lat @ u, u)
+        f = np.cross(lat, u)
+        n = np.linalg.norm(f, axis=1)
+        ok = n > 1e-4 * self.L
+        f = np.where(ok[:, None], f / np.maximum(n, 1e-12)[:, None], 0.0)
+        if not ok.any():
+            return np.tile(self.fwd_default, (T, 1))
+        last = f[np.argmax(ok)]
+        for t in range(T):
+            if ok[t]:
+                last = f[t]
+            else:
+                f[t] = last
+        k = 5                                  # 軽くならす
+        if T > k:
+            pad = np.concatenate([np.repeat(f[:1], k // 2, 0), f, np.repeat(f[-1:], k // 2, 0)])
+            c = np.cumsum(np.vstack([np.zeros((1, 3)), pad]), axis=0)
+            f = (c[k:] - c[:-k]) / k
+        f = f - np.outer(f @ u, u)
+        return _unit(f)
+
+    def describe(self, P0=None):
+        lines = ["骨 %d 本（除外 %d）/ 大きさ %.3g / 体格 L %.3g / ハブ: %s"
+                 % (len(self.keys), len(self.ignored), self.size, self.L, self.hub)]
+        lines.append("末端 %d 個:" % len(self.effectors))
+        for e in self.effectors:
+            lines.append("  %-30s %s  骨 %d 本をまとめる / ハブからの道のり %.2f L"
+                         % (e, self.side[e], len(self.members[e]), self.pathdist(self.hub, e) / self.L))
+        lines.append("左右の組: " + (", ".join("%s / %s" % p for p in self.pairs) or "なし（正面はファイルの軸に固定）")
+                     + ("（名前から）" if self.named_sides else ""))
+        return "\n".join(lines)
+
+
+# =============================================================================
+#  特徴量
+# =============================================================================
+def _median_filter_bool(x, k=3):
+    if len(x) < k:
+        return x
+    pad = np.concatenate([x[:1].repeat(k // 2, 0), x, x[-1:].repeat(k // 2, 0)]).astype(int)
+    s = sum(pad[i:i + len(x)] for i in range(k))
+    return s * 2 > k
+
+
+def compute_features(body, P, fps, ground="auto"):
+    """P: (T, J, 3) を body.keys の順に並べたワールド位置。
+    戻り値: dict(F=(T,NF), detail=(T,3E), contacts=(T,E), lower=(E,), leg_len, ground)"""
+    P = np.asarray(P, dtype=float)
+    T = len(P)
+    u = body.up
+    L = body.L
+    ih = body.idx[body.hub]
+    hub = P[:, ih]
+    h = P @ u
+    E = len(body.effectors)
+    low = np.stack([h[:, m].min(axis=1) for m in body.member_idx], axis=1)
+    lowest = h.min(axis=1)
+    if ground == "auto":
+        g0 = float(np.percentile(lowest, 2))
+        g = 0.0 if abs(g0) < 0.25 * L else g0
+    else:
+        g = float(ground)
+    vel = np.gradient(P, axis=0) * fps if T > 1 else np.zeros_like(P)
+    hv = vel[:, ih]
+    fwd = body.forward_series(P)
+    left = np.cross(u, fwd)
+    e1 = body.fwd_default
+    e2 = np.cross(u, e1)
+    yaw = np.unwrap(np.arctan2(fwd @ e2, fwd @ e1))
+    yaw_rate = np.gradient(yaw) * fps if T > 1 else np.zeros(T)
+
+    hub_h = h[:, ih] - g
+    med_hub = float(np.median(hub_h))
+    # 脚（下の末端）= クリップの 20% 以上で地面の近くにある末端。垂れ下がった腕は地面に着かないので「上」になる。
+    # 四つん這い・這う動きで手が地面に着くなら、そのクリップでは手も「脚」として扱う。
+    near = ((low - g) < 0.15 * L).mean(axis=0)
+    lower = near >= 0.2
+    if not lower.any() and med_hub > 0.2 * L:
+        lower = np.median(low - g, axis=0) < 0.25 * med_hub
+    ve = vel[:, body.eff_idx]
+    wspeed = np.linalg.norm(ve, axis=2)
+    rspeed = np.linalg.norm(ve - hv[:, None], axis=2)
+    contacts = ((low - g) < CONTACT_HEIGHT * L) & (wspeed < CONTACT_SPEED * L)
+    for e in range(E):
+        contacts[:, e] = _median_filter_bool(contacts[:, e])
+    rel = P[:, body.eff_idx] - hub[:, None]
+    fx = np.einsum("tei,ti->te", rel, fwd)
+    ly = np.einsum("tei,ti->te", rel, left)
+    uz = rel @ u
+    lower_list = [e for e, m in zip(body.effectors, lower) if m]
+    leg_len = float(np.median([body.pathdist(body.hub, e) for e in lower_list])) if lower_list else L
+
+    F = np.zeros((T, NF))
+    F[:, 0] = np.einsum("ti,ti->t", hv, fwd) / L
+    F[:, 1] = np.einsum("ti,ti->t", hv, left) / L
+    F[:, 2] = (hv @ u) / L
+    F[:, 3] = yaw_rate
+    F[:, 4] = hub_h / L
+    lm, um = lower, ~lower
+    if lm.any():
+        F[:, 5] = contacts[:, lm].mean(axis=1)
+        F[:, 6] = wspeed[:, lm].mean(axis=1) / L
+        F[:, 7] = wspeed[:, lm].max(axis=1) / L
+        F[:, 8] = (low[:, lm] - g).mean(axis=1) / L
+        F[:, 9] = np.hypot(fx[:, lm], ly[:, lm]).mean(axis=1) / L
+        F[:, 16] = (contacts[:, lm].sum(axis=1) == 0).astype(float)
+        F[:, 19] = fx[:, lm].mean(axis=1) / L
+    if um.any():
+        F[:, 10] = rspeed[:, um].mean(axis=1) / L
+        F[:, 11] = rspeed[:, um].max(axis=1) / L
+        F[:, 12] = uz[:, um].mean(axis=1) / L
+        F[:, 13] = uz[:, um].max(axis=1) / L
+        F[:, 14] = np.linalg.norm(rel[:, um], axis=2).mean(axis=1) / L
+        F[:, 17] = fx[:, um].mean(axis=1) / L
+        F[:, 18] = ly[:, um].mean(axis=1) / L
+    F[:, 15] = np.linalg.norm(vel - hv[:, None], axis=2).mean(axis=1) / L
+    F = np.clip(F, -30.0, 30.0)
+    detail = np.stack([fx, uz, ly], axis=2).reshape(T, 3 * E) / L
+    return {"F": F.astype(np.float32), "detail": detail.astype(np.float32), "contacts": contacts,
+            "lower": lower, "leg_len": leg_len, "ground": g}
+
+
+def mirror_features(F):
+    return F * MIRROR_SIGN.astype(F.dtype)
+
+
+def mirror_detail(D, perm):
+    E = len(perm)
+    if E == 0 or D.shape[-1] == 0:
+        return D
+    X = D.reshape(D.shape[:-1] + (E, 3))[..., perm, :].copy()
+    X[..., 2] *= -1.0
+    return X.reshape(D.shape)
+
+
+# =============================================================================
+#  クリップ
+# =============================================================================
+class Clip(object):
+    """1つのアニメーション（1ファイルの1テイク）の特徴量。"""
+
+    def __init__(self, name, meta, F, detail, contacts, src_frames):
+        self.name = name
+        self.meta = meta
+        self.F = np.asarray(F, dtype=np.float32)
+        self.detail = np.asarray(detail, dtype=np.float32)
+        self.contacts = np.asarray(contacts, dtype=bool)
+        self.src_frames = np.asarray(src_frames, dtype=float)
+
+    def __len__(self):
+        return len(self.F)
+
+    @property
+    def signature(self):
+        return self.meta.get("signature")
+
+    @property
+    def mirror_perm(self):
+        return np.asarray(self.meta.get("mirror_perm", []), dtype=int)
+
+    def frame_to_index(self, frame):
+        """元ファイルのフレーム番号 → サンプル番号"""
+        return int(np.clip(np.searchsorted(self.src_frames, float(frame) - 1e-6), 0, len(self) - 1))
+
+    def slice(self, a, b):
+        a, b = max(0, int(a)), min(len(self), int(b))
+        if b - a < 2:
+            raise ValueError("範囲が短すぎます")
+        meta = dict(self.meta)
+        meta["slice"] = [a, b]
+        return Clip(self.name, meta, self.F[a:b], self.detail[a:b], self.contacts[a:b], self.src_frames[a:b])
+
+    def slice_frames(self, start=None, end=None):
+        a = 0 if start is None else self.frame_to_index(start)
+        b = len(self) if end is None else self.frame_to_index(end) + 1
+        return self.slice(a, b)
+
+    def save(self, path):
+        np.savez_compressed(path, F=self.F, detail=self.detail, contacts=self.contacts, src_frames=self.src_frames)
+
+    @classmethod
+    def load(cls, name, meta, path):
+        with np.load(path) as z:
+            return cls(name, meta, z["F"], z["detail"], z["contacts"], z["src_frames"])
+
+
+def extract_clip(sk, name, ignore=DEFAULT_IGNORE, extra_meta=None):
+    """fbx_reader.sample_skeleton の結果 → Clip"""
+    names = sk["names"]
+    P = sk["P"]
+    P0 = {n: P[0, j] for j, n in enumerate(names)}
+    body = Body(sk["parent_of"], P0, up=sk["up"], fwd_default=sk["front"], ignore=ignore)
+    order = [names.index(k) for k in body.keys]
+    Pb = P[:, order]
+    fe = compute_features(body, Pb, sk["fps"])
+    meta = {
+        "take": sk.get("take"), "fps": sk["fps"], "src_fps": sk["src_fps"], "frames": int(len(P)),
+        "start": float(sk["src_frames"][0]), "end": float(sk["src_frames"][-1]),
+        "signature": body.signature(), "joints": len(body.keys), "hub": body.hub, "L": body.L,
+        "effectors": list(body.effectors), "sides": [body.side[e] for e in body.effectors],
+        "pairs": [list(p) for p in body.pairs], "mirror_perm": body.mirror_perm.tolist(),
+        "lower": [bool(x) for x in fe["lower"]], "leg_len": fe["leg_len"], "ground": fe["ground"],
+        "n_lower": int(np.sum(fe["lower"])), "feature_version": FEATURE_VERSION,
+    }
+    meta.update(extra_meta or {})
+    clip = Clip(name, meta, fe["F"], fe["detail"], fe["contacts"], sk["src_frames"])
+    clip.body = body
+    return clip
+
+
+def clip_from_fbx(path, take=0, fps=SAMPLE_FPS, prefix=None, ignore=DEFAULT_IGNORE, name=None):
+    scene = fbx_reader.load_fbx(path)
+    sk = fbx_reader.sample_skeleton(scene, take, fps, prefix=prefix)
+    return extract_clip(sk, name or os.path.basename(path), ignore, {"file": os.path.abspath(path)})
+
+
+# =============================================================================
+#  インデックス
+# =============================================================================
+class MotionIndex(object):
+    """フォルダに index.json（一覧）と clips/*.npz（特徴量）を置く。"""
+
+    def __init__(self, index_dir, create=False):
+        self.dir = index_dir
+        self.manifest_path = os.path.join(index_dir, "index.json")
+        self.clips = {}
+        self._cache = {}
+        self._stats = None
+        if os.path.exists(self.manifest_path):
+            with open(self.manifest_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if data.get("tool") != "motion_search":
+                raise ValueError("motion_search のインデックスではありません: %s" % index_dir)
+            if data.get("version", 0) != INDEX_VERSION:
+                raise ValueError("インデックスの形式が古いので、作り直してください（build --force）: %s" % index_dir)
+            self.clips = data.get("clips", {})
+        elif not create:
+            raise ValueError("インデックスがありません: %s" % index_dir)
+
+    def _npz(self, name):
+        return os.path.join(self.dir, "clips", hashlib.sha1(name.encode("utf-8")).hexdigest()[:20] + ".npz")
+
+    def save(self):
+        os.makedirs(self.dir, exist_ok=True)
+        tmp = self.manifest_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"tool": "motion_search", "version": INDEX_VERSION, "clips": self.clips}, f,
+                      ensure_ascii=False, indent=1)
+        os.replace(tmp, self.manifest_path)
+
+    def add(self, clip):
+        os.makedirs(os.path.join(self.dir, "clips"), exist_ok=True)
+        clip.save(self._npz(clip.name))
+        self.clips[clip.name] = clip.meta
+        self._cache[clip.name] = clip
+        self._stats = None
+
+    def remove(self, name):
+        self.clips.pop(name, None)
+        self._cache.pop(name, None)
+        p = self._npz(name)
+        if os.path.exists(p):
+            os.remove(p)
+        self._stats = None
+
+    def names(self):
+        return sorted(self.clips)
+
+    def get(self, name):
+        if name not in self._cache:
+            if name not in self.clips:
+                raise KeyError("クリップがありません: %s" % name)
+            self._cache[name] = Clip.load(name, self.clips[name], self._npz(name))
+        return self._cache[name]
+
+    def all(self):
+        return [self.get(n) for n in self.names()]
+
+    def stats(self):
+        """特徴量の平均と標準偏差（左右反転も含めて計算し、左右で同じ尺度にする）。"""
+        if self._stats is None:
+            Fs = [c.F for c in self.all()]
+            if not Fs:
+                raise ValueError("インデックスが空です")
+            X = np.concatenate(Fs + [mirror_features(f) for f in Fs]).astype(float)
+            mu = X.mean(axis=0)
+            sd = np.maximum(X.std(axis=0), SD_FLOOR)
+            self._stats = (mu, sd)
+        return self._stats
+
+    def summary(self):
+        cl = list(self.clips.values())
+        sigs = {}
+        for m in cl:
+            sigs.setdefault(m.get("signature"), []).append(m)
+        secs = sum(m["frames"] / m["fps"] for m in cl)
+        lines = ["インデックス: %s" % self.dir,
+                 "  クリップ %d 本 / 合計 %.1f 分 / 骨格 %d 種類" % (len(cl), secs / 60.0, len(sigs))]
+        for s, ms_ in sorted(sigs.items(), key=lambda kv: -len(kv[1]))[:20]:
+            m = ms_[0]
+            lines.append("  骨格 %s: %d 本（骨 %d / 末端 %d / 脚 %d / 例: %s）"
+                         % (s, len(ms_), m["joints"], len(m["effectors"]), m["n_lower"],
+                            os.path.basename(m.get("file", "?"))))
+        return "\n".join(lines)
+
+
+def build_index(folder, index_dir, patterns=("*.fbx",), recursive=True, prefix=None, fps=SAMPLE_FPS,
+                force=False, ignore=DEFAULT_IGNORE, all_takes=True, prune=True):
+    """フォルダ以下の FBX からインデックスを作る（変更のないファイルは飛ばす）。"""
+    idx = MotionIndex(index_dir, create=True)
+    folder = os.path.abspath(folder)
+    files = []
+    for p in patterns:
+        files += glob.glob(os.path.join(folder, "**", p) if recursive else os.path.join(folder, p),
+                           recursive=recursive)
+        files += glob.glob(os.path.join(folder, "**", p.upper()) if recursive else os.path.join(folder, p.upper()),
+                           recursive=recursive)
+    files = sorted(set(os.path.abspath(f) for f in files))
+    if not files:
+        raise RuntimeError("FBX が見つかりません: %s" % folder)
+    seen = set()
+    n_new = n_skip = n_fail = 0
+    t_start = time.time()
+    for i, path in enumerate(files):
+        rel = os.path.relpath(path, folder).replace("\\", "/")
+        st = os.stat(path)
+        prev = [n for n, m in idx.clips.items() if m.get("file") == path]
+        if not force and prev and all(m.get("mtime") == st.st_mtime and m.get("size") == st.st_size
+                                      and m.get("feature_version") == FEATURE_VERSION
+                                      for m in (idx.clips[n] for n in prev)):
+            seen.update(prev)
+            n_skip += 1
+            continue
+        for n in prev:
+            idx.remove(n)
+        try:
+            scene = fbx_reader.load_fbx(path)
+            takes = list(range(len(scene.takes))) if all_takes else [0]
+            if not takes:
+                raise RuntimeError("アニメーションがありません")
+            for ti in takes:
+                sk = fbx_reader.sample_skeleton(scene, ti, fps, prefix=prefix)
+                name = rel if len(takes) == 1 else "%s::%s" % (rel, sk["take"])
+                clip = extract_clip(sk, name, ignore, {"file": path, "mtime": st.st_mtime, "size": st.st_size})
+                idx.add(clip)
+                seen.add(name)
+            n_new += 1
+            _log("(%d/%d) %s  %d フレーム / 骨 %d / 末端 %d" % (i + 1, len(files), rel, clip.meta["frames"],
+                                                              clip.meta["joints"], len(clip.meta["effectors"])))
+        except Exception as e:  # 1ファイルの失敗で全体を止めない
+            n_fail += 1
+            _log("(%d/%d) スキップ: %s (%s)" % (i + 1, len(files), rel, e))
+        if (i + 1) % 20 == 0:
+            idx.save()
+    if prune:
+        for n in [n for n in idx.clips if n not in seen and str(idx.clips[n].get("file", "")).startswith(folder)]:
+            idx.remove(n)
+    idx.save()
+    _log("完了: 追加・更新 %d / 変更なし %d / 失敗 %d（%.1f 秒）" % (n_new, n_skip, n_fail, time.time() - t_start))
+    return idx
+
+
+# =============================================================================
+#  検索の共通部分
+# =============================================================================
+def default_weights(groups=None):
+    """groups: {"移動": 2.0, "接地": 0.5, ...} で、まとまりごとに重みを変える。"""
+    w = np.ones(NF)
+    for g, val in (groups or {}).items():
+        if g not in FEATURE_GROUPS:
+            raise ValueError("不明な重みのまとまり: %s（%s）" % (g, ", ".join(FEATURE_GROUPS)))
+        w[FEATURE_GROUPS[g]] = float(val)
+    return w
+
+
+def _z(F, stats, w):
+    mu, sd = stats
+    return ((np.asarray(F, dtype=float) - mu) / sd) * w
+
+
+def _prefix(Z):
+    c = np.vstack([np.zeros((1, Z.shape[1])), np.cumsum(Z, axis=0)])
+    c2 = np.vstack([np.zeros((1, Z.shape[1])), np.cumsum(Z * Z, axis=0)])
+    return c, c2
+
+
+def _seg_summary(c, c2, starts, m):
+    """区間 [s, s+m) の要約: 前半の平均・後半の平均・ばらつき"""
+    s = np.asarray(starts)
+    h = max(m // 2, 1)
+    mid, e = s + h, s + m
+    a = (c[mid] - c[s]) / h
+    b = (c[e] - c[mid]) / max(m - h, 1)
+    mean = (c[e] - c[s]) / m
+    var = (c2[e] - c2[s]) / m - mean * mean
+    return np.hstack([a, b, np.sqrt(np.maximum(var, 0.0))])
+
+
+def _shift(x, k, fill=np.inf):
+    if k <= 0:
+        return x
+    out = np.empty_like(x)
+    out[:k] = fill
+    out[k:] = x[:-k]
+    return out
+
+
+def subseq_dtw(cost, penalty=0.1):
+    """部分列 DTW。cost: (m, n) クエリ m フレーム × 候補 n フレーム。
+    1 ステップでクエリを 1 つ進め、候補を 0〜2 フレーム進める（速さ 0〜2 倍。0 と 2 は少し罰する）。
+    戻り値: (平均コスト, 候補の開始, 候補の終了)"""
+    m, n = cost.shape
+    prev = cost[0].copy()
+    start = np.arange(n)
+    for i in range(1, m):
+        d1, s1 = _shift(prev, 1), _shift(start, 1, 0)
+        d0, s0 = prev + penalty, start
+        d2, s2 = _shift(prev, 2) + penalty, _shift(start, 2, 0)
+        D = np.vstack([d1, d0, d2])
+        k = np.argmin(D, axis=0)
+        best = D[k, np.arange(n)]
+        start = np.choose(k, [s1, s0, s2])
+        prev = cost[i] + best
+    e = int(np.argmin(prev))
+    return float(prev[e] / m), int(start[e]), e
+
+
+def _pair_cost(A, B):
+    """(m, D) と (n, D) の行どうしの距離 / sqrt(D)"""
+    d2 = (A * A).sum(1)[:, None] + (B * B).sum(1)[None, :] - 2.0 * A @ B.T
+    return np.sqrt(np.maximum(d2, 0.0) / A.shape[1])
+
+
+def _overlap(a0, a1, b0, b1):
+    return max(0, min(a1, b1) - max(a0, b0))
+
+
+def _result(clip, a, b, score, mirrored, same, **kw):
+    fr = clip.src_frames
+    r = {"clip": clip.name, "file": clip.meta.get("file"), "take": clip.meta.get("take"),
+         "start": float(fr[a]), "end": float(fr[min(b, len(fr) - 1)]),
+         "start_sec": a / clip.meta["fps"], "end_sec": min(b, len(fr) - 1) / clip.meta["fps"],
+         "score": float(score), "mirrored": bool(mirrored), "same_skeleton": bool(same)}
+    r.update(kw)
+    return r
+
+
+def _filter_clips(index, query, same_skeleton=None, exclude=None, include=None):
+    out = []
+    for c in index.all():
+        same = query is not None and c.signature == query.signature
+        if same_skeleton is True and not same:
+            continue
+        if same_skeleton is False and same:
+            continue
+        if exclude and any(fnmatch.fnmatchcase(c.name, p) for p in exclude):
+            continue
+        if include and not any(fnmatch.fnmatchcase(c.name, p) for p in include):
+            continue
+        out.append(c)
+    return out
+
+
+# =============================================================================
+#  検索 1: 似た動き
+# =============================================================================
+def search_similar(index, query, top=20, weights=None, speed_range=(0.7, 1.4), mirror=True,
+                   detail_weight=1.0, same_skeleton=None, exclude=None, include=None, per_clip=2,
+                   candidates=None):
+    """query: Clip（slice で範囲を切ったもの）。似た区間を score の小さい順に返す。
+    same_skeleton: None=すべて / True=同じ骨格だけ / False=違う骨格だけ
+    detail_weight : 同じ骨格どうしのとき、末端の位置の比較をどれだけ足すか"""
+    m = len(query)
+    if m < 6:
+        raise ValueError("クエリが短すぎます（%d フレーム）" % m)
+    stats = index.stats()
+    w = np.ones(NF) if weights is None else np.asarray(weights, dtype=float)
+    variants = [(False, query.F, query.detail)]
+    if mirror:
+        variants.append((True, mirror_features(query.F), mirror_detail(query.detail, query.mirror_perm)))
+    qz = [(mir, _z(F, stats, w), D) for mir, F, D in variants]
+    qsum = [(mir, _seg_summary(*_prefix(Z), [0], m)[0]) for mir, Z, _ in qz]
+    scales = sorted(set(max(6, int(round(m * s))) for s in np.linspace(speed_range[0], speed_range[1], 5)))
+    stride = max(1, m // 8)
+    qname = query.name
+    qslice = query.meta.get("slice")
+
+    # 1段目: 要約ベクトルで候補を集める
+    cands = []
+    for c in _filter_clips(index, query, same_skeleton, exclude, include):
+        Z = _z(c.F, stats, w)
+        T = len(Z)
+        cs, cs2 = _prefix(Z)
+        found = []
+        for ms_ in scales:
+            mm = min(ms_, T)
+            if mm < 6:
+                continue
+            starts = np.arange(0, T - mm + 1, stride)
+            S = _seg_summary(cs, cs2, starts, mm)
+            for mir, q in qsum:
+                d = np.sqrt(((S - q) ** 2).mean(axis=1))
+                for j in np.argsort(d)[:8]:
+                    found.append((float(d[j]), int(starts[j]), mm, mir))
+            if mm == T:
+                break
+        found.sort()
+        kept = []
+        for d, s, mm, mir in found:
+            if c.name == qname and qslice and _overlap(s, s + mm, qslice[0], qslice[1]) > 0.3 * mm:
+                continue
+            if any(_overlap(s, s + mm, s2, s2 + m2) > 0.5 * min(mm, m2) for _, s2, m2, _ in kept):
+                continue
+            kept.append((d, s, mm, mir))
+            if len(kept) >= per_clip * 2:
+                break
+        cands += [(d, c, s, mm, mir) for d, s, mm, mir in kept]
+    cands.sort(key=lambda x: x[0])
+    cands = cands[:(candidates or max(top * 4, 40))]
+
+    # 2段目: DTW で並べ替え
+    results = []
+    for d0, c, s, mm, mir in cands:
+        Zq, Dq = next((Z, D) for mi, Z, D in qz if mi == mir)
+        pad = max(m // 4, 2)
+        a, b = max(0, s - pad), min(len(c), s + mm + pad)
+        Zc = _z(c.F[a:b], stats, w)
+        cost = _pair_cost(Zq, Zc)
+        same = c.signature == query.signature
+        if same and detail_weight > 0 and Dq.shape[1] == c.detail.shape[1] and Dq.shape[1] > 0:
+            cost = cost + detail_weight * _pair_cost(Dq.astype(float), c.detail[a:b].astype(float)) / 0.3
+        score, js, je = subseq_dtw(cost)
+        results.append(_result(c, a + js, a + je, score, mir, same, prefilter=d0))
+    results.sort(key=lambda r: r["score"])
+    out, per = [], {}
+    for r in results:
+        if per.get(r["clip"], 0) >= per_clip:
+            continue
+        if any(o["clip"] == r["clip"] and _overlap(o["start"], o["end"], r["start"], r["end"]) >
+               0.5 * min(o["end"] - o["start"], r["end"] - r["start"]) for o in out):
+            continue
+        per[r["clip"]] = per.get(r["clip"], 0) + 1
+        out.append(r)
+        if len(out) >= top:
+            break
+    return out
+
+
+# =============================================================================
+#  検索 2: 複数ポーズを順に満たす動き
+# =============================================================================
+def poses_from_clip(clip, frames):
+    """クリップの中のフレーム（元ファイルのフレーム番号）→ ポーズのリスト"""
+    out = []
+    for f in frames:
+        i = clip.frame_to_index(f)
+        out.append({"F": clip.F[i].astype(float), "detail": clip.detail[i].astype(float),
+                    "signature": clip.signature, "mirror_perm": clip.mirror_perm, "frame": float(f),
+                    "clip": clip.name, "index": i})
+    return out
+
+
+def search_poses(index, poses, min_gap=0.0, max_gap=2.0, top=20, weights=None, velocity_weight=0.3,
+                 detail_weight=1.0, mirror=True, same_skeleton=None, exclude=None, include=None, per_clip=1,
+                 exclude_self=True):
+    """poses: poses_from_clip の結果。各ポーズを順番どおりに、間隔 min_gap〜max_gap 秒で満たす区間を探す。
+    min_gap / max_gap は数値（全区間共通）か、ポーズの数 - 1 個のリスト。"""
+    n = len(poses)
+    if n < 1:
+        raise ValueError("ポーズがありません")
+    stats = index.stats()
+    w = np.ones(NF) if weights is None else np.asarray(weights, dtype=float).copy()
+    w[VELOCITY_DIMS] *= velocity_weight
+    gmin = list(min_gap) if isinstance(min_gap, (list, tuple)) else [min_gap] * max(n - 1, 0)
+    gmax = list(max_gap) if isinstance(max_gap, (list, tuple)) else [max_gap] * max(n - 1, 0)
+    sig = poses[0].get("signature")
+    variants = [False, True] if mirror else [False]
+
+    class _Q(object):
+        signature = sig
+    results = []
+    for c in _filter_clips(index, _Q, same_skeleton, exclude, include):
+        fps = c.meta["fps"]
+        Zc = _z(c.F, stats, w)
+        T = len(Zc)
+        same = c.signature == sig
+        best_for_clip = []
+        for mir in variants:
+            dist = []
+            for p in poses:
+                F = mirror_features(p["F"]) if mir else p["F"]
+                zq = _z(F[None, :], stats, w)[0]
+                d = np.sqrt(((Zc - zq) ** 2).mean(axis=1))
+                if same and detail_weight > 0 and len(p["detail"]):
+                    D = mirror_detail(p["detail"][None, :], np.asarray(p["mirror_perm"]))[0] if mir else p["detail"]
+                    d = d + detail_weight * np.sqrt(((c.detail - D) ** 2).mean(axis=1)) / 0.3
+                dist.append(d)
+            C = dist[0].copy()
+            back = []
+            for i in range(1, n):
+                lo = max(1, int(math.floor(gmin[i - 1] * fps)))
+                hi = max(lo, int(math.ceil(gmax[i - 1] * fps)))
+                M = np.full(T, np.inf)
+                arg = np.zeros(T, dtype=int)
+                for o in range(lo, hi + 1):
+                    if o >= T:
+                        break
+                    s = _shift(C, o)
+                    better = s < M
+                    M = np.where(better, s, M)
+                    arg = np.where(better, np.arange(T) - o, arg)
+                C = dist[i] + M
+                back.append(arg)
+            order = np.argsort(C)
+            for e in order:
+                if not np.isfinite(C[e]):
+                    break
+                path = [int(e)]
+                for arg in reversed(back):
+                    path.append(int(arg[path[-1]]))
+                path.reverse()
+                if any(_overlap(path[0], path[-1] + 1, r[1][0], r[1][-1] + 1) > 0 for r in best_for_clip):
+                    continue
+                if exclude_self and c.name == poses[0].get("clip") and \
+                        _overlap(path[0], path[-1] + 1, poses[0]["index"], poses[-1]["index"] + 1) > 0:
+                    continue
+                best_for_clip.append((float(C[e]) / n, path, mir))
+                if len(best_for_clip) >= per_clip * 2:
+                    break
+        best_for_clip.sort(key=lambda x: x[0])
+        for score, path, mir in best_for_clip[:per_clip]:
+            pad = int(0.25 * fps)
+            a, b = max(0, path[0] - pad), min(T - 1, path[-1] + pad)
+            results.append(_result(c, a, b, score, mir, same,
+                                   pose_frames=[float(c.src_frames[j]) for j in path]))
+    results.sort(key=lambda r: r["score"])
+    return results[:top]
+
+
+# =============================================================================
+#  タグ付け
+# =============================================================================
+TAG_RULES = {
+    "idle_speed": 0.15,       # 脚の長さ/秒 未満で「静止」
+    "idle_energy": 0.35,
+    "walk_max": 3.0,          # これ以上なら（空中が無くても）「走り」
+    "run_flight": 0.08,       # 0.6 秒の中で空中の割合がこれ以上なら「走り」
+    "jump_air": 0.25,         # 秒。これ以上続く空中は「ジャンプ」
+    "turn_rate": 1.2,         # rad/秒
+    "crouch": 0.7,            # ハブの高さ / 脚の長さ がこれ未満で「しゃがみ」
+    "prone": 0.35,            # これ未満で「伏せ」
+    "action_speed": 1.5,      # 上の末端の速さ（脚の長さ/秒）がこれ以上で「上半身の動作」
+    "min_dur": 0.25,          # 秒
+    "fill_gap": 0.15,         # 秒
+}
+TAG_NAMES = ("静止", "歩き", "走り", "ジャンプ", "旋回", "後退", "横移動", "しゃがみ", "伏せ", "上半身の動作")
+
+
+def _smooth(x, k):
+    if k <= 1 or len(x) < k:
+        return x
+    pad = np.concatenate([np.repeat(x[:1], k // 2), x, np.repeat(x[-1:], k - 1 - k // 2)])
+    c = np.concatenate([[0.0], np.cumsum(pad)])
+    return (c[k:] - c[:-k]) / k
+
+
+def _dilate(mask, k):
+    out = mask.copy()
+    for o in range(1, k + 1):
+        out[o:] |= mask[:-o]
+        out[:-o] |= mask[o:]
+    return out
+
+
+def _segments(mask, fps, min_dur, fill_gap):
+    mask = np.asarray(mask, dtype=bool).copy()
+    T = len(mask)
+    g = int(round(fill_gap * fps))
+    i = 0
+    while i < T:                      # 短い切れ目を埋める
+        if not mask[i]:
+            j = i
+            while j < T and not mask[j]:
+                j += 1
+            if 0 < i and j < T and j - i <= g:
+                mask[i:j] = True
+            i = j
+        else:
+            i += 1
+    segs = []
+    i = 0
+    while i < T:
+        if mask[i]:
+            j = i
+            while j < T and mask[j]:
+                j += 1
+            if (j - i) / fps >= min_dur:
+                segs.append((i, j - 1))
+            i = j
+        else:
+            i += 1
+    return segs
+
+
+def auto_tags(clip, rules=None):
+    """ルールによる自動タグ。戻り値: [{"tag", "start", "end"}]（元ファイルのフレーム番号）"""
+    r = dict(TAG_RULES)
+    r.update(rules or {})
+    F = clip.F.astype(float)
+    fps = clip.meta["fps"]
+    k = max(1, int(round(0.3 * fps)))
+    s = clip.meta["L"] / max(clip.meta["leg_len"], 1e-9)          # L 単位 → 脚の長さ単位
+    has_lower = clip.meta.get("n_lower", 0) > 0
+    vf, vl = _smooth(F[:, 0], k) * s, _smooth(F[:, 1], k) * s
+    speed = np.hypot(vf, vl)
+    energy = _smooth(F[:, 15], k) * s
+    yaw = _smooth(F[:, 3], k)
+    hr = _smooth(F[:, 4], k) * s
+    air = F[:, 16] > 0.5 if has_lower else np.zeros(len(F), dtype=bool)
+    air_frac = _smooth(air.astype(float), max(1, int(round(0.6 * fps))))
+    act = _smooth(F[:, 11], 3) * s
+    jump = np.zeros(len(F), dtype=bool)
+    for a, b in _segments(air, fps, r["jump_air"], 0.0):
+        pad = int(round(0.15 * fps))
+        jump[max(0, a - pad):b + pad + 1] = True
+    moving = speed >= r["idle_speed"]
+    run = has_lower & moving & ~jump & ((air_frac >= r["run_flight"]) | (speed >= r["walk_max"]))
+    masks = {
+        "静止": (speed < r["idle_speed"]) & (energy < r["idle_energy"]) & (np.abs(yaw) < 0.3),
+        "歩き": (has_lower & moving & ~run & ~jump) if has_lower else np.zeros(len(F), dtype=bool),
+        "走り": run,
+        "ジャンプ": jump,
+        "旋回": np.abs(yaw) > r["turn_rate"],
+        "後退": (vf < -0.3) & (speed > r["idle_speed"]),
+        "横移動": (np.abs(vl) > np.abs(vf)) & (speed > 0.3),
+        "しゃがみ": has_lower & (hr < r["crouch"]) & (hr >= r["prone"]) & ~air,
+        "伏せ": hr < r["prone"],
+        "上半身の動作": _dilate(act > r["action_speed"], int(round(0.15 * fps))) & (speed < 0.3),
+    }
+    out = []
+    for tag, m in masks.items():
+        md = 0.5 if tag == "静止" else r["min_dur"]
+        for a, b in _segments(m, fps, md, r["fill_gap"]):
+            out.append({"tag": tag, "start": float(clip.src_frames[a]), "end": float(clip.src_frames[b]),
+                        "source": "auto"})
+    out.sort(key=lambda t: (t["start"], t["tag"]))
+    return out
+
+
+class TagStore(object):
+    """インデックスのフォルダの tags.json。user = 人が付けたタグ、auto = ルール、suggested = 提案。"""
+
+    def __init__(self, index_dir):
+        self.path = os.path.join(index_dir, "tags.json")
+        self.data = {"user": {}, "auto": {}, "suggested": {}}
+        if os.path.exists(self.path):
+            with open(self.path, "r", encoding="utf-8") as f:
+                self.data.update(json.load(f))
+
+    def save(self):
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, self.path)
+
+    def add(self, clip, start, end, tag):
+        self.data["user"].setdefault(clip, []).append({"tag": tag, "start": float(start), "end": float(end),
+                                                        "source": "user"})
+
+    def remove(self, clip, tag, start=None):
+        lst = self.data["user"].get(clip, [])
+        self.data["user"][clip] = [t for t in lst if not (t["tag"] == tag and (start is None or t["start"] == start))]
+
+    def accept(self, clip, tag, start=None):
+        """提案を人のタグとして採用する。"""
+        sug = self.data["suggested"].get(clip, [])
+        keep = []
+        for t in sug:
+            if t["tag"] == tag and (start is None or abs(t["start"] - float(start)) < 1e-6):
+                self.add(clip, t["start"], t["end"], tag)
+            else:
+                keep.append(t)
+        self.data["suggested"][clip] = keep
+
+    def all_tags(self, sources=("user", "auto", "suggested")):
+        for src in sources:
+            for clip, lst in self.data.get(src, {}).items():
+                for t in lst:
+                    yield clip, t
+
+    def find(self, tag, sources=("user", "auto", "suggested")):
+        out = [dict(t, clip=c) for c, t in self.all_tags(sources) if t["tag"] == tag]
+        order = {"user": 0, "auto": 1, "suggested": 2}
+        out.sort(key=lambda t: (order.get(t.get("source"), 3), -t.get("confidence", 1.0), t["clip"], t["start"]))
+        return out
+
+    def tag_names(self):
+        return sorted({t["tag"] for _, t in self.all_tags()})
+
+
+def tag_index_auto(index, rules=None):
+    store = TagStore(index.dir)
+    store.data["auto"] = {}
+    for c in index.all():
+        tags = auto_tags(c, rules)
+        if tags:
+            store.data["auto"][c.name] = tags
+    store.save()
+    return store
+
+
+def suggest_tags(index, min_confidence=0.5, max_per_example=None):
+    """人が付けたタグ（user）を、似た動きの区間に広げて提案（suggested）を作る。
+    タグの付いた区間をそれぞれクエリにして「似た動きの検索」を行い（短い動作もそのままの長さで比べる）、
+      信頼度 = 1 - (その区間のスコア / 全クリップのスコアの中央値)
+    とする（ふつうの動きと比べて、どれだけ近いか）。同じタグの例が複数あれば、一番高い信頼度を使う。"""
+    store = TagStore(index.dir)
+    user = store.data["user"]
+    store.data["suggested"] = {}
+    examples = [(cn, t) for cn, lst in user.items() for t in lst if cn in index.clips]
+    if not examples:
+        store.save()
+        _log("人が付けたタグがありません。先に tag add でタグを付けてください。")
+        return store
+    n_clips = len(index.clips)
+    hits = {}                                # (tag, clip) → [[start, end, conf, n]]
+    for cn, t in examples:
+        c = index.get(cn)
+        a, b = c.frame_to_index(t["start"]), c.frame_to_index(t["end"]) + 1
+        if b - a < 6:
+            mid = (a + b) // 2
+            a, b = max(0, mid - 3), min(len(c), mid + 3)
+        if b - a < 6:
+            continue
+        q = c.slice(a, b)
+        res = search_similar(index, q, top=8 * n_clips, per_clip=8, candidates=16 * n_clips)
+        if len(res) < 3:
+            continue
+        best = {}
+        for r in res:
+            best[r["clip"]] = min(best.get(r["clip"], np.inf), r["score"])
+        bg = float(np.median(list(best.values())))
+        if bg <= 1e-9:
+            continue
+        for r in res[:max_per_example or len(res)]:
+            conf = 1.0 - r["score"] / bg
+            if conf < min_confidence:
+                continue
+            if any(u_["tag"] == t["tag"] and _overlap(r["start"], r["end"], u_["start"], u_["end"]) >
+                   0.5 * max(r["end"] - r["start"], 1e-9) for u_ in user.get(r["clip"], [])):
+                continue
+            lst = hits.setdefault((t["tag"], r["clip"]), [])
+            for h in lst:
+                if _overlap(h[0], h[1], r["start"], r["end"]) > 0:
+                    h[0], h[1] = min(h[0], r["start"]), max(h[1], r["end"])
+                    h[2] = max(h[2], conf)
+                    h[3] += 1
+                    break
+            else:
+                lst.append([r["start"], r["end"], conf, 1])
+    n_sug = 0
+    for (tag, cn), lst in sorted(hits.items()):
+        for s0, e0, conf, cnt in lst:
+            store.data["suggested"].setdefault(cn, []).append(
+                {"tag": tag, "start": float(s0), "end": float(e0), "source": "suggested",
+                 "confidence": round(float(conf), 3), "examples": int(cnt)})
+            n_sug += 1
+    store.save()
+    _log("提案 %d 件（タグの例 %d 件から）" % (n_sug, len(examples)))
+    return store
+
+
+# =============================================================================
+#  コマンドライン
+# =============================================================================
+def _load_query(index, q, take=0, prefix=None):
+    if os.path.exists(q):
+        return clip_from_fbx(q, take=take, prefix=prefix)
+    if index is not None and q in index.clips:
+        return index.get(q)
+    raise SystemExit("クエリが見つかりません（FBX のパスか、インデックス内のクリップ名）: %s" % q)
+
+
+def _fmt(r, i):
+    extra = ""
+    if "pose_frames" in r:
+        extra = "  ポーズ: " + ", ".join("%.0f" % f for f in r["pose_frames"])
+    return "%3d. %.3f  %s  %.0f〜%.0f%s%s%s" % (
+        i + 1, r["score"], r["clip"], r["start"], r["end"], "  [左右反転]" if r["mirrored"] else "",
+        "" if r["same_skeleton"] else "  [別の骨格]", extra)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="motion_search", description="骨格をまたぐモーション検索")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("build", help="インデックス作成")
+    p.add_argument("folder")
+    p.add_argument("index")
+    p.add_argument("--prefix", default=None, help="骨の名前の prefix（省略可）")
+    p.add_argument("--force", action="store_true", help="すべて作り直す")
+    p.add_argument("--first-take-only", action="store_true")
+    p = sub.add_parser("info", help="インデックスの概要")
+    p.add_argument("index")
+    p = sub.add_parser("skeleton", help="FBX の骨格の自動判定を表示")
+    p.add_argument("fbx")
+    p.add_argument("--prefix", default=None)
+    for name in ("similar", "poses"):
+        p = sub.add_parser(name, help="似た動きの検索" if name == "similar" else "複数ポーズの検索")
+        p.add_argument("index")
+        p.add_argument("query", help="FBX のパスか、インデックス内のクリップ名")
+        p.add_argument("--take", type=int, default=0)
+        p.add_argument("--top", type=int, default=20)
+        p.add_argument("--no-mirror", action="store_true")
+        g = p.add_mutually_exclusive_group()
+        g.add_argument("--same-skeleton", action="store_true", help="同じ骨格だけ")
+        g.add_argument("--other-skeletons", action="store_true", help="違う骨格だけ")
+        p.add_argument("--weight", action="append", default=[], help="例: 移動=2 / 接地=0.5")
+        p.add_argument("--json", action="store_true", help="結果を JSON で出力")
+        if name == "similar":
+            p.add_argument("--start", type=float, default=None, help="元ファイルのフレーム番号")
+            p.add_argument("--end", type=float, default=None)
+        else:
+            p.add_argument("--at", type=float, nargs="+", required=True, help="ポーズにするフレーム番号（順番どおり）")
+            p.add_argument("--min-gap", type=float, default=0.0, help="秒")
+            p.add_argument("--max-gap", type=float, default=2.0, help="秒")
+    p = sub.add_parser("tag", help="タグ付け")
+    p.add_argument("action", choices=["auto", "add", "remove", "suggest", "accept", "find", "list"])
+    p.add_argument("index")
+    p.add_argument("args", nargs="*")
+    p.add_argument("--min-confidence", type=float, default=0.5, help="提案に出す信頼度の下限（0〜1）")
+    a = ap.parse_args(argv)
+
+    if a.cmd == "build":
+        build_index(a.folder, a.index, prefix=a.prefix, force=a.force, all_takes=not a.first_take_only)
+        return
+    if a.cmd == "skeleton":
+        c = clip_from_fbx(a.fbx, prefix=a.prefix)
+        print(c.body.describe())
+        print("脚（下の末端）: " + (", ".join(e for e, l in zip(c.meta["effectors"], c.meta["lower"]) if l) or "なし"))
+        return
+    idx = MotionIndex(a.index)
+    if a.cmd == "info":
+        print(idx.summary())
+        return
+    if a.cmd in ("similar", "poses"):
+        w = default_weights({kv.split("=")[0]: float(kv.split("=")[1]) for kv in a.weight})
+        same = True if a.same_skeleton else (False if a.other_skeletons else None)
+        q = _load_query(idx, a.query, a.take)
+        if a.cmd == "similar":
+            q = q.slice_frames(a.start, a.end)
+            res = search_similar(idx, q, top=a.top, weights=w, mirror=not a.no_mirror, same_skeleton=same)
+        else:
+            res = search_poses(idx, poses_from_clip(q, a.at), min_gap=a.min_gap, max_gap=a.max_gap, top=a.top,
+                               weights=w, mirror=not a.no_mirror, same_skeleton=same)
+        if a.json:
+            print(json.dumps(res, ensure_ascii=False, indent=1))
+        else:
+            for i, r in enumerate(res):
+                print(_fmt(r, i))
+        return
+    if a.cmd == "tag":
+        store = TagStore(idx.dir)
+        if a.action == "auto":
+            store = tag_index_auto(idx)
+            n = sum(len(v) for v in store.data["auto"].values())
+            print("自動タグ %d 件" % n)
+        elif a.action == "add":
+            clip, s, e, tag = a.args
+            store.add(clip, float(s), float(e), tag)
+            store.save()
+        elif a.action == "remove":
+            store.remove(a.args[0], a.args[1])
+            store.save()
+        elif a.action == "suggest":
+            suggest_tags(idx, min_confidence=a.min_confidence)
+        elif a.action == "accept":
+            store.accept(a.args[0], a.args[1], float(a.args[2]) if len(a.args) > 2 else None)
+            store.save()
+        elif a.action == "find":
+            for t in store.find(a.args[0]):
+                print("%-9s %s  %.0f〜%.0f%s" % (t.get("source"), t["clip"], t["start"], t["end"],
+                                                 "  信頼度 %.2f" % t["confidence"] if "confidence" in t else ""))
+        elif a.action == "list":
+            for t in store.tag_names():
+                print("%s  %d 件" % (t, len(store.find(t))))
+
+
+if __name__ == "__main__":
+    main()

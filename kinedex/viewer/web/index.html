@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>Kinedex</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="topbar">
+  <span class="brand">Kinedex</span>
+  <span id="indexPath" class="path" title="開いているインデックス">インデックス未選択</span>
+  <button id="btnOpenIndex" title="インデックスのフォルダ（index.json のあるフォルダ）を開く">インデックスを開く…</button>
+  <button id="btnBuild" title="FBX のフォルダからインデックスを作る・更新する">作成・更新…</button>
+  <button id="btnOpenFbx" title="インデックスに入れずに FBX を開く（検索のクエリに使える）">FBX を開く…</button>
+  <span class="spacer"></span>
+  <span id="jobStatus" class="job hidden"></span>
+  <button id="btnHelp" title="操作方法（F1）">？</button>
+</header>
+
+<main id="layout">
+  <!-- 左: クリップ一覧 -->
+  <section id="left" class="panel">
+    <div class="panel-head">
+      <input id="filterText" type="search" placeholder="名前で絞り込み">
+      <div class="row">
+        <select id="filterTag" title="タグで絞り込み"><option value="">タグ: すべて</option></select>
+        <select id="filterSkel" title="骨格で絞り込み"><option value="">骨格: すべて</option></select>
+      </div>
+      <div class="muted small" id="clipCount"></div>
+    </div>
+    <ul id="clipList" class="list"></ul>
+  </section>
+
+  <!-- 中央: ビューポートとタイムライン -->
+  <section id="center">
+    <div id="viewport">
+      <canvas id="gl"></canvas>
+      <div id="labels"></div>
+      <div id="vpTitle"></div>
+      <div id="vpTools">
+        <label title="ハブ（体の中心）の通り道を床に描く"><input type="checkbox" id="optTrail" checked>軌跡</label>
+        <label title="接地している末端の下に印を出す"><input type="checkbox" id="optContacts" checked>接地</label>
+        <label title="末端の名前を出す"><input type="checkbox" id="optNames">名前</label>
+        <label title="カメラを体の中心に追従させる"><input type="checkbox" id="optFollow" checked>追従</label>
+        <label title="比較のとき、開始位置と向きをそろえて並べる"><input type="checkbox" id="optAlign" checked>並べる</label>
+        <label title="左右反転で見つかった結果を反転して表示する"><input type="checkbox" id="optMirror" checked>反転を表示</label>
+        <button id="btnEndCompare" class="hidden" title="比較をやめて、このクリップだけを表示">比較をやめる</button>
+      </div>
+      <div id="vpEmpty">左の一覧からクリップを選んでください</div>
+    </div>
+    <div id="timeline">
+      <div class="tl-controls">
+        <button id="btnFirst" title="先頭（Home）">⏮</button>
+        <button id="btnPrev" title="1 コマ戻る（←）">◀|</button>
+        <button id="btnPlay" title="再生・停止（Space）">▶</button>
+        <button id="btnNext" title="1 コマ進む（→）">|▶</button>
+        <button id="btnLast" title="最後（End）">⏭</button>
+        <input id="frameInput" type="number" step="1" title="フレーム（元ファイルの番号）">
+        <span id="frameInfo" class="muted small"></span>
+        <select id="speed" title="再生の速さ">
+          <option value="0.25">×0.25</option><option value="0.5">×0.5</option>
+          <option value="1" selected>×1</option><option value="2">×2</option>
+        </select>
+        <label title="選んだ範囲（なければ全体）をくり返す"><input type="checkbox" id="optLoop" checked>ループ</label>
+        <span class="sep"></span>
+        <span class="muted small">範囲</span>
+        <input id="rangeStart" type="number" step="1" title="範囲の開始（I）">
+        <span>〜</span>
+        <input id="rangeEnd" type="number" step="1" title="範囲の終了（O）">
+        <button id="btnClearRange" title="範囲を消す（Esc）">×</button>
+        <button id="btnPin" title="今のフレームを、複数ポーズの検索のポーズにする（P）">📌 ポーズ</button>
+      </div>
+      <canvas id="tlCanvas"></canvas>
+    </div>
+  </section>
+
+  <!-- 右: タブ -->
+  <section id="right" class="panel">
+    <nav class="tabs">
+      <button data-tab="search" class="active">検索</button>
+      <button data-tab="results">結果 <span id="resultCount" class="badge"></span></button>
+      <button data-tab="tags">タグ</button>
+      <button data-tab="info">情報</button>
+    </nav>
+
+    <div class="tab active" id="tab-search">
+      <div class="seg">
+        <label><input type="radio" name="mode" value="similar" checked>似た動き</label>
+        <label><input type="radio" name="mode" value="poses">複数ポーズ</label>
+      </div>
+      <div class="box">
+        <div class="muted small">クエリ</div>
+        <div id="queryDesc" class="query">クリップを選んで、タイムラインで範囲を選んでください</div>
+      </div>
+      <div class="box" id="posesBox">
+        <div class="muted small">ポーズ（タイムラインで P か 📌 で追加。順番どおりに探す）</div>
+        <ul id="pinList" class="pins"></ul>
+        <div class="row">
+          <label>間隔 <input id="minGap" type="number" step="0.1" value="0" min="0">〜<input id="maxGap" type="number" step="0.1" value="2" min="0"> 秒</label>
+        </div>
+        <div class="row">
+          <label title="速さの比べ方を弱める（ポーズの形を重視）">速さの重み <input id="velW" type="number" step="0.1" value="0.3" min="0"></label>
+        </div>
+      </div>
+      <div class="box">
+        <div class="row">
+          <label>骨格
+            <select id="optSkeleton">
+              <option value="">すべて</option><option value="same">同じ骨格だけ</option><option value="other">違う骨格だけ</option>
+            </select>
+          </label>
+          <label>件数 <input id="optTop" type="number" value="20" min="1" max="200"></label>
+        </div>
+        <label><input type="checkbox" id="optSearchMirror" checked>左右反転した動きも探す</label>
+        <details>
+          <summary>重み（部位ごと）</summary>
+          <div id="weights"></div>
+        </details>
+      </div>
+      <button id="btnSearch" class="primary wide">検索（Ctrl+Enter）</button>
+      <div id="searchMsg" class="muted small"></div>
+    </div>
+
+    <div class="tab" id="tab-results">
+      <div id="resultHead" class="muted small">まだ検索していません</div>
+      <ul id="resultList" class="list results"></ul>
+    </div>
+
+    <div class="tab" id="tab-tags">
+      <div class="box">
+        <div class="muted small">タグを付ける（今の範囲。範囲がなければクリップ全体）</div>
+        <div class="row">
+          <input id="tagInput" list="tagOptions" placeholder="タグ名（例: punch / 歩き）">
+          <button id="btnAddTag" class="primary">付ける</button>
+        </div>
+        <datalist id="tagOptions"></datalist>
+        <details id="presetBox">
+          <summary>タグリストから選ぶ</summary>
+          <div id="presets"></div>
+        </details>
+      </div>
+      <div id="clipTags"></div>
+      <div class="box">
+        <div class="muted small">インデックス全体</div>
+        <div class="row">
+          <button id="btnAutoTags" title="ルール（速さ・接地など）で自動タグを付け直す">自動タグを付け直す</button>
+          <button id="btnSuggest" title="人が付けたタグを、似た動きの区間に提案として広げる">提案を作る</button>
+          <label title="提案に出す信頼度の下限">信頼度 <input id="minConf" type="number" step="0.05" value="0.5" min="0" max="1"></label>
+        </div>
+      </div>
+      <div class="box">
+        <div class="muted small">タグで探す</div>
+        <div class="row">
+          <input id="findTagInput" list="tagOptions" placeholder="タグ名">
+          <button id="btnFindTag">探す</button>
+        </div>
+        <ul id="findTagList" class="list"></ul>
+      </div>
+    </div>
+
+    <div class="tab" id="tab-info">
+      <div id="infoBody" class="muted">クリップを選んでください</div>
+    </div>
+  </section>
+</main>
+
+<!-- フォルダ・ファイルを選ぶ画面 -->
+<div id="dlg" class="modal hidden">
+  <div class="dialog">
+    <div class="dlg-title" id="dlgTitle"></div>
+    <div id="dlgExtra"></div>
+    <div class="row">
+      <button id="dlgUp" title="上のフォルダ">↑</button>
+      <input id="dlgPath" class="grow">
+      <button id="dlgGo">移動</button>
+    </div>
+    <div id="dlgRecent" class="recent"></div>
+    <ul id="dlgList" class="list browse"></ul>
+    <div id="dlgMsg" class="muted small"></div>
+    <div class="row end">
+      <button id="dlgCancel">キャンセル</button>
+      <button id="dlgOk" class="primary">OK</button>
+    </div>
+  </div>
+</div>
+
+<div id="help" class="modal hidden">
+  <div class="dialog">
+    <div class="dlg-title">操作方法</div>
+    <table class="keys">
+      <tr><th>ビューポート</th><td>左ドラッグ: 回転 / 中ドラッグ: 移動 / 右ドラッグ・ホイール: ズーム（Alt を押しながらでも同じ。Maya と同じ操作）<br>F: 体に合わせる</td></tr>
+      <tr><th>再生</th><td>Space: 再生・停止 / ← →: 1 コマ / Home・End: 先頭・最後</td></tr>
+      <tr><th>範囲</th><td>タイムラインを Shift+ドラッグ（または下の段をドラッグ）で範囲を選ぶ / I・O: 今のフレームを開始・終了に / Esc: 範囲を消す</td></tr>
+      <tr><th>検索</th><td>P: 今のフレームをポーズにする（複数ポーズの検索）/ Ctrl+Enter: 検索</td></tr>
+      <tr><th>結果</th><td>結果をクリックすると、クエリ（青）と結果（橙）を並べて同期再生します。結果の区間の長さに合わせて、クエリの再生を伸び縮みさせます。</td></tr>
+      <tr><th>タグ</th><td>タイムラインの帯をクリックすると、その区間を範囲にします。帯の色: 人のタグ=緑 / 自動=灰 / 提案=紫</td></tr>
+      <tr><th>表示</th><td>末端: 左=青・右=赤・中央=黄 / ハブ=白 / 計算から外した骨=暗い灰。接地中の末端の下に緑の輪。大きさは体格 L でそろえています（床の 1 マス = 0.5 L）。</td></tr>
+    </table>
+    <div class="row end"><button id="helpClose" class="primary">閉じる</button></div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

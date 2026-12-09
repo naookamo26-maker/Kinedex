@@ -1,0 +1,595 @@
+# -*- coding: utf-8 -*-
+"""
+server.py ― Kinedex（モーション検索ビューア）の裏側（ローカルの小さな HTTP サーバー）
+
+画面（web/）を配り、motion_search.py / fbx_reader.py を JSON の API で呼ぶ。標準ライブラリ＋numpy だけで動く。
+外からはつながらないように 127.0.0.1 だけで待ち受ける。
+
+    python -m kinedex viewer [インデックスのフォルダ] [--port 8765] [--no-browser] [--browser]
+
+app.py（PySide6 があるとき）は、このサーバーを裏で動かして専用ウィンドウで開く。
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import mimetypes
+import os
+import re
+import sys
+import threading
+import time
+import traceback
+import urllib.parse
+import webbrowser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+WEB = os.path.join(HERE, "web")
+try:
+    from .. import fbx_reader, motion_search as ms
+except ImportError:  # server.py をスクリプトとして直接動かすとき
+    sys.path.insert(0, os.path.dirname(HERE))
+    import fbx_reader  # noqa: E402
+    import motion_search as ms  # noqa: E402
+
+try:
+    from ..version import __version__ as VIEWER_VERSION
+except ImportError:
+    VIEWER_VERSION = "dev"
+EXTERNAL_PREFIX = "外部:"            # インデックスに入れずに開いた FBX のクリップ名の頭
+SETTINGS_PATH = os.path.join(os.path.expanduser("~"), ".kinedex_viewer.json")
+
+
+def _find_tags_md():
+    """motion_tags.md（タグ案）を探す。リポジトリの docs/ か、隣の notes/ に置いてある想定。"""
+    cands = [os.path.join(HERE, "motion_tags.md")]
+    d = HERE
+    for _ in range(4):
+        d = os.path.dirname(d)
+        cands += [os.path.join(d, "docs", "motion_tags.md"), os.path.join(d, "notes", "motion_tags.md")]
+    return next((p for p in cands if os.path.exists(p)), None)
+
+
+def parse_tag_md(path):
+    """motion_tags.md → [{"group": "1. 構造", "tags": [{"tag", "label", "parent"}]}]
+    「- jab（ジャブ）: …」「- loop（ループ）/ oneshot（単発） … R: …」のような行から英字のタグ名を取り出す。"""
+    if not path or not os.path.exists(path):
+        return []
+    groups, cur, parent = [], None, None
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.rstrip("\n")
+            m = re.match(r"^##\s+(.*)", line)
+            if m:
+                cur = {"group": m.group(1).strip(), "tags": []}
+                groups.append(cur)
+                continue
+            m = re.match(r"^(\s*)-\s+(.*)", line)
+            if not m or cur is None:
+                continue
+            indent, body = len(m.group(1)), m.group(2)
+            head = re.split(r"\s…|:\s|：", body)[0]
+            line_label = (re.findall(r"（([^）]*)）", head) or [""])[0]
+            for part in head.split("/"):
+                mm = re.match(r"\s*([A-Za-z][A-Za-z0-9_]*)\s*(?:（([^）]*)）)?", part)
+                if not mm:
+                    continue
+                tag, label = mm.group(1), (mm.group(2) or (line_label if "（" not in part else ""))
+                cur["tags"].append({"tag": tag, "label": label, "parent": parent if indent else None})
+                if not indent:
+                    parent = tag
+    return [g for g in groups if g["tags"]]
+
+
+def _b64(a, dtype=np.float32):
+    return base64.b64encode(np.ascontiguousarray(a, dtype=dtype).tobytes()).decode("ascii")
+
+
+def _rot_to_yup(up, front):
+    """ファイルの上・正面の軸 → ビューア（Y が上、Z が正面）への回転行列"""
+    u = np.asarray(up, dtype=float)
+    f = np.asarray(front, dtype=float)
+    f = f - u * np.dot(f, u)
+    f = f / max(np.linalg.norm(f), 1e-12)
+    x = np.cross(u, f)
+    return np.stack([x, u, f])          # 行がビューアの X, Y, Z
+
+
+class App(object):
+    """ビューアの状態（開いているインデックス・タグ・読み込んだ動きのキャッシュ・裏の処理）。"""
+
+    def __init__(self, index_dir=None):
+        self.lock = threading.RLock()
+        self.index = None
+        self.index_dir = None
+        self.external = {}                 # 名前 → Clip（インデックスの外の FBX）
+        self.motion_cache = {}             # 名前 → API の返り値
+        self.job = {"running": False, "kind": None, "log": [], "error": None, "done_at": None}
+        self.tags_md = _find_tags_md()
+        self.settings = self._load_settings()
+        if index_dir:
+            self.open_index(index_dir, create=False)
+        elif self.settings.get("last_index") and os.path.exists(
+                os.path.join(self.settings["last_index"], "index.json")):
+            try:
+                self.open_index(self.settings["last_index"])
+            except Exception:
+                pass
+
+    # ---- 設定（最近使ったフォルダ）---------------------------------------
+    def _load_settings(self):
+        try:
+            with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+
+    def _save_settings(self):
+        try:
+            with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+                json.dump(self.settings, f, ensure_ascii=False, indent=1)
+        except Exception:
+            pass
+
+    def _remember(self, key, path):
+        lst = [p for p in self.settings.get(key, []) if p != path]
+        self.settings[key] = [path] + lst[:9]
+
+    # ---- インデックス ----------------------------------------------------
+    def open_index(self, index_dir, create=False):
+        index_dir = os.path.abspath(os.path.expanduser(index_dir))
+        with self.lock:
+            self.index = ms.MotionIndex(index_dir, create=create)
+            self.index_dir = index_dir
+            self.motion_cache = {k: v for k, v in self.motion_cache.items() if k.startswith(EXTERNAL_PREFIX)}
+            self.settings["last_index"] = index_dir
+            self._remember("recent_indexes", index_dir)
+            self._save_settings()
+
+    def _need_index(self):
+        if self.index is None:
+            raise ValueError("インデックスを開いてください")
+        return self.index
+
+    def get_clip(self, name):
+        if name in self.external:
+            return self.external[name]
+        return self._need_index().get(name)
+
+    def store(self):
+        return ms.TagStore(self._need_index().dir)
+
+    def state(self):
+        clips = []
+        counts = {}
+        tag_names = set()
+        if self.index is not None:
+            st = self.store()
+            for src in ("user", "auto", "suggested"):
+                for cn, lst in st.data.get(src, {}).items():
+                    lst = self._visible(st, cn, lst) if src == "suggested" else lst
+                    for t in lst:
+                        counts.setdefault(cn, {"user": [], "auto": [], "suggested": 0})
+                        if src == "suggested":
+                            counts[cn]["suggested"] += 1
+                        else:
+                            counts[cn][src].append(t["tag"])
+                        tag_names.add(t["tag"])
+            for name, m in self.index.clips.items():
+                c = counts.get(name, {"user": [], "auto": [], "suggested": 0})
+                clips.append(self._clip_info(name, m, c))
+        for name, clip in self.external.items():
+            clips.append(self._clip_info(name, clip.meta, {"user": [], "auto": [], "suggested": 0}, external=True))
+        clips.sort(key=lambda c: (c["external"] is False, c["name"].lower()))
+        return {
+            "version": VIEWER_VERSION,
+            "index_dir": self.index_dir,
+            "clips": clips,
+            "tag_names": sorted(tag_names | set(ms.TAG_NAMES)),
+            "auto_tag_names": list(ms.TAG_NAMES),
+            "tag_presets": parse_tag_md(self.tags_md),
+            "tags_md": self.tags_md,
+            "feature_names": ms.FEATURE_NAMES,
+            "feature_groups": list(ms.FEATURE_GROUPS),
+            "recent_indexes": self.settings.get("recent_indexes", []),
+            "recent_folders": self.settings.get("recent_folders", []),
+            "job": self.job_state(),
+        }
+
+    @staticmethod
+    def _clip_info(name, m, tags, external=False):
+        return {
+            "name": name, "file": m.get("file"), "take": m.get("take"), "frames": m.get("frames"),
+            "fps": m.get("fps"), "src_fps": m.get("src_fps"), "start": m.get("start"), "end": m.get("end"),
+            "duration": (m.get("frames", 1) - 1) / max(m.get("fps", 30.0), 1e-9),
+            "signature": m.get("signature"), "joints": m.get("joints"),
+            "effectors": len(m.get("effectors", [])), "n_lower": m.get("n_lower", 0),
+            "user_tags": sorted(set(tags["user"])), "auto_tags": sorted(set(tags["auto"])),
+            "suggested": tags["suggested"], "external": external,
+        }
+
+    # ---- 裏の処理（インデックス作成・提案）--------------------------------
+    def job_state(self):
+        j = dict(self.job)
+        j["log"] = list(j["log"][-400:])
+        return j
+
+    def start_job(self, kind, fn):
+        with self.lock:
+            if self.job["running"]:
+                raise ValueError("ほかの処理の途中です（%s）" % self.job["kind"])
+            self.job = {"running": True, "kind": kind, "log": [], "error": None, "done_at": None,
+                        "started_at": time.time()}
+        log = self.job["log"]
+
+        def run():
+            ms._log_sink = log
+            try:
+                fn()
+            except Exception as e:
+                self.job["error"] = str(e)
+                log.append("エラー: %s" % e)
+                traceback.print_exc()
+            finally:
+                ms._log_sink = None
+                self.job["running"] = False
+                self.job["done_at"] = time.time()
+
+        threading.Thread(target=run, daemon=True).start()
+        return self.job_state()
+
+    def build(self, folder, index_dir, force=False, prefix=None):
+        folder = os.path.abspath(os.path.expanduser(folder))
+        index_dir = os.path.abspath(os.path.expanduser(index_dir))
+        if not os.path.isdir(folder):
+            raise ValueError("FBX のフォルダがありません: %s" % folder)
+        self._remember("recent_folders", folder)
+
+        def fn():
+            ms.build_index(folder, index_dir, prefix=prefix or None, force=force)
+            self.open_index(index_dir)
+
+        return self.start_job("インデックス作成", fn)
+
+    def run_auto_tags(self):
+        idx = self._need_index()
+        return self.start_job("自動タグ", lambda: (ms.tag_index_auto(idx), ms._log("自動タグを付け直しました")))
+
+    def run_suggest(self, min_confidence=0.5):
+        idx = self._need_index()
+        return self.start_job("タグの提案", lambda: ms.suggest_tags(idx, min_confidence=min_confidence))
+
+    # ---- 外部の FBX ------------------------------------------------------
+    def load_external(self, path, take=0):
+        path = os.path.abspath(os.path.expanduser(path))
+        clip = ms.clip_from_fbx(path, take=take)
+        name = EXTERNAL_PREFIX + os.path.basename(path) + ("" if not take else "::%s" % clip.meta.get("take"))
+        clip.name = name
+        clip.meta["take_index"] = take
+        with self.lock:
+            self.external[name] = clip
+            self.motion_cache.pop(name, None)
+        return {"name": name}
+
+    # ---- 動き（再生用の骨の位置）------------------------------------------
+    def motion(self, name):
+        if name in self.motion_cache:
+            return self.motion_cache[name]
+        clip = self.get_clip(name)
+        m = clip.meta
+        path = m.get("file")
+        if not path or not os.path.exists(path):
+            raise ValueError("元の FBX が見つかりません: %s" % path)
+        scene = fbx_reader.load_fbx(path)
+        take = m.get("take_index", m.get("take") or 0)
+        sk = fbx_reader.sample_skeleton(scene, take, m.get("fps", ms.SAMPLE_FPS))
+        sub = ms.extract_clip(sk, clip.name)
+        body = sub.body
+        P = sk["P"].astype(float)                       # (T, J, 3)
+        R = _rot_to_yup(body.up, body.fwd_default)
+        L = float(body.L)
+        g = float(sub.meta["ground"])
+        P = (P @ R.T) / L
+        P[..., 1] -= g / L
+        fwd = body.forward_series(sk["P"][:, [sk["names"].index(k) for k in body.keys]]) @ R.T
+        names = list(sk["names"])
+        jidx = {n: i for i, n in enumerate(names)}
+        parents = [jidx.get(sk["parent_of"].get(n), -1) if sk["parent_of"].get(n) in jidx else -1 for n in names]
+        # 骨ごとの役割（0=ふつう, 1=末端のまとまり, 2=ハブ, 3=計算から外した骨）と、末端の番号・左右
+        role = np.zeros(len(names), dtype=int)
+        eff_of = np.full(len(names), -1, dtype=int)
+        used = set(body.keys)
+        for n in names:
+            if n not in used:
+                role[jidx[n]] = 3
+        for ei, e in enumerate(body.effectors):
+            for mbr in body.members[e]:
+                role[jidx[mbr]] = 1
+                eff_of[jidx[mbr]] = ei
+        role[jidx[body.hub]] = 2
+        T = len(P)
+        n = min(T, len(clip.F))
+        out = {
+            "name": clip.name, "file": path, "take": sk["take"], "fps": sk["fps"], "src_fps": sk["src_fps"],
+            "frames": int(T), "src_frames": [float(x) for x in sk["src_frames"]],
+            "joints": names, "parents": parents, "role": role.tolist(), "effector_of": eff_of.tolist(),
+            "effectors": [{"name": e, "side": body.side[e], "lower": bool(sub.meta["lower"][i]),
+                           "joint": jidx[e]} for i, e in enumerate(body.effectors)],
+            "hub": jidx[body.hub], "L": L, "unit_scale": sk.get("unit_scale"),
+            "positions": _b64(P.reshape(T, -1)),
+            "forward": _b64(fwd[:, [0, 2]]),
+            "contacts": _b64(sub.contacts[:n], np.uint8),
+            "features": _b64(sub.F[:n]),
+            "feature_names": ms.FEATURE_NAMES,
+            "describe": body.describe(),
+        }
+        with self.lock:
+            self.motion_cache[name] = out
+            while len(self.motion_cache) > 64:
+                self.motion_cache.pop(next(iter(self.motion_cache)))
+        return out
+
+    # ---- 検索 ------------------------------------------------------------
+    @staticmethod
+    def _same(v):
+        return {"same": True, "other": False}.get(v)
+
+    @staticmethod
+    def _weights(groups):
+        groups = {k: float(v) for k, v in (groups or {}).items() if float(v) != 1.0}
+        return ms.default_weights(groups) if groups else None
+
+    def search_similar(self, p):
+        idx = self._need_index()
+        clip = self.get_clip(p["clip"])
+        q = clip.slice_frames(p.get("start"), p.get("end"))
+        t0 = time.time()
+        with self.lock:
+            res = ms.search_similar(idx, q, top=int(p.get("top", 20)), weights=self._weights(p.get("weights")),
+                                    mirror=bool(p.get("mirror", True)), same_skeleton=self._same(p.get("skeleton")),
+                                    exclude=p.get("exclude") or None, include=p.get("include") or None,
+                                    per_clip=int(p.get("per_clip", 2)))
+        return {"results": res, "seconds": time.time() - t0, "query_frames": len(q)}
+
+    def search_poses(self, p):
+        idx = self._need_index()
+        clip = self.get_clip(p["clip"])
+        frames = [float(f) for f in p["frames"]]
+        if not frames:
+            raise ValueError("ポーズのフレームを 1 つ以上ピン留めしてください")
+        t0 = time.time()
+        with self.lock:
+            res = ms.search_poses(idx, ms.poses_from_clip(clip, frames), min_gap=float(p.get("min_gap", 0.0)),
+                                  max_gap=float(p.get("max_gap", 2.0)), top=int(p.get("top", 20)),
+                                  weights=self._weights(p.get("weights")), mirror=bool(p.get("mirror", True)),
+                                  same_skeleton=self._same(p.get("skeleton")),
+                                  velocity_weight=float(p.get("velocity_weight", 0.3)))
+        return {"results": res, "seconds": time.time() - t0}
+
+    # ---- タグ ------------------------------------------------------------
+    @staticmethod
+    def _visible(st, clip, lst):
+        """却下した提案を隠す（suggest_tags を作り直しても、却下した区間と重なる同じタグは出さない）。"""
+        rej = st.data.get("rejected", {}).get(clip, [])
+        out = []
+        for t in lst:
+            if any(r["tag"] == t["tag"] and ms._overlap(r["start"], r["end"], t["start"], t["end"]) >
+                   0.5 * max(t["end"] - t["start"], 1e-9) for r in rej):
+                continue
+            out.append(t)
+        return out
+
+    def tags(self, clip):
+        if clip.startswith(EXTERNAL_PREFIX):
+            return {"user": [], "auto": [], "suggested": []}
+        st = self.store()
+        return {"user": st.data["user"].get(clip, []), "auto": st.data["auto"].get(clip, []),
+                "suggested": self._visible(st, clip, st.data["suggested"].get(clip, []))}
+
+    def tag_op(self, op, p):
+        clip = p["clip"]
+        if clip.startswith(EXTERNAL_PREFIX):
+            raise ValueError("インデックスの外のクリップにはタグを付けられません")
+        with self.lock:
+            st = self.store()
+            if op == "add":
+                tag = str(p["tag"]).strip()
+                if not tag:
+                    raise ValueError("タグの名前が空です")
+                a, b = sorted((float(p["start"]), float(p["end"])))
+                st.add(clip, a, b, tag)
+            elif op == "remove":
+                st.remove(clip, p["tag"], float(p["start"]) if p.get("start") is not None else None)
+                st.data["user"] = {k: v for k, v in st.data["user"].items() if v}
+            elif op == "accept":
+                st.accept(clip, p["tag"], p.get("start"))
+            elif op == "reject":
+                sug = st.data["suggested"].get(clip, [])
+                hit = [t for t in sug if t["tag"] == p["tag"] and abs(t["start"] - float(p["start"])) < 1e-6]
+                st.data["suggested"][clip] = [t for t in sug if t not in hit]
+                rej = st.data.setdefault("rejected", {}).setdefault(clip, [])
+                for t in hit:
+                    rej.append({"tag": t["tag"], "start": t["start"], "end": t["end"], "at": time.time()})
+            elif op == "accept_auto":
+                # 自動タグを人のタグとして写す（auto のほうは残る。付け直しても人のタグは消えない）
+                a = next((t for t in st.data["auto"].get(clip, []) if t["tag"] == p["tag"]
+                          and abs(t["start"] - float(p["start"])) < 1e-6), None)
+                if a is None:
+                    raise ValueError("自動タグが見つかりません")
+                st.add(clip, a["start"], a["end"], a["tag"])
+            else:
+                raise ValueError("不明な操作: %s" % op)
+            st.save()
+        return self.tags(clip)
+
+    def find_tag(self, tag):
+        st = self.store()
+        res = st.find(tag)
+        res = [t for t in res if t.get("source") != "suggested" or self._visible(st, t["clip"], [t])]
+        return {"results": res}
+
+    # ---- フォルダの中を見る（パスの入力の手助け）---------------------------
+    @staticmethod
+    def list_dir(path):
+        path = os.path.abspath(os.path.expanduser(path or os.path.expanduser("~")))
+        if not os.path.isdir(path):
+            path = os.path.dirname(path)
+        dirs, files = [], []
+        try:
+            for e in sorted(os.scandir(path), key=lambda e: e.name.lower()):
+                if e.name.startswith("."):
+                    continue
+                if e.is_dir():
+                    dirs.append(e.name)
+                elif e.name.lower().endswith(".fbx"):
+                    files.append(e.name)
+        except PermissionError:
+            pass
+        parent = os.path.dirname(path)
+        drives = []
+        if os.name == "nt":
+            drives = ["%s:\\" % c for c in "CDEFGHIJKLMNOPQRSTUVWXYZ" if os.path.exists("%s:\\" % c)]
+        return {"path": path, "parent": parent if parent != path else None, "dirs": dirs, "files": files,
+                "is_index": os.path.exists(os.path.join(path, "index.json")), "drives": drives}
+
+
+# =============================================================================
+#  HTTP
+# =============================================================================
+class Handler(BaseHTTPRequestHandler):
+    app = None
+    server_version = "Kinedex/" + VIEWER_VERSION
+
+    def log_message(self, fmt, *args):  # 1 リクエストごとのログは出さない
+        pass
+
+    def _send(self, code, body, ctype):
+        data = body if isinstance(body, bytes) else body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _json(self, obj, code=200):
+        self._send(code, json.dumps(obj, ensure_ascii=False), "application/json; charset=utf-8")
+
+    def _host_ok(self):
+        host = (self.headers.get("Host") or "").split(":")[0]
+        return host in ("127.0.0.1", "localhost")
+
+    def do_GET(self):
+        if not self._host_ok():
+            return self._send(403, "forbidden", "text/plain")
+        u = urllib.parse.urlparse(self.path)
+        q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+        if u.path.startswith("/api/"):
+            return self._api("GET", u.path[5:], q)
+        rel = urllib.parse.unquote(u.path.lstrip("/")) or "index.html"
+        full = os.path.realpath(os.path.join(WEB, rel))
+        if not full.startswith(os.path.realpath(WEB) + os.sep) or not os.path.isfile(full):
+            return self._send(404, "not found", "text/plain")
+        ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
+        if full.endswith(".js"):
+            ctype = "text/javascript"
+        if ctype.startswith("text/"):
+            ctype += "; charset=utf-8"
+        with open(full, "rb") as f:
+            self._send(200, f.read(), ctype)
+
+    def do_POST(self):
+        if not self._host_ok():
+            return self._send(403, "forbidden", "text/plain")
+        u = urllib.parse.urlparse(self.path)
+        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            body = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+        except ValueError:
+            return self._json({"error": "JSON が読めません"}, 400)
+        return self._api("POST", u.path[5:], body)
+
+    def _api(self, method, route, p):
+        a = self.app
+        try:
+            if route == "state":
+                r = a.state()
+            elif route == "job":
+                r = a.job_state()
+            elif route == "motion":
+                r = a.motion(p["clip"])
+            elif route == "tags":
+                r = a.tags(p["clip"])
+            elif route == "find_tag":
+                r = a.find_tag(p["tag"])
+            elif route == "ls":
+                r = a.list_dir(p.get("path"))
+            elif method != "POST":
+                return self._json({"error": "不明な API: %s" % route}, 404)
+            elif route == "open":
+                a.open_index(p["index_dir"])
+                r = a.state()
+            elif route == "build":
+                r = a.build(p["folder"], p["index_dir"], bool(p.get("force")), p.get("prefix"))
+            elif route == "load_fbx":
+                r = a.load_external(p["path"], int(p.get("take", 0)))
+            elif route == "search/similar":
+                r = a.search_similar(p)
+            elif route == "search/poses":
+                r = a.search_poses(p)
+            elif route == "tags/auto":
+                r = a.run_auto_tags()
+            elif route == "tags/suggest":
+                r = a.run_suggest(float(p.get("min_confidence", 0.5)))
+            elif route.startswith("tags/"):
+                r = a.tag_op(route[5:], p)
+            else:
+                return self._json({"error": "不明な API: %s" % route}, 404)
+            return self._json(r)
+        except KeyError as e:
+            return self._json({"error": "見つかりません: %s" % e}, 400)
+        except (ValueError, fbx_reader.FbxError, RuntimeError, OSError) as e:
+            return self._json({"error": str(e)}, 400)
+        except Exception as e:  # 想定外は 500 で返し、ログに残す
+            traceback.print_exc()
+            return self._json({"error": "%s: %s" % (type(e).__name__, e)}, 500)
+
+
+def make_server(index_dir=None, port=8765):
+    app = App(index_dir)
+    handler = type("BoundHandler", (Handler,), {"app": app})
+    for p in [port] + list(range(port + 1, port + 20)) + [0]:
+        try:
+            httpd = ThreadingHTTPServer(("127.0.0.1", p), handler)
+            break
+        except OSError:
+            continue
+    httpd.daemon_threads = True
+    httpd.app = app
+    return httpd
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="kinedex viewer", description="Kinedex のビューア（ブラウザで開く）")
+    ap.add_argument("index", nargs="?", help="開くインデックスのフォルダ（省略時は前回のもの）")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--no-browser", action="store_true", help="ブラウザを開かない")
+    a = ap.parse_args(argv)
+    httpd = make_server(a.index, a.port)
+    url = "http://127.0.0.1:%d/" % httpd.server_address[1]
+    print("Kinedex ビューア %s: %s （Ctrl+C で終了）" % (VIEWER_VERSION, url))
+    if not a.no_browser:
+        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
