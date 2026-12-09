@@ -34,7 +34,9 @@ def run_window(url, title):
 
     class Page(QWebEnginePage):
         def javaScriptConsoleMessage(self, level, msg, line, src):  # 画面のエラーを端末に出す
-            if level >= QWebEnginePage.JavaScriptConsoleMessageLevel.WarningMessageLevel:
+            # PySide6 の版によって列挙型どうしを >= で比べられないので、数値にして比べる
+            warn = QWebEnginePage.JavaScriptConsoleMessageLevel.WarningMessageLevel
+            if getattr(level, "value", level) >= getattr(warn, "value", warn):
                 print("[web] %s (%s:%s)" % (msg, src, line))
 
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)

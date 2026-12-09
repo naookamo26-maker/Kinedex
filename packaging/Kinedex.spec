@@ -7,6 +7,7 @@
 # _internal/kinedex/viewer/web に置かれ、server.py が __file__ からたどって見つける。
 # アイコン（kinedex/viewer/icon/kinedex.ico）は exe のアイコンにし、ウィンドウのアイコン用に同梱もする。
 import os
+import re
 
 ROOT = os.path.abspath(os.path.join(SPECPATH, ".."))
 VIEWER = os.path.join(ROOT, "kinedex", "viewer")
@@ -57,7 +58,28 @@ def keep(dest):
     return True
 
 
-a.datas = [x for x in a.datas if keep(x[0])]
+# PySide6 のフックは Qt の部品を広く集めるので、画面（QtWebEngine + QtWidgets）に要らないものを外す。
+# 外すのは QtWebEngine・QtWidgets・プラットフォームのプラグインのどれからも読まれない部品だけ
+# （QtQuick・QtQml は QtWebEngine が読むので残す）。QML のファイルは使わないので全部外す。
+# 外した部品を読む部品・プラグイン（PDF・仮想キーボード・GPS など）も一緒に外す。
+UNUSED_QT = re.compile(
+    r"Qt6(3D|Quick3D|QuickControls2|QuickDialogs2|QuickTemplates2|QuickParticles|QuickTimeline|QuickEffects|"
+    r"QuickVectorImage|QuickLayouts|QuickShapes|Charts|Graphs|DataVisualization|Location|Multimedia|SpatialAudio|"
+    r"RemoteObjects|Pdf|Labs|ShaderTools|Sensors|Serial|Scxml|StateMachine|TextToSpeech|VirtualKeyboard|"
+    r"Bluetooth|Nfc|Test|Designer|Help|Sql|Core5Compat|WaylandCompositor|HttpServer|WebSockets|WebView|"
+    r"Protobuf|Grpc|OpenGLWidgets|UiTools|NetworkAuth|QuickTest|QmlLocalStorage|QmlXmlListModel|QmlDesignSupport|"
+    r"WebEngineQuick|WebChannelQuick|PositioningQuick)"
+    r"|qtvirtualkeyboard|qpdf|qtposition_", re.I)
+
+
+def unused(dest):
+    d = dest.replace("\\", "/")
+    name = d.rsplit("/", 1)[-1]
+    return "/qml/" in "/" + d or "/plugins/qmltooling/" in d or bool(UNUSED_QT.search(name))
+
+
+a.datas = [x for x in a.datas if keep(x[0]) and not unused(x[0])]
+a.binaries = [x for x in a.binaries if not unused(x[0])]
 pyz = PYZ(a.pure)
 exe = EXE(
     pyz,
