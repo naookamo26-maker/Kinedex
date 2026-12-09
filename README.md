@@ -22,6 +22,7 @@
 
 - Python 3.10 以降と numpy（`pip install numpy`）
 - 専用ウィンドウで開くときは PySide6（`pip install PySide6`）。無ければブラウザ（Chrome・Edge）で開きます。
+- Python の無い PC には、exe を作って配れます（[exe を作る](#exe-を作るwindows)）。
 
 ## 始め方
 
@@ -148,6 +149,15 @@ idx, status = wsp.Workspace("D:/project/all.kinedex.json").open()        # 複�
 | 0.5.0 | 特徴量を 1 ファイル（`features.npz`）にまとめ、読み込みと検索を速くする | そのまま読め、次の作成・更新で新しい形式に移ります |
 | 0.4.0 | 特徴量に「羽ばたき」の 2 次元を足す | 0.3.0 までのものは、次の作成で作り直されます |
 
+## exe を作る（Windows）
+
+```
+python build.py --install       # 1 回目だけ（numpy・PySide6・PyInstaller を入れる）
+python build.py                 # dist/Kinedex-<バージョン>-windows.zip ができます
+```
+
+zip（中の `Kinedex.exe` と `_internal/`）をフォルダごと配れば、Python の無い PC でもビューアが開けます。詳しくは [docs/packaging.md](docs/packaging.md) にあります。
+
 ## 開発
 
 ```
@@ -156,8 +166,8 @@ python -m unittest tests.test_viewer      # ビューアの API
 node --check kinedex/viewer/web/app.js    # 画面の JS の構文
 ```
 
-PR では GitHub Actions が、Ubuntu と Windows・Python 3.10 と 3.13 で同じテストを回します。作業のルール（ファイルの分け方・バージョンの上げ方・PR の出し方）は [CLAUDE.md](CLAUDE.md) にあります。
+PR では GitHub Actions が、Ubuntu と Windows・Python 3.10 と 3.13 で同じテストを回します。作業のルール（ファイルの分け方・バージョンの上げ方・exe の確かめ方・PR の出し方）は [CLAUDE.md](CLAUDE.md) にあります。
 
 ## ライセンス
 
-同梱している three.js のライセンスは [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) を見てください。
+同梱している three.js と、exe に入れるもの（Python・numpy・PySide6 など）のライセンスは [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) を見てください。

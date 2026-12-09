@@ -18,6 +18,8 @@
 | `kinedex/viewer/app.py` | 専用ウィンドウ（PySide6 があるとき）かブラウザで開く |
 | `kinedex/viewer/web/` | 画面（`index.html`・`app.js`・`style.css`、three.js は `vendor/` に同梱） |
 | `docs/` | 検索のしくみと実験の記録（`motion_search.md`）、タグの案（`motion_tags.md`）、README の画像（`images/`） |
+| `kinedex/viewer/icon/` | アイコン（元の絵は SVG。`kinedex.ico` は `packaging/make_icon.py` で作る） |
+| `build.py`・`packaging/` | Windows の exe を作る（PyInstaller。設定は `packaging/Kinedex.spec`、説明は `docs/packaging.md`） |
 | `tests/` | テスト（`synth.py` が合成のモーションと FBX を作る） |
 
 - `fbx_reader.py`・`motion_search.py`・`query.py`・`workspace.py` は、パッケージの外でも同じフォルダに写せば使えるようにしておく（Maya やほかの環境に写して使うため）。標準ライブラリと numpy 以外に依存しない。ほかのファイルを読むときは `try: from . import motion_search as ms` / `except ImportError: import motion_search as ms` の形にする。
@@ -54,6 +56,14 @@ node --check kinedex/viewer/web/app.js    # 画面の JS の構文
 - PR では GitHub Actions（`.github/workflows/test.yml`）が、Ubuntu と Windows・Python 3.10 と 3.13 で上の 3 つを回す。通ってからマージする。
 - 機能を足したら、検索は `tests/test_motion_search.py`、API は `tests/test_viewer.py` にテストを足す。実際の FBX はリポジトリに入れず、`tests/synth.py` で作る。
 - 画面を変えたときは、ブラウザで実際に開いて確かめる（`python -m kinedex viewer --browser`）。
+
+## exe のビルド
+
+機能を足した・変えた PR では、exe（`python build.py`、設定は `packaging/Kinedex.spec`）に足りないものと要らないものが無いかを確かめる。
+
+- 足りないもの: 新しい画面のファイル・データファイル・後から import するモジュール・新しく使う Qt の部品が exe に入るか。`python build.py` の「できた exe を確かめる」が通ること（画面のファイルがすべて同梱され、exe が起きて画面と API が返る）。新しい API を足したら、`check_exe` で叩くパスにも足す。
+- 要らないもの: 「大きいもの」の一覧に、画面に使わない部品が増えていないか。増えていたら spec の `UNUSED_QT` などで外し、残した部品が外した部品を読まないことを確かめる（docs/packaging.md）。
+- 同梱するライブラリを足したら、`THIRD_PARTY_LICENSES.md` にライセンスを書く。
 
 ## ドキュメント
 
