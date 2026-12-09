@@ -73,6 +73,7 @@ import argparse
 import fnmatch
 import glob
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -91,9 +92,10 @@ except ImportError:
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         import fbx_reader
 
-INDEX_VERSION = 1
+INDEX_VERSION = 2          # 2: 特徴量を features.npz の 1 ファイルにまとめる（1: clips/*.npz も読める）
 FEATURE_VERSION = 3
 SAMPLE_FPS = 30.0
+BUILD_SAVE_SEC = 30.0      # インデックス作成の途中で保存する間隔（秒）
 DEFAULT_IGNORE = ("*twist*", "*roll*", "*helper*", "*corrective*", "*_cor_*", "*adjust*", "*_end_site*",
                   # IK・コントロール用の骨（スキンには使われない。メッシュの無い骨だけの FBX でも名前で外す）
                   "ik_*", "ik-*", "ik.*", "*_ik", "*_ik_*", "*-ik", "*-ik-*", "*.ik",
@@ -702,79 +704,197 @@ def clip_from_fbx(path, take=0, fps=SAMPLE_FPS, prefix=None, ignore=DEFAULT_IGNO
     return extract_clip(sk, name or os.path.basename(path), ignore, {"file": os.path.abspath(path)})
 
 
+def _small_float(x):
+    """float16 に収まれば float16 にする（特徴量は L や秒で割った値なので、ふつうは収まる）。"""
+    x = np.asarray(x, dtype=np.float32)
+    if x.size == 0 or float(np.nanmax(np.abs(x))) < 60000.0:
+        return x.astype(np.float16)
+    return x
+
+
+def _write_pack(path, clips):
+    """クリップの特徴量を 1 ファイル（圧縮しない npz）に書く。一時ファイルに書いてから置き換える。"""
+    def cat(arrs, width, dtype):
+        arrs = [np.asarray(a, dtype=dtype).reshape(-1) for a in arrs]
+        return np.concatenate(arrs) if arrs else np.zeros(0, dtype=dtype)
+    names = [c.name for c in clips]
+    data = {
+        "names": np.frombuffer(json.dumps(names, ensure_ascii=False).encode("utf-8"), dtype=np.uint8),
+        "frames": np.array([len(c) for c in clips], dtype=np.int64),
+        "detail_dims": np.array([c.detail.shape[1] if c.detail.ndim == 2 else 0 for c in clips], dtype=np.int64),
+        "contact_dims": np.array([c.contacts.shape[1] if c.contacts.ndim == 2 else 0 for c in clips], dtype=np.int64),
+        "F": _small_float(np.concatenate([c.F for c in clips]) if clips else np.zeros((0, NF))),
+        "detail": _small_float(cat([c.detail for c in clips], None, np.float32)),
+        "contacts": cat([c.contacts for c in clips], None, bool),
+        "src_frames": cat([c.src_frames for c in clips], None, np.float64),
+    }
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        np.savez(f, **data)
+    os.replace(tmp, path)
+
+
+def _read_pack(path):
+    """_write_pack で書いたファイル → {名前: (F, detail, contacts, src_frames)}。配列は大きな配列の一部（ビュー）。"""
+    with np.load(path) as z:
+        names = json.loads(z["names"].tobytes().decode("utf-8"))
+        T, ED, EC = z["frames"], z["detail_dims"], z["contact_dims"]
+        F = z["F"].astype(np.float32)
+        D = z["detail"].astype(np.float32)
+        C = z["contacts"].astype(bool)
+        S = z["src_frames"].astype(np.float64)
+    out = {}
+    r = d = c = 0
+    for i, n in enumerate(names):
+        t, ed, ec = int(T[i]), int(ED[i]), int(EC[i])
+        out[n] = (F[r:r + t], D[d:d + t * ed].reshape(t, ed), C[c:c + t * ec].reshape(t, ec), S[r:r + t])
+        r, d, c = r + t, d + t * ed, c + t * ec
+    return out
+
+
 # =============================================================================
 #  インデックス
 # =============================================================================
 class MotionIndex(object):
-    """フォルダに index.json（一覧）と clips/*.npz（特徴量）を置く。"""
+    """フォルダに index.json（一覧）と features.npz（全クリップの特徴量をまとめたもの）を置く。
+
+    features.npz は圧縮しない npz。全クリップの配列を縦につなげて持つ（F・detail は float16）。
+    クリップを 1 本ずつ開くより速く読め、float16 で大きさがほぼ半分になる。
+    初めてクリップを使うときに全部を読み、save() のときに全部を書き直す。
+    古い形式（INDEX_VERSION 1: clips/*.npz）も読め、次の save() で新しい形式に移す。"""
+
+    PACK_NAME = "features.npz"
 
     def __init__(self, index_dir, create=False):
         self.dir = index_dir
         self.manifest_path = os.path.join(index_dir, "index.json")
+        self.pack_path = os.path.join(index_dir, self.PACK_NAME)
         self.clips = {}
         self._cache = {}
         self._stats = None
+        self._packed_cache = None
+        self._loaded = False
+        self._dirty = False
+        self._legacy = False
         if os.path.exists(self.manifest_path):
             with open(self.manifest_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if data.get("tool") != "motion_search":
                 raise ValueError("motion_search のインデックスではありません: %s" % index_dir)
-            if data.get("version", 0) != INDEX_VERSION:
+            version = data.get("version", 0)
+            if version not in (1, INDEX_VERSION):
                 raise ValueError("インデックスの形式が古いので、作り直してください（build --force）: %s" % index_dir)
+            self._legacy = version == 1
+            self._dirty = self._legacy
             self.clips = data.get("clips", {})
         elif not create:
             raise ValueError("インデックスがありません: %s" % index_dir)
 
     def _npz(self, name):
+        """古い形式（INDEX_VERSION 1）のクリップごとのファイル"""
         return os.path.join(self.dir, "clips", hashlib.sha1(name.encode("utf-8")).hexdigest()[:20] + ".npz")
+
+    def _changed(self):
+        self._stats = None
+        self._packed_cache = None
+        self._dirty = True
+
+    def _load_all(self):
+        """まだ読んでいないクリップを、まとめたファイル（古い形式ならクリップごとのファイル）から読む。"""
+        if self._loaded:
+            return
+        missing = [n for n in self.clips if n not in self._cache]
+        if missing and self._legacy:
+            for n in missing:
+                self._cache[n] = Clip.load(n, self.clips[n], self._npz(n))
+        elif missing:
+            pack = _read_pack(self.pack_path) if os.path.exists(self.pack_path) else {}
+            for n in missing:
+                if n in pack:
+                    self._cache[n] = Clip(n, self.clips[n], *pack[n])
+                else:  # 一覧だけ書けて特徴量を書く前に止まったときなど。一覧から外す（次の build で入れ直す）
+                    self.clips.pop(n)
+                    self._dirty = True
+        self._loaded = True
 
     def save(self):
         os.makedirs(self.dir, exist_ok=True)
+        if self._dirty:
+            self._load_all()
+            names = self.names()
+            _write_pack(self.pack_path, [self._cache[n] for n in names])
         tmp = self.manifest_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"tool": "motion_search", "version": INDEX_VERSION, "clips": self.clips}, f,
                       ensure_ascii=False, indent=1)
         os.replace(tmp, self.manifest_path)
+        if self._dirty and self._legacy:     # 古い形式のファイルを消す
+            for n in os.listdir(os.path.join(self.dir, "clips")) if os.path.isdir(os.path.join(self.dir, "clips")) else []:
+                if n.endswith(".npz"):
+                    os.remove(os.path.join(self.dir, "clips", n))
+            try:
+                os.rmdir(os.path.join(self.dir, "clips"))
+            except OSError:
+                pass
+            self._legacy = False
+        self._dirty = False
 
     def add(self, clip):
-        os.makedirs(os.path.join(self.dir, "clips"), exist_ok=True)
-        clip.save(self._npz(clip.name))
+        self._load_all()
         self.clips[clip.name] = clip.meta
         self._cache[clip.name] = clip
-        self._stats = None
+        self._changed()
 
     def remove(self, name):
+        self._load_all()
         self.clips.pop(name, None)
         self._cache.pop(name, None)
-        p = self._npz(name)
-        if os.path.exists(p):
-            os.remove(p)
-        self._stats = None
+        self._changed()
 
     def names(self):
         return sorted(self.clips)
 
     def get(self, name):
+        if name not in self.clips:
+            raise KeyError("クリップがありません: %s" % name)
         if name not in self._cache:
-            if name not in self.clips:
-                raise KeyError("クリップがありません: %s" % name)
-            self._cache[name] = Clip.load(name, self.clips[name], self._npz(name))
+            self._load_all()
         return self._cache[name]
 
     def all(self):
-        return [self.get(n) for n in self.names()]
+        self._load_all()
+        return [self._cache[n] for n in self.names()]
+
+    def packed(self):
+        """全クリップの特徴量を縦につなげたもの（検索でまとめて計算するため）。
+        戻り値: dict(names, pos=名前→番号, off=(N+1,) 各クリップの開始行, F=(総フレーム, NF) float32)"""
+        if self._packed_cache is None:
+            clips = self.all()
+            lens = np.array([len(c) for c in clips], dtype=np.int64)
+            off = np.concatenate([[0], np.cumsum(lens)]).astype(np.int64)
+            F = np.concatenate([c.F for c in clips]) if clips else np.zeros((0, NF), dtype=np.float32)
+            self._packed_cache = {"names": [c.name for c in clips], "pos": {c.name: i for i, c in enumerate(clips)},
+                                  "off": off, "F": F}
+        return self._packed_cache
 
     def stats(self):
         """特徴量の平均と標準偏差（左右反転も含めて計算し、左右で同じ尺度にする）。"""
         if self._stats is None:
-            Fs = [c.F for c in self.all()]
-            if not Fs:
+            F = self.packed()["F"]
+            if not len(self.clips):
                 raise ValueError("インデックスが空です")
-            X = np.concatenate(Fs + [mirror_features(f) for f in Fs]).astype(float)
-            mu = X.mean(axis=0)
+            # 元と左右反転（符号を変えるだけ）を合わせた平均・標準偏差。大きな配列を作らないよう、少しずつ足す
+            step = 200000
+            n = 2 * len(F)
+            s1 = sum(F[i:i + step].sum(axis=0, dtype=float) for i in range(0, len(F), step))
+            mu = s1 * (1.0 + MIRROR_SIGN) / n
+            s2 = np.zeros(NF)
+            for i in range(0, len(F), step):
+                X = F[i:i + step].astype(float)
+                s2 += ((X - mu) ** 2).sum(axis=0) + ((X * MIRROR_SIGN - mu) ** 2).sum(axis=0)
             floor = np.full(NF, SD_FLOOR)
             floor[list(SD_FLOOR_DIMS)] = list(SD_FLOOR_DIMS.values())
-            sd = np.maximum(X.std(axis=0), floor)
+            sd = np.maximum(np.sqrt(s2 / n), floor)
             self._stats = (mu, sd)
         return self._stats
 
@@ -810,7 +930,7 @@ def build_index(folder, index_dir, patterns=("*.fbx",), recursive=True, prefix=N
         raise RuntimeError("FBX が見つかりません: %s" % folder)
     seen = set()
     n_new = n_skip = n_fail = 0
-    t_start = time.time()
+    t_start = t_saved = time.time()
     for i, path in enumerate(files):
         rel = os.path.relpath(path, folder).replace("\\", "/")
         st = os.stat(path)
@@ -849,8 +969,9 @@ def build_index(folder, index_dir, patterns=("*.fbx",), recursive=True, prefix=N
         except Exception as e:  # 1ファイルの失敗で全体を止めない
             n_fail += 1
             _log("(%d/%d) スキップ: %s (%s)" % (i + 1, len(files), rel, e))
-        if (i + 1) % 20 == 0:
+        if time.time() - t_saved > BUILD_SAVE_SEC:   # 途中で止まっても、そこまでの分が残るように
             idx.save()
+            t_saved = time.time()
     if prune:
         for n in [n for n in idx.clips if n not in seen and str(idx.clips[n].get("file", "")).startswith(folder)]:
             idx.remove(n)
@@ -968,6 +1089,80 @@ def _filter_clips(index, query, same_skeleton=None, exclude=None, include=None):
     return out
 
 
+def _filter_ids(index, query, same_skeleton=None, exclude=None, include=None):
+    """_filter_clips と同じ条件で、index.packed() の中の番号を返す。"""
+    pos = index.packed()["pos"]
+    return [pos[c.name] for c in _filter_clips(index, query, same_skeleton, exclude, include)]
+
+
+def _chunks(index, ids, max_rows):
+    """選んだクリップを、合計の行数が max_rows 前後のまとまりに分けてつなげる。
+    戻り値（まとまりごと）: (クリップの番号, まとまりの中の各クリップの開始行, 長さ, つなげた F)"""
+    pk = index.packed()
+    off = pk["off"]
+    ids = np.asarray(ids, dtype=np.int64)
+    if not len(ids):
+        return
+    lens = off[ids + 1] - off[ids]
+    group = np.cumsum(lens) // max(int(max_rows), 1)
+    for g in np.unique(group):
+        k = ids[group == g]
+        ln = lens[group == g]
+        st = np.concatenate([[0], np.cumsum(ln)[:-1]]).astype(np.int64)
+        rows = np.repeat(off[k] - st, ln) + np.arange(int(ln.sum()), dtype=np.int64)
+        yield k, st, ln, pk["F"][rows]
+
+
+def _cumsum0(Z):
+    """先頭に 0 の行を足した累積和（列ごとに連続したメモリで計算するほうが速い）"""
+    c = np.zeros((len(Z) + 1, Z.shape[1]))
+    c[1:] = np.cumsum(np.asfortranarray(Z), axis=0)
+    return c
+
+
+def _window_min(C, loc, st, ln, lo, hi):
+    """各行 t について、同じクリップの中の C[t - o]（lo <= o <= hi）の最小値と、その行 t - o。
+    同じ値なら o の小さいほう。範囲が無ければ inf。lo・hi は行ごと（ふつうは全部同じ）。"""
+    R = len(C)
+    if R and lo.min() == lo.max() and hi.min() == hi.max():
+        l, h = int(lo[0]), int(hi[0])
+        # クリップの前に h 個の inf を挟み、窓がほかのクリップにかからないようにする
+        pos = np.arange(R) + np.repeat(np.arange(1, len(st) + 1), ln) * h
+        Cp = np.full(R + len(st) * h, np.inf)
+        Cp[pos] = C
+        # 窓 Cp[pos - h : pos - l + 1] の最小を、長さ 2^k の窓の最小（倍々に作る）2 つから求める
+        W = h - l + 1
+        k = int(math.floor(math.log2(W)))
+        v, q = Cp, np.arange(len(Cp))
+        for lv in range(k):
+            step = 1 << lv
+            v1, q1, v2, q2 = v[:-step], q[:-step], v[step:], q[step:]
+            take2 = (v2 < v1) | ((v2 == v1) & (q2 > q1))     # 同じ値なら後ろ（o が小さいほう）
+            v, q = np.where(take2, v2, v1), np.where(take2, q2, q1)
+        a, b = pos - h, pos - h + W - (1 << k)
+        v1, q1, v2, q2 = v[a], q[a], v[b], q[b]
+        take2 = (v2 < v1) | ((v2 == v1) & (q2 > q1))
+        M, qb = np.where(take2, v2, v1), np.where(take2, q2, q1)
+        return M, np.arange(R) - (pos - qb)
+    M = np.full(R, np.inf)
+    arg = np.zeros(R, dtype=np.int64)
+    for o in range(int(lo.min()) if R else 1, (int(hi.max()) if R else 0) + 1):
+        if o >= R:
+            break
+        sh = np.full(R, np.inf)
+        sh[o:] = C[:-o]
+        sh[(loc < o) | (o < lo) | (o > hi)] = np.inf
+        better = sh < M
+        M = np.where(better, sh, M)
+        arg = np.where(better, np.arange(R) - o, arg)
+    return M, arg
+
+
+def _local_index(st, ln):
+    """まとまりの各行の、クリップの中での番号"""
+    return np.arange(int(ln.sum()), dtype=np.int64) - np.repeat(st, ln)
+
+
 # =============================================================================
 #  検索 1: 似た動き
 # =============================================================================
@@ -996,47 +1191,99 @@ def search_similar(index, query, top=20, weights=None, speed_range=(0.7, 1.4), m
     qname = query.name
     qslice = query.meta.get("slice")
 
-    # 1段目: 要約ベクトルで候補を集める
-    cands = []
-    for c in _filter_clips(index, query, same_skeleton, exclude, include):
-        Z = _center_posture(_z(c.F, stats, w))
-        T = len(Z)
-        cs, cs2 = _prefix(Z)
-        found = []
-        for ms_ in scales:
-            mm = min(ms_, T)
-            if mm < 6:
-                continue
-            starts = np.arange(0, T - mm + 1, stride)
-            S = _seg_summary(cs, cs2, starts, mm)
-            for mir, q in qsum:
-                d = np.sqrt(((S - q) ** 2).mean(axis=1))
-                for j in np.argsort(d)[:8]:
-                    found.append((float(d[j]), int(starts[j]), mm, mir))
-            if mm == T:
-                break
-        found.sort()
+    # 1段目: 要約ベクトルで候補を集める（クリップをまとめて計算する）
+    K = candidates or max(top * 4, 40)
+    pk = index.packed()
+    ids = _filter_ids(index, query, same_skeleton, exclude, include)
+    order_of = {k: i for i, k in enumerate(ids)}          # 同点のときの並び（今までと同じ、名前の順）
+    found = []                                            # (d, クリップの番号, 開始, 長さ, 反転)
+    max_rows = 5000                                       # 小さく分けたほうがキャッシュに収まって速い
+    for k, st, ln, Fc in _chunks(index, ids, max_rows):
+        Z = _z(Fc, stats, w)
+        pm = np.add.reduceat(Z[:, POSTURE_DIMS], st, axis=0) / ln[:, None]
+        Z[:, POSTURE_DIMS] -= np.repeat(pm, ln, axis=0)
+        cs = _cumsum0(Z)
+        cs2 = _cumsum0(Z * Z)
+        # (クリップ, 区間の長さ) の組。クリップより長い長さは、クリップの長さに縮めて 1 回だけ使う
+        pc, pmm = [], []
+        for sc in scales:
+            sel = np.nonzero(ln > sc)[0]
+            pc.append(sel)
+            pmm.append(np.full(len(sel), sc, dtype=np.int64))
+        sel = np.nonzero((ln <= scales[-1]) & (ln >= 6))[0]
+        pc.append(sel)
+        pmm.append(ln[sel])
+        pc, pmm = np.concatenate(pc), np.concatenate(pmm)
+        if not len(pc):
+            continue
+        cnt = (ln[pc] - pmm) // stride + 1
+        pr = np.repeat(np.arange(len(pc)), cnt)
+        s_loc = (np.arange(int(cnt.sum())) - np.repeat(np.cumsum(cnt) - cnt, cnt)) * stride
+        g = st[pc[pr]] + s_loc
+        mm = pmm[pr]
+        h = np.maximum(mm // 2, 1)
+        e = g + mm
+        c0, ch, ce = np.take(cs, g, axis=0), np.take(cs, g + h, axis=0), np.take(cs, e, axis=0)
+        A = (ch - c0) / h[:, None]
+        B = (ce - ch) / np.maximum(mm - h, 1)[:, None]
+        mean = (ce - c0) / mm[:, None]
+        del c0, ch, ce
+        var = (np.take(cs2, e, axis=0) - np.take(cs2, g, axis=0)) / mm[:, None] - mean * mean
+        sdv = np.sqrt(np.maximum(var, 0.0))
+        del var, mean
+        grp_first = np.repeat(np.cumsum(cnt) - cnt, cnt)        # 組（pr）は並んでいる。各組の最初の行
+        for mir, q in qsum:
+            d = np.sqrt((((A - q[:NF]) ** 2).sum(axis=1) + ((B - q[NF:2 * NF]) ** 2).sum(axis=1)
+                         + ((sdv - q[2 * NF:]) ** 2).sum(axis=1)) / (3 * NF))
+            o = np.lexsort((d, pr))                       # 組ごとに d の小さい順
+            o = o[np.arange(len(o)) - grp_first < 8]      # 組ごとに上位 8 つ
+            found.append((d[o], k[pc[pr[o]]], s_loc[o], mm[o], np.full(len(o), mir)))
+    if found:
+        fd, fk, fs, fm, fmir = [np.concatenate(x) for x in zip(*found)]
+    else:
+        fd = fk = fs = fm = fmir = np.zeros(0)
+    # クリップごとに、重なる区間を除いて残す。最小の d の小さいクリップから見て、上位 K に入りえなくなったら止める
+    o = np.lexsort((fmir, fm, fs, fd, fk))
+    fd, fk, fs, fm, fmir = fd[o], fk[o], fs[o], fm[o], fmir[o]
+    bounds = np.flatnonzero(np.diff(fk)) + 1 if len(fk) else np.zeros(0, dtype=int)
+    starts_ = np.concatenate([[0], bounds]).astype(int) if len(fk) else np.zeros(0, dtype=int)
+    ends_ = np.concatenate([bounds, [len(fk)]]).astype(int) if len(fk) else np.zeros(0, dtype=int)
+    clip_order = sorted(range(len(starts_)), key=lambda j: (fd[starts_[j]], order_of[int(fk[starts_[j]])]))
+    cands, worst = [], []                                  # worst: 残した d の小さい K 個（符号を逆にした最大ヒープ）
+    for j in clip_order:
+        i0, i1 = starts_[j], ends_[j]
+        if len(worst) >= K and fd[i0] > -worst[0]:
+            break
+        c = index.get(pk["names"][int(fk[i0])])
         kept = []
-        for d, s, mm, mir in found:
-            if c.name == qname and qslice and _overlap(s, s + mm, qslice[0], qslice[1]) > 0.3 * mm:
+        for i in range(i0, i1):
+            d, s_, mm_, mir = float(fd[i]), int(fs[i]), int(fm[i]), bool(fmir[i])
+            if c.name == qname and qslice and _overlap(s_, s_ + mm_, qslice[0], qslice[1]) > 0.3 * mm_:
                 continue
-            if any(_overlap(s, s + mm, s2, s2 + m2) > 0.5 * min(mm, m2) for _, s2, m2, _ in kept):
+            if any(_overlap(s_, s_ + mm_, s2, s2 + m2) > 0.5 * min(mm_, m2) for _, s2, m2, _ in kept):
                 continue
-            kept.append((d, s, mm, mir))
+            kept.append((d, s_, mm_, mir))
             if len(kept) >= per_clip * 2:
                 break
-        cands += [(d, c, s, mm, mir) for d, s, mm, mir in kept]
-    cands.sort(key=lambda x: x[0])
-    cands = cands[:(candidates or max(top * 4, 40))]
+        for n_, (d, s_, mm_, mir) in enumerate(kept):
+            cands.append((d, order_of[int(fk[i0])], n_, c, s_, mm_, mir))
+            heapq.heappush(worst, -d)
+            if len(worst) > K:
+                heapq.heappop(worst)
+    cands.sort(key=lambda x: x[:3])
+    cands = [(d, c, s_, mm_, mir) for d, _, _, c, s_, mm_, mir in cands[:K]]
 
     # 2段目: DTW で並べ替え
     results = []
+    zcache = {}
     for d0, c, s, mm, mir in cands:
         same = c.signature == query.signature
         Zq, Dq = next((Z, D) for mi, Z, D in qz if mi == mir)
         pad = max(m // 4, 2)
         a, b = max(0, s - pad), min(len(c), s + mm + pad)
-        Zc = _center_posture(_z(c.F, stats, w))[a:b]
+        if c.name not in zcache:
+            zcache[c.name] = _center_posture(_z(c.F, stats, w))
+        Zc = zcache[c.name][a:b]
         cost = _pair_cost(Zq, Zc)
         if same and detail_weight > 0 and Dq.shape[1] == c.detail.shape[1] and Dq.shape[1] > 0:
             cost = cost + detail_weight * _pair_cost(Dq.astype(float), c.detail[a:b].astype(float)) / 0.3
@@ -1089,63 +1336,81 @@ def search_poses(index, poses, min_gap=0.0, max_gap=2.0, top=20, weights=None, v
 
     class _Q(object):
         signature = sig
+    pk = index.packed()
+    ids = _filter_ids(index, _Q, same_skeleton, exclude, include)
+    order_of = {k: i for i, k in enumerate(ids)}
+    zq = {mir: [_z((mirror_features(p["F"]) if mir else p["F"])[None, :], stats, w)[0] for p in poses]
+          for mir in variants}
+    dq = {mir: [mirror_detail(p["detail"][None, :], np.asarray(p["mirror_perm"]))[0] if mir else p["detail"]
+                for p in poses] for mir in variants}
     results = []
-    for c in _filter_clips(index, _Q, same_skeleton, exclude, include):
-        fps = c.meta["fps"]
-        Zc = _z(c.F, stats, w)
-        T = len(Zc)
-        same = c.signature == sig
-        best_for_clip = []
+    best = []                     # スコアの小さい top 個（符号を逆にした最大ヒープ）
+    for k, st, ln, Fc in _chunks(index, ids, 50000):
+        clips = [index.get(pk["names"][int(i)]) for i in k]
+        Zc = _z(Fc, stats, w)
+        R = len(Zc)
+        loc = _local_index(st, ln)
+        fps_r = np.repeat(np.array([c.meta["fps"] for c in clips], dtype=float), ln)
+        same_c = np.array([c.signature == sig for c in clips], dtype=bool)
+        use_detail = detail_weight > 0 and bool(same_c.any()) and len(poses[0]["detail"]) > 0
+        if use_detail:
+            same_rows = np.repeat(same_c, ln)
+            Dc = np.concatenate([clips[j].detail for j in np.flatnonzero(same_c)]).astype(float)
+        Cm, backm = {}, {}
         for mir in variants:
             dist = []
-            for p in poses:
-                F = mirror_features(p["F"]) if mir else p["F"]
-                zq = _z(F[None, :], stats, w)[0]
-                d = np.sqrt(((Zc - zq) ** 2).mean(axis=1))
-                if same and detail_weight > 0 and len(p["detail"]):
-                    D = mirror_detail(p["detail"][None, :], np.asarray(p["mirror_perm"]))[0] if mir else p["detail"]
-                    d = d + detail_weight * np.sqrt(((c.detail - D) ** 2).mean(axis=1)) / 0.3
+            for i in range(n):
+                d = np.sqrt(((Zc - zq[mir][i]) ** 2).mean(axis=1))
+                if use_detail:
+                    d[same_rows] += detail_weight * np.sqrt(((Dc - dq[mir][i]) ** 2).mean(axis=1)) / 0.3
                 dist.append(d)
             C = dist[0].copy()
             back = []
             for i in range(1, n):
-                lo = max(1, int(math.floor(gmin[i - 1] * fps)))
-                hi = max(lo, int(math.ceil(gmax[i - 1] * fps)))
-                M = np.full(T, np.inf)
-                arg = np.zeros(T, dtype=int)
-                for o in range(lo, hi + 1):
-                    if o >= T:
-                        break
-                    s = _shift(C, o)
-                    better = s < M
-                    M = np.where(better, s, M)
-                    arg = np.where(better, np.arange(T) - o, arg)
+                lo = np.maximum(1, np.floor(gmin[i - 1] * fps_r)).astype(np.int64)
+                hi = np.maximum(lo, np.ceil(gmax[i - 1] * fps_r)).astype(np.int64)
+                M, arg = _window_min(C, loc, st, ln, lo, hi)
                 C = dist[i] + M
                 back.append(arg)
-            order = np.argsort(C)
-            for e in order:
-                if not np.isfinite(C[e]):
-                    break
-                path = [int(e)]
-                for arg in reversed(back):
-                    path.append(int(arg[path[-1]]))
-                path.reverse()
-                if any(_overlap(path[0], path[-1] + 1, r[1][0], r[1][-1] + 1) > 0 for r in best_for_clip):
-                    continue
-                if exclude_self and c.name == poses[0].get("clip") and \
-                        _overlap(path[0], path[-1] + 1, poses[0]["index"], poses[-1]["index"] + 1) > 0:
-                    continue
-                best_for_clip.append((float(C[e]) / n, path, mir))
-                if len(best_for_clip) >= per_clip * 2:
-                    break
-        best_for_clip.sort(key=lambda x: x[0])
-        for score, path, mir in best_for_clip[:per_clip]:
-            pad = int(0.25 * fps)
-            a, b = max(0, path[0] - pad), min(T - 1, path[-1] + pad)
-            results.append(_result(c, a, b, score, mir, same,
-                                   pose_frames=[float(c.src_frames[j]) for j in path]))
-    results.sort(key=lambda r: r["score"])
-    return results[:top]
+            Cm[mir], backm[mir] = C, back
+        cmin = np.minimum.reduce([np.minimum.reduceat(Cm[mir], st) for mir in variants])
+        for j in sorted(range(len(k)), key=lambda j: (cmin[j], order_of[int(k[j])])):
+            if len(best) >= top and cmin[j] / n > -best[0]:
+                break
+            c, a0, T = clips[j], int(st[j]), int(ln[j])
+            fps = c.meta["fps"]
+            same = bool(same_c[j])
+            best_for_clip = []
+            for mir in variants:
+                C = Cm[mir][a0:a0 + T]
+                order = np.argsort(C)
+                for e in order:
+                    if not np.isfinite(C[e]):
+                        break
+                    path = [int(e)]
+                    for arg in reversed(backm[mir]):
+                        path.append(int(arg[a0 + path[-1]]) - a0)
+                    path.reverse()
+                    if any(_overlap(path[0], path[-1] + 1, r[1][0], r[1][-1] + 1) > 0 for r in best_for_clip):
+                        continue
+                    if exclude_self and c.name == poses[0].get("clip") and \
+                            _overlap(path[0], path[-1] + 1, poses[0]["index"], poses[-1]["index"] + 1) > 0:
+                        continue
+                    best_for_clip.append((float(C[e]) / n, path, mir))
+                    if len(best_for_clip) >= per_clip * 2:
+                        break
+            best_for_clip.sort(key=lambda x: x[0])
+            for score, path, mir in best_for_clip[:per_clip]:
+                pad = int(0.25 * fps)
+                a, b = max(0, path[0] - pad), min(T - 1, path[-1] + pad)
+                r = _result(c, a, b, score, mir, same, pose_frames=[float(c.src_frames[q]) for q in path])
+                results.append((score, order_of[int(k[j])], len(results), r))
+                heapq.heappush(best, -score)
+                if len(best) > top:
+                    heapq.heappop(best)
+    results.sort(key=lambda x: x[:3])
+    return [r for _, _, _, r in results[:top]]
+
 
 
 # =============================================================================

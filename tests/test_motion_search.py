@@ -234,6 +234,69 @@ def test_tags(idx):
     check(any(t["tag"] == "手を振る" for t in store.data["user"].get("heroB/wave.fbx", [])), "提案を採用できる")
 
 
+def test_storage(root, index_dir):
+    print("[インデックスの保存形式]")
+    idx = ms.MotionIndex(index_dir)
+    check(os.path.exists(os.path.join(index_dir, "features.npz")) and not os.path.exists(os.path.join(index_dir, "clips")),
+          "特徴量は features.npz の 1 ファイル")
+    names = idx.names()
+    ref = {n: idx.get(n) for n in names}
+    # 古い形式（INDEX_VERSION 1: clips/*.npz）を作り、読めること・次の保存で移ることを確かめる
+    old = os.path.join(root, "index_v1")
+    os.makedirs(os.path.join(old, "clips"))
+    for n in names:
+        ref[n].save(idx._npz(n).replace(index_dir, old))
+    import json
+    with open(os.path.join(old, "index.json"), "w", encoding="utf-8") as f:
+        json.dump({"tool": "motion_search", "version": 1, "clips": idx.clips}, f, ensure_ascii=False)
+    v1 = ms.MotionIndex(old)
+    c = v1.get(names[0])
+    check(np.array_equal(c.F, ref[names[0]].F), "古い形式（clips/*.npz）のインデックスも読める")
+    v1.save()
+    v2 = ms.MotionIndex(old)
+    check(not os.path.exists(os.path.join(old, "clips")) and len(v2.all()) == len(names), "保存すると新しい形式に移る")
+    ok = all(np.allclose(v2.get(n).F, ref[n].F, rtol=2e-3, atol=2e-3) and
+             np.allclose(v2.get(n).detail, ref[n].detail, rtol=2e-3, atol=2e-3) and
+             v2.get(n).detail.shape == ref[n].detail.shape and
+             np.array_equal(v2.get(n).contacts, ref[n].contacts) and
+             np.array_equal(v2.get(n).src_frames, ref[n].src_frames) for n in names)
+    check(ok, "保存して読み直しても同じ（F・detail は float16 の誤差の範囲）")
+    # 一覧にあって特徴量に無いクリップ（書き込みの途中で止まったときなど）は一覧から外す
+    with open(os.path.join(old, "index.json"), "r", encoding="utf-8") as f:
+        data = json.load(f)
+    data["clips"]["missing.fbx"] = data["clips"][names[0]]
+    with open(os.path.join(old, "index.json"), "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    v3 = ms.MotionIndex(old)
+    check(len(v3.all()) == len(names) and "missing.fbx" not in v3.clips, "特徴量の無いクリップは一覧から外す")
+    v3.remove(names[0])
+    v3.save()
+    check(len(ms.MotionIndex(old).all()) == len(names) - 1, "消したクリップは保存後も消えている")
+
+
+def test_window_min():
+    print("[区間の最小（複数ポーズの検索の DP）]")
+    rng = np.random.default_rng(0)
+    ln = np.array([1, 7, 30, 3, 50])
+    st = np.concatenate([[0], np.cumsum(ln)[:-1]])
+    R = int(ln.sum())
+    C = rng.integers(0, 5, R).astype(float)          # 同じ値が多い
+    C[rng.random(R) < 0.1] = np.inf
+    loc = ms._local_index(st, ln)
+    ok = True
+    cases = [(np.full(R, lo), np.full(R, hi)) for lo, hi in [(1, 1), (1, 4), (3, 9), (2, 60)]]
+    cases.append((np.repeat([1, 2, 1, 3, 1], ln), np.repeat([4, 5, 9, 3, 8], ln)))   # クリップごとに fps が違うとき
+    for lo_r, hi_r in cases:
+        M, arg = ms._window_min(C, loc, st, ln, lo_r, hi_r)
+        for t in range(R):
+            best, ba = np.inf, None
+            for o in range(lo_r[t], hi_r[t] + 1):
+                if loc[t] >= o and C[t - o] < best:
+                    best, ba = C[t - o], t - o
+            ok = ok and M[t] == best and (ba is None or arg[t] == ba)
+    check(ok, "クリップをまたがず、同じ値なら近いほうを選ぶ（ループで求めた値と同じ）")
+
+
 def main():
     root = tempfile.mkdtemp(prefix="ms_test_")
     try:
@@ -249,6 +312,8 @@ def main():
         idx2 = ms.build_index(data, os.path.join(root, "index"))
         check(len(idx2.clips) == 20, "2回目は変更なしで飛ばす")
         idx = ms.MotionIndex(os.path.join(root, "index"))
+        test_storage(root, os.path.join(root, "index"))
+        test_window_min()
         test_search(idx)
         test_poses(idx)
         test_tags(idx)
