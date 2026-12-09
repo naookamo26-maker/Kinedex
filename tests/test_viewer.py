@@ -104,6 +104,8 @@ class ViewerApiTest(unittest.TestCase):
         tags = {t["tag"]: t for g in s["tag_presets"] for t in g["tags"]}
         self.assertEqual(tags["jab"]["parent"], "punch")
         self.assertEqual(tags["seiken"]["label"], "正拳突き・ストレート")
+        self.assertEqual(s["loop_tag_names"], ["ループ", "単発"])
+        self.assertTrue(set(s["loop_tag_names"]) <= set(s["auto_tag_names"]))
 
     def test_body_types(self):
         s = self.api("state")

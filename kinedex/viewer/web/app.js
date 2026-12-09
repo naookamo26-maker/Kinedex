@@ -1783,7 +1783,9 @@ function mapColoring(pal) {
     const G = skeletonGroups(); G.slice(0, 8).forEach((g) => legend.push({ color: sigColor(g.sig), label: `${bodyType(g)}・骨 ${g.joints}`, n: cnt.get(g.sig) || 0 }));
     if (G.length > 8) legend.push({ color: null, label: `ほか ${G.length - 8} 種類（色は骨格ごと）` });
   } else if (by === 'tag') {
-    const main = (c) => (c ? c.user_tags[0] || c.auto_tags[0] || null : null);
+    // ループ・単発はクリップ全体に付くので、動作の自動タグがあればそちらで色を分ける
+    const whole = new Set(S.state.loop_tag_names || []);
+    const main = (c) => (c ? c.user_tags[0] || c.auto_tags.find((t) => !whole.has(t)) || c.auto_tags[0] || null : null);
     const cnt = new Map(); P.forEach((p) => { const t = main(p.c); if (t) cnt.set(t, (cnt.get(t) || 0) + 1); });
     const top = [...cnt.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8).map((x) => x[0]);
     const ci = new Map(top.map((t, k) => [t, pal.cat[k]]));

@@ -192,6 +192,33 @@ def test_transition():
     check(rs[0]["frame"] == 25, "前につなぐなら、区間の終わりから出る")
 
 
+def test_loop():
+    print("[ループ・単発]")
+    sk = synth.biped_motion("walk", synth.BIPED_A, dur=6.0)      # 合成の歩きは 63 フレームで 1 周（2 歩）
+    for a, b, why in ((0, 63, "ちょうど 1 周"), (0, 64, "1 周＋末尾に冒頭と同じポーズ"), (10, 73, "途中から 1 周"),
+                      (0, 127, "2 周")):
+        r = tr.loop_check(_clip(sk, "w", a, b))
+        check(r["loop"], "歩き（%s）はループ（%.2f）" % (why, r["score"]))
+    for a, b in ((0, 80), (0, 50), (5, 90)):
+        r = tr.loop_check(_clip(sk, "w", a, b))
+        check(not r["loop"], "歩きを周期の途中で切ると単発（%d〜%d、%.2f）" % (a, b, r["score"]))
+    r = tr.loop_check(_clip(synth.quad_motion("walk"), "q"))
+    check(r["loop"], "四足の歩き（4 周）もループ（%.2f）" % r["score"])
+    # 末尾の止まった余白は読み飛ばして判定する
+    P = np.concatenate([sk["P"][:64], np.repeat(sk["P"][63:64], 20, axis=0)])
+    check(tr.loop_check(_clip(dict(sk, P=P), "held"))["loop"], "末尾が止まったまま続いても、動きの最後で判定する")
+    # 止まって終わるクリップでも、冒頭と姿勢がずれていれば単発
+    P = np.concatenate([sk["P"][:40], np.repeat(sk["P"][39:40], 20, axis=0)])
+    P = np.concatenate([np.repeat(sk["P"][:1], 10, axis=0), P])
+    check(not tr.loop_check(_clip(dict(sk, P=P), "stop"))["loop"], "止まって始まり止まって終わっても、姿勢が違えば単発")
+    still = dict(sk, P=np.repeat(sk["P"][:1], 30, axis=0))
+    check(tr.loop_check(_clip(still, "still")) is None, "全く動かないクリップは判定しない")
+    tags = {t["tag"]: t for t in ms.auto_tags(_clip(sk, "w", 0, 63))}
+    check("ループ" in tags and "単発" not in tags and tags["ループ"]["start"] == 0 and tags["ループ"]["end"] == 62,
+          "自動タグ「ループ」はクリップ全体に付く")
+    check("単発" in {t["tag"] for t in ms.auto_tags(_clip(sk, "w", 0, 80))}, "自動タグ「単発」")
+
+
 def test_real_world(root):
     """公開データで見つかった、実データによくある形"""
     print("[実データによくある形]")
@@ -643,6 +670,7 @@ def main():
         test_body()
         test_hub_tie()
         test_transition()
+        test_loop()
         test_real_world(root)
         test_flight()
         test_binary(root)

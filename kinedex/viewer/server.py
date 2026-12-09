@@ -339,6 +339,7 @@ class App(object):
             "body_type_labels": bt.LABELS,
             "tag_names": sorted(tag_names | set(ms.TAG_NAMES)),
             "auto_tag_names": list(ms.TAG_NAMES),
+            "loop_tag_names": list(ms.LOOP_TAGS),
             "tag_presets": parse_tag_md(self.tags_md),
             "tags_md": self.tags_md,
             "feature_names": ms.FEATURE_NAMES,
