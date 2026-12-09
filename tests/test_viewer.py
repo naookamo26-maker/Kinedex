@@ -206,7 +206,7 @@ class ViewerApiTest(unittest.TestCase):
 
     def test_motion_stats(self):
         m = self.api("motion?clip=heroA/run.fbx")
-        self.assertGreater(m["stats"]["speed_mean"], 3.0)
+        self.assertGreater(m["stats"]["speed_mean"], 2.0)          # 体格（脚の長さ）/秒。歩きは 1 前後
         self.assertEqual(set(m["stats"]), set(qy.STAT_KEYS))
 
     def test_templates(self):

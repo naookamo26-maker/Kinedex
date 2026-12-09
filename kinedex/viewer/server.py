@@ -266,7 +266,7 @@ class App(object):
         idx = self._need_index()
         return self.start_job("自動タグ", lambda: (ms.tag_index_auto(idx), ms._log("自動タグを付け直しました")))
 
-    def run_suggest(self, min_confidence=0.5):
+    def run_suggest(self, min_confidence=0.7):
         idx = self._need_index()
         return self.start_job("タグの提案", lambda: ms.suggest_tags(idx, min_confidence=min_confidence))
 
@@ -628,7 +628,7 @@ class Handler(BaseHTTPRequestHandler):
             elif route == "tags/auto":
                 r = a.run_auto_tags()
             elif route == "tags/suggest":
-                r = a.run_suggest(float(p.get("min_confidence", 0.5)))
+                r = a.run_suggest(float(p.get("min_confidence", 0.7)))
             elif route.startswith("tags/"):
                 r = a.tag_op(route[5:], p)
             else:
