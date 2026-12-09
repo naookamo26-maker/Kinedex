@@ -1,0 +1,5 @@
+# 手元で配布物（exe）を作るときに使う。手順は docs/packaging.md を参照。
+#   python build.py --install   # これらを入れてからビルドする
+-r requirements.txt
+PySide6>=6.5
+pyinstaller>=6.0
