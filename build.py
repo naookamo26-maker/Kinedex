@@ -211,6 +211,9 @@ def check_exe_build(base, work):
     q = urllib.parse.quote(clip)
     gets = ["api/collections", "api/suggestions", "api/prefs?key=searches", f"api/preview?clip={q}", f"api/motion?clip={q}",
             "api/map"]
+    st = api("state")                                             # 骨格の区分（body_type.py が exe に入っているか）
+    if not st.get("body_types"):
+        sys.exit("exe で骨格の区分を判定できませんでした")
     for p in gets:
         api(p[4:])
     # 画面にドロップした FBX を受け取る（一時フォルダに書いて開く）

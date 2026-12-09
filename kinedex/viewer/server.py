@@ -35,9 +35,10 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(HERE, "web")
 try:
-    from .. import fbx_reader, motion_map as mm, motion_search as ms, query as qy, transition as tr, workspace as wsp
+    from .. import body_type as bt, fbx_reader, motion_map as mm, motion_search as ms, query as qy, transition as tr, workspace as wsp
 except ImportError:  # server.py をスクリプトとして直接動かすとき
     sys.path.insert(0, os.path.dirname(HERE))
+    import body_type as bt  # noqa: E402
     import fbx_reader  # noqa: E402
     import motion_map as mm  # noqa: E402
     import motion_search as ms  # noqa: E402
@@ -334,6 +335,8 @@ class App(object):
                           "entries": self.ws_status, "feature_version": ms.FEATURE_VERSION},
             "recent_workspaces": self.settings.get("recent_workspaces", []),
             "clips": clips,
+            "body_types": self.body_types(),
+            "body_type_labels": bt.LABELS,
             "tag_names": sorted(tag_names | set(ms.TAG_NAMES)),
             "auto_tag_names": list(ms.TAG_NAMES),
             "tag_presets": parse_tag_md(self.tags_md),
@@ -348,6 +351,24 @@ class App(object):
             "recent_folders": self.settings.get("recent_folders", []),
             "job": self.job_state(),
         }
+
+    # ---- 骨格の区分（人型・準人型・非人型）---------------------------------
+    def body_types(self):
+        """{signature: {"type", "auto", "reason", ...}}。判定はインデックスの読み直しまで使い回す"""
+        if self.index is None:
+            return {}
+        cache = self.index.__dict__.setdefault("_body_type_cache", {})
+        return bt.body_types(self.index, cache)
+
+    def set_body_type(self, p):
+        """骨格の区分を手で直す。type が空なら自動の判定に戻す"""
+        with self.lock:
+            idx = self._need_index()
+            sig = str(p.get("signature") or "")
+            if not any(m.get("signature") == sig for m in idx.clips.values()):
+                raise ValueError("骨格がありません: %s" % sig)
+            bt.OverrideStore(idx).set(sig, p.get("type") or None)
+        return self.state()
 
     @staticmethod
     def _clip_info(name, m, tags, external=False, source=(None, None)):
@@ -1142,6 +1163,8 @@ class Handler(BaseHTTPRequestHandler):
                     r = a.state()
             elif route == "prefs":
                 r = a.set_pref(p["key"], p.get("value"))
+            elif route == "body_type":
+                r = a.set_body_type(p)
             elif route.startswith("collections/"):
                 r = a.collection_op(route[12:], p)
             elif route == "workspace/add":
