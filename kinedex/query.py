@@ -11,6 +11,7 @@ query.py ― 検索の入力を増やす（motion_search.py の上に乗る部�
 """
 from __future__ import annotations
 
+import heapq
 import math
 
 import numpy as np
@@ -259,21 +260,54 @@ def _select_effectors(meta, part, side):
     return out
 
 
-def search_trajectory(index, points, part="upper", side="R", view="front", duration=(0.2, 2.0),
-                      position=True, top=20, per_clip=2, mirror=True, include=None, stride=None):
-    """points: 末端の通り道（体の座標・体格単位: [前, 上, 左]、ハブが原点）。描いた順が時間の順。
-    view    : 比べる軸（AXES）。描いた面の奥行きは比べない。
-    position: False なら位置を問わず形だけを比べる（重心をそろえる）。
-    score   : 軌跡どうしの平均の距離（体格単位）。小さいほど近い。"""
-    axes = list(AXES[view])
-    Q = _resample(np.asarray(points, dtype=float)[:, :3])[:, axes]
-    if not position:
-        Q = Q - Q.mean(axis=0)
-    names = include if include is not None else index.names()
-    results = []
-    for name in names:
-        c = index.get(name)
-        fps = float(c.meta["fps"])
+TRAJ_BATCH = 20000          # 軌跡の検索で、まとめて計算する窓の数（多いほど速いが、メモリを使う）
+TRAJ_COARSE_STRIDE = 3      # 先に粗く見るときの窓の間隔（細かく見るときの何倍か）
+TRAJ_COARSE_KEEP = 400      # 粗く見たあと細かく見るクリップの数（の最小。top の 20 倍とのうち大きいほう）
+
+
+def _traj_windows(TR, S, gst, m, Q, position, k_keep, grp, sub=1):
+    """つなげた末端の通り道 TR（S はその道のりの累積。つなぎ目では増えない）の中の窓（開始 gst・長さ m フレーム）を、
+    道のりで等間隔の N 点に取り直し、描いた線 Q との距離を出す。
+    sub: 線の点を何個おきに使うか（粗く見るとき 2 など）
+    戻り値: 組（grp）ごとに近い k_keep 個の (距離, 窓の番号)。"""
+    out_d, out_i = [], []
+    u = np.linspace(0, 1, N_POINTS)[None, ::sub]
+    Q = Q[::sub]
+    for a in range(0, len(gst), TRAJ_BATCH):
+        g = gst[a:a + TRAJ_BATCH]
+        s0, s1 = S[g], S[g + m - 1]
+        tot = s1 - s0
+        ok = np.flatnonzero(tot > 0.05)                       # ほとんど動かない区間は除く
+        if not len(ok):
+            continue
+        g, s0, tot = g[ok], s0[ok], tot[ok]
+        tgt = s0[:, None] + u * tot[:, None]                  # (S, N) 取り直す点の道のり
+        j = np.searchsorted(S, tgt, side="right") - 1
+        j = np.clip(j, g[:, None], (g + m - 2)[:, None])
+        x0, x1 = S[j], S[j + 1]
+        t = np.clip(np.where(x1 > x0, (tgt - x0) / np.where(x1 > x0, x1 - x0, 1.0), 1.0), 0.0, 1.0)[..., None]
+        R = TR[j] * (1 - t) + TR[j + 1] * t                   # (S, N, k)
+        if not position:
+            R = R - R.mean(axis=1, keepdims=True)
+        out_d.append(np.linalg.norm(R - Q[None], axis=2).mean(axis=1))
+        out_i.append(a + ok)
+    if not out_d:
+        return np.zeros(0), np.zeros(0, dtype=np.int64)
+    d, wi = np.concatenate(out_d), np.concatenate(out_i)
+    o = np.lexsort((wi, d, grp[wi]))                          # 組ごとに近い順（同じ距離なら前の窓）
+    gs = grp[wi][o]
+    first = np.r_[0, np.flatnonzero(np.diff(gs)) + 1]
+    rank = np.arange(len(o)) - np.repeat(first, np.diff(np.r_[first, len(o)]))
+    o = o[rank < k_keep]
+    return d[o], wi[o]
+
+
+def _traj_scan(clips, use, Q, axes, part, side, mirror, duration, position, stride, k_keep, stride_mult=1, sub=1):
+    """clips のうち use の番号のクリップで、末端の通り道をつなげて窓をまとめて計算する（fps が同じクリップごと）。
+    戻り値: {クリップの番号: [(距離, 開始, 終了, 末端, 反転)]}（末端・長さの組ごとに近い k_keep 個）"""
+    groups = {}
+    for ci in use:
+        c = clips[ci]
         T = len(c)
         E = len(c.meta.get("sides", []))
         if E == 0 or T < 4:
@@ -282,46 +316,71 @@ def search_trajectory(index, points, part="upper", side="R", view="front", durat
         sel = _select_effectors(c.meta, part, side if mirror or side == "any" else side)
         if not mirror:
             sel = [(e, m) for e, m in sel if not m]
-        lens = sorted({max(3, int(round(d * fps))) for d in np.linspace(duration[0], duration[1], 8)})
-        st = stride or max(1, int(round(fps / 15.0)))
-        cands = []
+        g = groups.setdefault(float(c.meta["fps"]), {"tr": [], "info": []})
         for e, mir in sel:
             tr = D[:, e].copy()
             if mir:
-                tr[:, 2] *= -1.0
-            tr = tr[:, axes]
-            for m in lens:
-                if m > T:
-                    continue
-                starts = np.arange(0, T - m + 1, st)
-                if len(starts) == 0:
-                    continue
-                # 窓ごとに等間隔の N 点へ（時間で）。描いた線は道のりで等間隔なので、窓の側も道のりで取り直す
-                idx = starts[:, None] + np.linspace(0, m - 1, 4 * N_POINTS)[None, :]
-                i0 = np.floor(idx).astype(int)
-                i1 = np.minimum(i0 + 1, T - 1)
-                w = (idx - i0)[..., None]
-                W = tr[i0] * (1 - w) + tr[i1] * w                    # (S, 4N, k)
-                seg = np.linalg.norm(np.diff(W, axis=1), axis=2)
-                s = np.concatenate([np.zeros((len(W), 1)), np.cumsum(seg, axis=1)], axis=1)
-                tot = s[:, -1]
-                ok = tot > 0.05                                       # ほとんど動かない区間は除く
-                if not ok.any():
-                    continue
-                W, s, tot, sts = W[ok], s[ok], tot[ok], starts[ok]
-                u = np.linspace(0, 1, N_POINTS)[None, :] * tot[:, None]
-                R = np.empty((len(W), N_POINTS, W.shape[2]))
-                for r in range(len(W)):
-                    for k in range(W.shape[2]):
-                        R[r, :, k] = np.interp(u[r], s[r], W[r, :, k])
-                if not position:
-                    R = R - R.mean(axis=1, keepdims=True)
-                d = np.linalg.norm(R - Q[None], axis=2).mean(axis=1)
-                for j in np.argsort(d)[:per_clip * 4]:
-                    cands.append((float(d[j]), int(sts[j]), int(sts[j] + m - 1), e, mir))
-        cands.sort(key=lambda x: x[0])
+                tr[:, 2] *= -1.0                            # 反対側の末端は左右を返して比べる
+            g["tr"].append(tr[:, axes])
+            g["info"].append((ci, e, mir))
+    cands = {}
+    for fps, g in groups.items():
+        if not g["tr"]:
+            continue
+        TR = np.concatenate(g["tr"])
+        ln = np.array([len(t) for t in g["tr"]], dtype=np.int64)
+        off = np.r_[0, np.cumsum(ln)[:-1]].astype(np.int64)
+        seg = np.r_[0.0, np.linalg.norm(np.diff(TR, axis=0), axis=1)]
+        seg[off] = 0.0                                     # つなぎ目（通り道の始め）では道のりを足さない
+        S = np.cumsum(seg)
+        lens = sorted({max(3, int(round(d * fps))) for d in np.linspace(duration[0], duration[1], 8)})
+        st = (stride or max(1, int(round(fps / 15.0)))) * stride_mult
+        for m in lens:
+            cnt = np.where(ln >= m, (ln - m) // st + 1, 0)
+            if not cnt.sum():
+                continue
+            trk = np.repeat(np.arange(len(ln)), cnt)
+            loc = (np.arange(int(cnt.sum())) - np.repeat(np.cumsum(cnt) - cnt, cnt)) * st
+            d, wi = _traj_windows(TR, S, off[trk] + loc, m, Q, position, k_keep, trk, sub)
+            for dd, w_ in zip(d.tolist(), wi.tolist()):
+                ci, e, mir = g["info"][trk[w_]]
+                a = int(loc[w_])
+                cands.setdefault(ci, []).append((dd, a, a + m - 1, e, mir))
+    return cands
+
+
+def search_trajectory(index, points, part="upper", side="R", view="front", duration=(0.2, 2.0),
+                      position=True, top=20, per_clip=2, mirror=True, include=None, stride=None, coarse=True):
+    """points: 末端の通り道（体の座標・体格単位: [前, 上, 左]、ハブが原点）。描いた順が時間の順。
+    view    : 比べる軸（AXES）。描いた面の奥行きは比べない。
+    position: False なら位置を問わず形だけを比べる（重心をそろえる）。
+    coarse  : クリップが多いとき、先に粗く見て近いクリップだけを細かく見る（速い。結果はほぼ変わらない）
+    score   : 軌跡どうしの平均の距離（体格単位）。小さいほど近い。
+    すべてのクリップの末端の通り道をつなげ、道のりの累積を先に出しておき、窓をまとめて計算する。"""
+    axes = list(AXES[view])
+    Q = _resample(np.asarray(points, dtype=float)[:, :3])[:, axes]
+    if not position:
+        Q = Q - Q.mean(axis=0)
+    names = list(include if include is not None else index.names())
+    clips = [index.get(n) for n in names]
+    use = list(range(len(clips)))
+    keep = max(TRAJ_COARSE_KEEP, 20 * top)
+    if coarse and len(clips) > keep:
+        # 先に粗く（窓をまばらに・線の点を半分に）見て、近いクリップだけを細かく見る
+        cc = _traj_scan(clips, use, Q, axes, part, side, mirror, duration, position, stride, 1,
+                        stride_mult=TRAJ_COARSE_STRIDE, sub=2)
+        best = sorted((min(v)[0], ci) for ci, v in cc.items())[:keep]
+        use = sorted(ci for _, ci in best)
+    cands = _traj_scan(clips, use, Q, axes, part, side, mirror, duration, position, stride, per_clip * 4)
+    # クリップごとに、重なる区間を除いて per_clip 個まで。最も近い候補の近いクリップから見て、上位に入りえなくなったら止める
+    results, worst = [], []
+    for ci in sorted(cands, key=lambda ci: (min(cands[ci])[0], ci)):
+        cl = sorted(cands[ci], key=lambda x: x[0])
+        if len(worst) >= top and cl[0][0] > -worst[0]:
+            break
+        c = clips[ci]
         kept = []
-        for score, a, b, e, mir in cands:
+        for score, a, b, e, mir in cl:
             if any(ms._overlap(a, b + 1, a2, b2 + 1) > 0.3 * (b - a + 1) for _, a2, b2, _, _ in kept):
                 continue
             kept.append((score, a, b, e, mir))
@@ -329,6 +388,9 @@ def search_trajectory(index, points, part="upper", side="R", view="front", durat
                 break
         for score, a, b, e, mir in kept:
             results.append(ms._result(c, a, b, score, mir, False, effector=c.meta["effectors"][e]))
+            heapq.heappush(worst, -score)
+            if len(worst) > top:
+                heapq.heappop(worst)
     results.sort(key=lambda r: r["score"])
     return results[:top]
 

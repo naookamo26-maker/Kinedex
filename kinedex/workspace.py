@@ -21,6 +21,7 @@ motion_search.py と同じフォルダに写せば単独でも使える（標準
 """
 from __future__ import annotations
 
+import concurrent.futures as cf
 import json
 import os
 import re
@@ -31,6 +32,7 @@ try:
 except ImportError:  # 同じフォルダに置いてスクリプトとして使うとき
     import motion_search as ms
 
+LOAD_THREADS = 8                       # インデックスを並べて読むスレッドの数
 SEP = "/"                              # クリップ名の「ラベル/元の名前」の区切り
 SUFFIX = ".kinedex.json"               # ワークスペースのファイルの拡張子
 TOOL = "kinedex_workspace"
@@ -122,7 +124,17 @@ class MultiIndex(ms.MotionIndex):
             self._cache[name] = c
         return c
 
+    def load(self):
+        """各インデックスの特徴量を並べて読む（ネットワークドライブなど、読み込みの待ちが長いときに効く）。"""
+        todo = [idx for _, idx in self.parts if not idx._loaded]
+        if len(todo) > 1:
+            with cf.ThreadPoolExecutor(max_workers=min(LOAD_THREADS, len(todo))) as ex:
+                list(ex.map(lambda i: i._load_all(), todo))
+        for idx in todo:
+            idx._load_all()
+
     def all(self):
+        self.load()
         out = []
         for n in self.names():
             try:
@@ -130,6 +142,10 @@ class MultiIndex(ms.MotionIndex):
             except KeyError:   # 特徴量のファイルに無いクリップ（作成の途中で止まったときなど）
                 pass
         return out
+
+    def preview(self, name):
+        w = self._where.get(name)
+        return w[1].preview(w[2]) if w else None
 
     def save(self):
         raise ValueError("ワークスペースは読むだけです。インデックスを作る・更新するときは 1 つずつ行ってください")
@@ -302,16 +318,31 @@ class Workspace(object):
         使うインデックスが 1 つで multi が真でなければ、その MotionIndex をそのまま返す（クリップ名に頭を付けない）。
         状態: {"path", "label", "enabled", "clips", "stale"（特徴量の版が古いクリップの数）, "error", "source"}"""
         status, parts = [], []
+        need = [e["path"] for e in self.entries if e["path"] not in self._opened]
+
+        def opener(p):
+            try:
+                return p, ms.MotionIndex(p), None
+            except Exception as ex:
+                return p, None, ex
+        if len(need) > 1:
+            with cf.ThreadPoolExecutor(max_workers=min(LOAD_THREADS, len(need))) as ex:
+                got = list(ex.map(opener, need))
+        else:
+            got = [opener(p) for p in need]
+        errors = {}
+        for p, idx, err in got:
+            if idx is not None:
+                self._opened[p] = idx
+            else:
+                errors[p] = err
         for e in self.entries:
             st = {"path": e["path"], "label": e["label"], "enabled": bool(e.get("enabled", True)),
                   "clips": 0, "stale": 0, "error": None, "source": None}
             status.append(st)
-            try:
-                idx = self._opened.get(e["path"])
-                if idx is None:
-                    idx = self._opened[e["path"]] = ms.MotionIndex(e["path"])
-            except Exception as ex:
-                st["error"] = str(ex)
+            idx = self._opened.get(e["path"])
+            if idx is None:
+                st["error"] = str(errors.get(e["path"], "インデックスを開けません"))
                 continue
             fresh = [n for n, m in idx.clips.items() if m.get("feature_version") == ms.FEATURE_VERSION]
             st["clips"] = len(idx.clips)

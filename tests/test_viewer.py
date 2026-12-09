@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 
 import numpy as np
 
@@ -177,6 +178,32 @@ class ViewerApiTest(unittest.TestCase):
         err = self.api("tags/add", {"clip": r["name"], "tag": "x", "start": 0, "end": 10}, ok=False)
         self.assertIn("error", err)
 
+    def test_upload_fbx(self):
+        """0.7.0: 画面にドロップした FBX を受け取り、参考にして似た動きを探せる"""
+        with open(os.path.join(self.anims, "heroB", "punch.fbx"), "rb") as f:
+            data = f.read()
+
+        def post(name, body, origin=None):
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
+            hdr = {"Host": "127.0.0.1:%d" % self.port, "Content-Type": "application/octet-stream"}
+            if origin:
+                hdr["Origin"] = origin
+            c.request("POST", "/api/upload_fbx?name=" + urllib.parse.quote(name), body, hdr)
+            r = c.getresponse()
+            out = (r.status, json.loads(r.read().decode("utf-8") or "{}") if r.status != 403 else None)
+            c.close()
+            return out
+
+        st, r = post("参考 punch.fbx", data, origin="http://127.0.0.1:%d" % self.port)
+        self.assertEqual(st, 200, r)
+        self.assertTrue(r["name"].startswith(server.EXTERNAL_PREFIX))
+        res = self.api("search/similar", {"clip": r["name"], "top": 5})
+        self.assertIn(res["results"][0]["clip"], ("heroA/punch.fbx", "heroB/punch.fbx"))
+        self.assertEqual(post("x.txt", b"abc")[0], 400)                        # FBX でないもの
+        self.assertEqual(post("../../evil.fbx", data)[0], 200)                  # 名前のフォルダは捨てる
+        self.assertFalse(os.path.exists(os.path.join(tempfile.gettempdir(), "..", "evil.fbx")))
+        self.assertEqual(post("a.fbx", data, origin="https://evil.example")[0], 403)   # ほかのサイトから
+
     def test_ls_and_errors(self):
         ls = self.api("ls?path=" + self.tmp.replace("\\", "/"))
         self.assertIn("index", ls["dirs"])
@@ -184,6 +211,34 @@ class ViewerApiTest(unittest.TestCase):
         self.assertIn("error", self.api("motion?clip=nothing.fbx", ok=False))
         self.assertIn("error", self.api("open", {"index_dir": self.tmp}, ok=False))
 
+
+    def test_preview(self):
+        """0.7.0: 結果の一覧に出す、間引いた骨の位置（インデックスに入れる）"""
+        self.assertTrue(os.path.exists(os.path.join(self.index, "preview.npz")))
+        idle, run = self.api("preview?clip=heroA/idle.fbx"), self.api("preview?clip=heroA/run.fbx")
+        for pv in (idle, run):
+            K, J = len(pv["times"]), pv["joints"]
+            P = np.frombuffer(base64.b64decode(pv["positions"]), np.float32).reshape(K, J, 3)
+            self.assertEqual(len(pv["parents"]), J)
+            self.assertEqual(pv["kind"].count(4), 1)                      # ハブは 1 つ
+            self.assertTrue(np.all(np.diff(pv["times"]) > 0))
+            self.assertAlmostEqual(pv["times"][-1], pv["duration"], places=3)
+            self.assertGreater(P[..., 1].max(), 0.5)
+        self.assertGreater(len(run["times"]), len(idle["times"]))        # 速い動きほどキーが多く残る
+        # キーのあいだを線形に補っても、元の位置との差は許す誤差に収まる
+        m = self.api("motion?clip=heroA/run.fbx")
+        full = np.frombuffer(base64.b64decode(m["positions"]), np.float32).reshape(m["frames"], -1, 3)
+        keep = [j for j, r in enumerate(m["role"]) if r != 3]
+        K = len(run["times"])
+        P = np.frombuffer(base64.b64decode(run["positions"]), np.float32).reshape(K, -1, 3)
+        t = np.arange(m["frames"]) / m["fps"]
+        for j in range(P.shape[1]):
+            for a in range(3):
+                err = np.abs(np.interp(t, run["times"], P[:, j, a]) - full[:, keep[j], a]).max()
+                self.assertLess(err, ms.PREVIEW_TOL * 1.5)
+        # 外部の FBX も（FBX から作って）出せる
+        r = self.api("load_fbx", {"path": os.path.join(self.anims, "heroA", "walk.fbx")})
+        self.assertTrue(self.api("preview?clip=" + urllib.parse.quote(r["name"]))["times"])
 
     # ---- 0.2.0: 数値の条件・人形・軌跡 -------------------------------------
     def test_filter(self):
@@ -398,3 +453,27 @@ class WorkspaceApiTest(unittest.TestCase):
         s = self.api("workspace/remove", {"path": self.idx["B"]})
         self.assertEqual(len(s["workspace"]["entries"]), 2)
         self.assertIn("error", self.api("workspace/add", {"index_dir": self.tmp}, ok=False))
+
+
+class ParallelBuildTest(unittest.TestCase):
+    """0.7.0: インデックス作成で FBX を複数のプロセスで読む。1 つずつ読んだときと同じ結果になる"""
+
+    def test_parallel_build(self):
+        tmp = tempfile.mkdtemp(prefix="kinedex_par_")
+        try:
+            anims = make_data(tmp)
+            a = ms.build_index(anims, os.path.join(tmp, "serial"), workers=1)
+            b = ms.build_index(anims, os.path.join(tmp, "parallel"), workers=3)
+            self.assertEqual(a.names(), b.names())
+            for n in a.names():
+                np.testing.assert_array_equal(a.get(n).F, b.get(n).F)
+                np.testing.assert_array_equal(a.preview(n)["P"], b.preview(n)["P"])
+            # 変更のないファイルは読み直さない
+            log = ms._log_sink = []
+            try:
+                ms.build_index(anims, os.path.join(tmp, "parallel"), workers=3)
+            finally:
+                ms._log_sink = None
+            self.assertIn("変更なし %d" % len(set(m["file"] for m in a.clips.values())), log[-1])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)

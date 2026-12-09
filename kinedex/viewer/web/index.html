@@ -50,6 +50,8 @@
     <symbol id="i-stack" viewBox="0 0 24 24"><path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM16.5 13.5v6M13.5 16.5h6"/></symbol>
     <symbol id="i-save" viewBox="0 0 24 24"><path d="M5 3h11l3 3v15H5zM8 3v5h7V3M8 21v-7h8v7"/></symbol>
     <symbol id="i-warn" viewBox="0 0 24 24"><path d="M12 3l10 18H2zM12 10v5M12 18h.01"/></symbol>
+    <symbol id="i-grid" viewBox="0 0 24 24"><path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z"/></symbol>
+    <symbol id="i-filesearch" viewBox="0 0 24 24"><path d="M13 21H6V3h8l4 4v4M14 3v4h4M15.5 13a3 3 0 100 6 3 3 0 000-6zM17.7 18.2L20 20.5"/></symbol>
     <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0M14 4v4M8 10v4M16 16v4"/></symbol>
   </defs>
 </svg>
@@ -61,6 +63,7 @@
   <span class="spacer"></span>
   <span id="jobStatus" class="job hidden"></span>
   <button id="btnBuild" class="icon-btn" title="FBX のフォルダからインデックスを作る・更新する"><svg class="i"><use href="#i-build"/></svg></button>
+  <button id="btnRefFbx" class="icon-btn" title="参考の FBX で似た動きを探す（Ctrl+O。画面に FBX をドロップしても同じ）"><svg class="i"><use href="#i-filesearch"/></svg></button>
   <button id="btnOpenFbx" class="icon-btn" title="FBX を開く（インデックスには入れない）"><svg class="i"><use href="#i-file"/></svg></button>
   <button id="btnOpenIndex" class="icon-btn" title="インデックスを開く"><svg class="i"><use href="#i-folder"/></svg></button>
   <button id="btnHelp" class="icon-btn" title="操作方法（F1）"><svg class="i"><use href="#i-help"/></svg></button>
@@ -75,6 +78,7 @@
       <div class="row tight">
         <select id="filterTag" title="タグで絞り込み"><option value="">すべてのタグ</option></select>
         <select id="filterSkel" title="骨格で絞り込み"><option value="">すべての骨格</option></select>
+        <button id="btnSkels" class="icon-btn sm" title="骨格の種類の一覧（クリックでその骨格に絞り込み）"><svg class="i"><use href="#i-doll"/></svg></button>
       </div>
     </div>
     <ul id="clipList" class="list"></ul>
@@ -97,6 +101,8 @@
         <label class="tog" title="比較: 左右反転で見つかった結果を反転して表示"><input type="checkbox" id="optMirror" checked><svg class="i"><use href="#i-mirror"/></svg></label>
         <button id="btnEndCompare" class="icon-btn sm hidden" title="比較をやめる"><svg class="i"><use href="#i-x"/></svg></button>
       </div>
+      <div id="tiles" class="tilegrid hidden"></div>
+      <div id="skels" class="tilegrid hidden"></div>
       <div id="vpEmpty"><svg class="i big"><use href="#i-logo"/></svg><div>クリップを選んでください</div></div>
     </div>
     <div id="timeline">
@@ -250,7 +256,10 @@
     </div>
 
     <div class="tab" id="tab-results">
-      <div id="resultHead" class="resulthead muted"></div>
+      <div class="row tight resulttools">
+        <div id="resultHead" class="resulthead muted grow"></div>
+        <label class="tog" title="タイルで一覧（簡易プレビュー。マウスを乗せると動きます）（T）"><input type="checkbox" id="optTiles"><svg class="i"><use href="#i-grid"/></svg></label>
+      </div>
       <ul id="resultList" class="list results"></ul>
     </div>
 
@@ -329,10 +338,12 @@
       <tr><th>視点</th><td>左ドラッグ 回転 ・ 中ドラッグ 移動 ・ 右ドラッグ／ホイール ズーム ・ F 体に合わせる</td></tr>
       <tr><th>再生</th><td>Space 再生・停止 ・ ← → 1 コマ ・ Home／End 先頭・最後</td></tr>
       <tr><th>範囲</th><td>タイムラインの下の段をドラッグ（Shift+ドラッグでも）・ I／O 開始・終了 ・ Esc 消す</td></tr>
-      <tr><th>検索</th><td>Ctrl+Enter 検索 ・ P 今のフレームをポーズに</td></tr>
+      <tr><th>検索</th><td>Ctrl+Enter 検索 ・ P 今のフレームをポーズに ・ T 結果をタイルで</td></tr>
       <tr><th>人形</th><td>末端・関節をドラッグ ・ 白い球（ハブ）で全体 ・ Enter ポーズに足す ・ Ctrl+Z 戻す</td></tr>
       <tr><th>軌跡</th><td>［描く］で人形の前をドラッグ（描いた順が時間の順）。結果では描いた線＝紫、実際の通り道＝橙</td></tr>
       <tr><th>色</th><td><span class="sw" style="background:#4aa3ff"></span>左 <span class="sw" style="background:#ff5a5a"></span>右 <span class="sw" style="background:#ffd24a"></span>中央 <span class="sw" style="background:#fff"></span>ハブ ・ クエリ<span class="sw" style="background:#7fc0ff"></span> 結果<span class="sw" style="background:#ffb366"></span> ・ タグ 人<span class="sw" style="background:#49b36b"></span> 自動<span class="sw" style="background:#6f6f6f"></span> 提案<span class="sw" style="background:#9168cc"></span></td></tr>
+      <tr><th>参考</th><td>FBX を画面にドロップするか Ctrl+O で選ぶと、その動き全体に似た区間を探します（インデックスには入れません）。</td></tr>
+      <tr><th>一覧</th><td>［結果］の右上のタイルのアイコン（T）で、結果を小さなプレビューで並べます。マウスを乗せると一致した区間を繰り返し、線は手先・足先の通り道です。クリックで並べて再生します。</td></tr>
       <tr><th>複数</th><td>上のバーの重ねたアイコンで、インデックスを足してまとめて検索できます。結果の色付きの印が、どのインデックスのクリップかを表します。</td></tr>
       <tr><th>単位</th><td>大きさは体格（ハブから末端までの骨の道のり）でそろえています。人も四足も同じ物差しです。</td></tr>
     </table>
@@ -340,6 +351,7 @@
   </div>
 </div>
 
+<div id="dropzone" class="hidden"><div><svg class="i big"><use href="#i-filesearch"/></svg><div>ドロップすると、この動きに似たものを探します</div></div></div>
 <div id="toast" class="toast hidden"></div>
 <script type="module" src="app.js"></script>
 </body>

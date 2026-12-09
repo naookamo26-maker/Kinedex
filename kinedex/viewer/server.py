@@ -18,6 +18,7 @@ import mimetypes
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -92,14 +93,7 @@ def _b64(a, dtype=np.float32):
     return base64.b64encode(np.ascontiguousarray(a, dtype=dtype).tobytes()).decode("ascii")
 
 
-def _rot_to_yup(up, front):
-    """ファイルの上・正面の軸 → ビューア（Y が上、Z が正面）への回転行列"""
-    u = np.asarray(up, dtype=float)
-    f = np.asarray(front, dtype=float)
-    f = f - u * np.dot(f, u)
-    f = f / max(np.linalg.norm(f), 1e-12)
-    x = np.cross(u, f)
-    return np.stack([x, u, f])          # 行がビューアの X, Y, Z
+_rot_to_yup = ms.rot_to_yup
 
 
 class App(object):
@@ -111,6 +105,7 @@ class App(object):
         self.index_dir = None
         self.external = {}                 # 名前 → Clip（インデックスの外の FBX）
         self.motion_cache = {}             # 名前 → API の返り値
+        self.preview_cache = {}            # 名前 → プレビュー（make_preview の形）
         self.stats_cache = {}              # 名前 → クリップの数値（数値の条件で絞るとき）
         self.job = {"running": False, "kind": None, "log": [], "error": None, "done_at": None}
         self.tags_md = _find_tags_md()
@@ -185,11 +180,23 @@ class App(object):
             self.index, self.ws_status = self.ws.open()
             self.index_dir = self.index.dir if self.index is not None and not self.multi else None
             self.motion_cache = {k: v for k, v in self.motion_cache.items() if k.startswith(EXTERNAL_PREFIX)}
+            self.preview_cache = {k: v for k, v in self.preview_cache.items() if k.startswith(EXTERNAL_PREFIX)}
             self.stats_cache = {}
             if self.index_dir:
                 self.settings["last_index"] = self.index_dir
             self.settings["workspace"] = dict(self.ws.to_dict(), path=self.ws.path)
             self._save_settings()
+            if self.multi:                 # 特徴量を裏で並べて読んでおく（最初の検索を待たせない）
+                idx = self.index
+                threading.Thread(target=self._preload, args=(idx,), daemon=True).start()
+
+    def _preload(self, idx):
+        with self.lock:
+            if idx is self.index:
+                try:
+                    idx.load()
+                except Exception:
+                    traceback.print_exc()
 
     def _ws_changed(self, reload=None):
         """一覧を変えたあと: 開き直し、保存済みのワークスペースならファイルにも書く。"""
@@ -399,9 +406,64 @@ class App(object):
         with self.lock:
             self.external[name] = clip
             self.motion_cache.pop(name, None)
+            self.preview_cache.pop(name, None)
         return {"name": name}
 
+    UPLOAD_LIMIT = 2 << 30                 # ドロップで受け取る FBX の大きさの上限（2GB）
+
+    @classmethod
+    def save_upload(cls, name, stream, size):
+        """ドロップした FBX を一時フォルダに書く（同じ名前は上書き）。戻り値: 書いたパス"""
+        base = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", os.path.basename(str(name))).strip(" .") or "drop.fbx"
+        if not base.lower().endswith(".fbx"):
+            raise ValueError("FBX ではありません: %s" % base)
+        if size <= 0 or size > cls.UPLOAD_LIMIT:
+            raise ValueError("ファイルの大きさが正しくありません")
+        d = os.path.join(tempfile.gettempdir(), "kinedex_drop")
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, base)
+        left = size
+        with open(path, "wb") as f:
+            while left > 0:
+                chunk = stream.read(min(left, 1 << 20))
+                if not chunk:
+                    raise ValueError("ファイルを最後まで受け取れませんでした")
+                f.write(chunk)
+                left -= len(chunk)
+        return path
+
     # ---- 動き（再生用の骨の位置）------------------------------------------
+    def _sample(self, clip):
+        """クリップの元の FBX を読み、骨の位置をサンプリングする。戻り値: (sample_skeleton の結果, extract_clip の結果)"""
+        m = clip.meta
+        path = m.get("file")
+        if not path or not os.path.exists(path):
+            raise ValueError("元の FBX が見つかりません: %s" % path)
+        scene = fbx_reader.load_fbx(path)
+        take = m.get("take_index", m.get("take") or 0)
+        sk = fbx_reader.sample_skeleton(scene, take, m.get("fps", ms.SAMPLE_FPS))
+        return sk, ms.extract_clip(sk, clip.name)
+
+    def preview(self, name):
+        """結果の一覧に出す小さなプレビュー（間引いた骨の位置）。インデックスに無ければ FBX から作る。"""
+        pv = self.preview_cache.get(name)
+        if pv is None and self.index is not None and name in self.index.clips:
+            pv = self.index.preview(name)
+        if pv is None:
+            clip = self.get_clip(name)
+            sk, sub = self._sample(clip)
+            pv = ms.make_preview(ms.viewer_pose(sk, sub))
+        with self.lock:
+            self.preview_cache[name] = pv
+            while len(self.preview_cache) > 2000:
+                self.preview_cache.pop(next(iter(self.preview_cache)))
+        clip = self.get_clip(name)
+        fps = float(clip.meta.get("fps", ms.SAMPLE_FPS))
+        return {"name": name, "times": [float(k) / fps for k in pv["keys"]], "joints": int(len(pv["parents"])),
+                "parents": [int(x) for x in pv["parents"]], "kind": [int(x) for x in pv["kind"]],
+                "tips": [int(x) for x in pv["tips"]], "positions": _b64(np.asarray(pv["P"]).reshape(len(pv["keys"]), -1)),
+                "forward": _b64(pv["fwd"]), "duration": (clip.meta.get("frames", 1) - 1) / fps}
+
     def motion(self, name):
         if name in self.motion_cache:
             return self.motion_cache[name]
@@ -410,33 +472,16 @@ class App(object):
         path = m.get("file")
         if not path or not os.path.exists(path):
             raise ValueError("元の FBX が見つかりません: %s" % path)
-        scene = fbx_reader.load_fbx(path)
-        take = m.get("take_index", m.get("take") or 0)
-        sk = fbx_reader.sample_skeleton(scene, take, m.get("fps", ms.SAMPLE_FPS))
-        sub = ms.extract_clip(sk, clip.name)
+        sk, sub = self._sample(clip)
+        pose = ms.viewer_pose(sk, sub)
         body = sub.body
-        P = sk["P"].astype(float)                       # (T, J, 3)
-        R = _rot_to_yup(body.up, body.fwd_default)
-        L = float(body.L)
-        g = float(sub.meta["ground"])
-        P = (P @ R.T) / L
-        P[..., 1] -= g / L
-        fwd = body.forward_series(sk["P"][:, [sk["names"].index(k) for k in body.keys]]) @ R.T
-        names = list(sk["names"])
+        P, names, L = pose["P"], pose["names"], pose["L"]
+        fwd = np.zeros((len(P), 3))
+        fwd[:, [0, 2]] = pose["fwd"]
+        parents, role, eff_of = pose["parents"], pose["role"], pose["effector_of"]
         jidx = {n: i for i, n in enumerate(names)}
-        parents = [jidx.get(sk["parent_of"].get(n), -1) if sk["parent_of"].get(n) in jidx else -1 for n in names]
-        # 骨ごとの役割（0=ふつう, 1=末端のまとまり, 2=ハブ, 3=計算から外した骨）と、末端の番号・左右
-        role = np.zeros(len(names), dtype=int)
-        eff_of = np.full(len(names), -1, dtype=int)
-        used = set(body.keys)
-        for n in names:
-            if n not in used:
-                role[jidx[n]] = 3
-        for ei, e in enumerate(body.effectors):
-            for mbr in body.members[e]:
-                role[jidx[mbr]] = 1
-                eff_of[jidx[mbr]] = ei
-        role[jidx[body.hub]] = 2
+        with self.lock:
+            self.preview_cache[name] = ms.make_preview(pose)
         T = len(P)
         n = min(T, len(clip.F))
         out = {
@@ -731,11 +776,25 @@ class Handler(BaseHTTPRequestHandler):
         with open(full, "rb") as f:
             self._send(200, f.read(), ctype)
 
+    def _origin_ok(self):
+        """ほかのサイトのページから送られた POST は断る（Origin が付いていれば、このサーバーのものだけ）"""
+        o = self.headers.get("Origin")
+        if not o:
+            return True
+        return (urllib.parse.urlparse(o).hostname or "") in ("127.0.0.1", "localhost")
+
     def do_POST(self):
-        if not self._host_ok():
+        if not self._host_ok() or not self._origin_ok():
             return self._send(403, "forbidden", "text/plain")
         u = urllib.parse.urlparse(self.path)
         n = int(self.headers.get("Content-Length") or 0)
+        if u.path == "/api/upload_fbx":       # 画面にドロップした FBX（中身をそのまま送ってくる）
+            q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+            try:
+                path = self.app.save_upload(q.get("name") or "drop.fbx", self.rfile, n)
+                return self._api("POST", "load_fbx", {"path": path})
+            except (ValueError, OSError) as e:
+                return self._json({"error": str(e)}, 400)
         try:
             body = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
         except ValueError:
@@ -751,6 +810,8 @@ class Handler(BaseHTTPRequestHandler):
                 r = a.job_state()
             elif route == "motion":
                 r = a.motion(p["clip"])
+            elif route == "preview":
+                r = a.preview(p["clip"])
             elif route == "tags":
                 r = a.tags(p["clip"])
             elif route == "find_tag":

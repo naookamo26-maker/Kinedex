@@ -820,7 +820,7 @@ async function runSearch() {
     }
     S.query = q; S.results = res.results; S.selResult = -1;
     $('searchMsg').textContent = `${res.results.length} 件（${res.seconds.toFixed(2)} 秒）` + (common.filter.conds || common.filter.tags ? '・絞り込みあり' : '');
-    renderResults(); renderClipList();
+    renderResults(); renderClipList(); renderTiles();
     showTab('results');
     if (S.results.length) await openResult(0);
   } catch (e) {
@@ -858,6 +858,182 @@ function renderResults() {
       <div class="bar"><div style="width:${w}%"></div></div></li>`;
   }).join('');
 }
+// ---------------------------------------------------------------------------
+//  結果のタイル（簡易プレビュー）: インデックスに入れた間引いた骨の位置を 2D で描く
+// ---------------------------------------------------------------------------
+const PV = new Map();              // クリップ名 → プレビュー（Promise）
+const KIND_COLOR = ['#c9ced6', '#4aa3ff', '#ff5a5a', '#ffd24a', '#ffffff'];   // ふつう・左・右・中央・ハブ（3D と同じ色）
+function getPreview(name) {
+  if (!PV.has(name)) {
+    PV.set(name, api('preview?' + qs({ clip: name })).then((p) => {
+      const b64 = (s) => { const bin = atob(s); const u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return new Float32Array(u.buffer); };
+      return { ...p, J: p.joints, pos: b64(p.positions), fwd: b64(p.forward) };
+    }).catch((e) => { PV.delete(name); throw e; }));
+  }
+  return PV.get(name);
+}
+// 時刻 t（秒）の骨の位置。キーのあいだは線形に補う
+function pvPose(pv, t, out) {
+  const T = pv.times, J = pv.J, n = T.length;
+  let k = 0;
+  if (t >= T[n - 1]) k = n - 1; else { let lo = 0, hi = n - 1; while (hi - lo > 1) { const m = (lo + hi) >> 1; if (T[m] <= t) lo = m; else hi = m; } k = lo; }
+  const k2 = Math.min(k + 1, n - 1), w = k2 > k ? Math.min(1, Math.max(0, (t - T[k]) / (T[k2] - T[k]))) : 0;
+  out = out || new Float32Array(J * 3);
+  for (let i = 0; i < J * 3; i++) out[i] = pv.pos[k * J * 3 + i] * (1 - w) + pv.pos[k2 * J * 3 + i] * w;
+  return out;
+}
+// タイルでは、ハブの水平の移動を除いてその場で動かす（歩き・走りでも体が小さくならないように）
+function tilePose(tl, t) {
+  const pv = tl.pv, P = pvPose(pv, t), h = pv.kind.indexOf(4);
+  if (h >= 0) { const hx = P[h * 3], hz = P[h * 3 + 2]; for (let j = 0; j < pv.J; j++) { P[j * 3] -= hx; P[j * 3 + 2] -= hz; } }
+  return P;
+}
+const tileState = { list: [], hover: null, obs: null };
+function tileView(tl) {
+  // 一致した区間の始めの向きを基準に、斜め前・少し上から見る。区間の動き全体が収まる大きさにする
+  const { pv, t0, t1 } = tl, J = pv.J;
+  let fx = 0, fz = 1;
+  { const k = Math.max(0, pv.times.findIndex((x) => x >= t0)); fx = pv.fwd[k * 2]; fz = pv.fwd[k * 2 + 1]; const l = Math.hypot(fx, fz) || 1; fx /= l; fz /= l; }
+  if (tl.flip) fx = -fx;
+  const a = 0.6, cx = fx * Math.cos(a) + fz * Math.sin(a), cz = -fx * Math.sin(a) + fz * Math.cos(a);
+  const el = 0.3, ce = Math.cos(el), se = Math.sin(el);
+  const proj = (p, i) => { const x = tl.flip ? -p[i] : p[i], y = p[i + 1], z = p[i + 2]; return [x * cz - z * cx, y * ce - (x * cx + z * cz) * se]; };
+  let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
+  for (let s = 0; s <= 16; s++) {
+    const Q = tilePose(tl, t0 + (t1 - t0) * s / 16);
+    for (let j = 0; j < J; j++) { const [u, v] = proj(Q, j * 3); x0 = Math.min(x0, u); x1 = Math.max(x1, u); y0 = Math.min(y0, v); y1 = Math.max(y1, v); }
+  }
+  return { proj, x0, x1, y0, y1 };
+}
+function drawTile(tl, t) {
+  const cv = tl.cv, ctx = cv.getContext('2d');
+  const W = cv.width = cv.clientWidth * devicePixelRatio, H = cv.height = cv.clientHeight * devicePixelRatio;
+  ctx.clearRect(0, 0, W, H);
+  if (!tl.pv) return;
+  const v = tl.view || (tl.view = tileView(tl)), pad = 0.12;
+  const sc = Math.min(W * (1 - 2 * pad) / Math.max(v.x1 - v.x0, 0.3), H * (1 - 2 * pad) / Math.max(v.y1 - v.y0, 0.3));
+  const ox = W / 2 - sc * (v.x0 + v.x1) / 2, oy = H / 2 + sc * (v.y0 + v.y1) / 2;
+  const sp = (P, j) => { const [u, w] = v.proj(P, j * 3); return [ox + u * sc, oy - w * sc]; };
+  const pv = tl.pv, kind = pv.kind.map((k) => (tl.flip && (k === 1 || k === 2) ? 3 - k : k));
+  // 手先・足先の通り道
+  const N = 40;
+  const tr = Array.from({ length: N + 1 }, (_, s) => tilePose(tl, tl.t0 + (tl.t1 - tl.t0) * s / N));
+  ctx.lineWidth = 1.2 * devicePixelRatio; ctx.globalAlpha = 0.55;
+  for (const j of (tl.single && t == null ? [] : pv.tips)) {
+    ctx.strokeStyle = KIND_COLOR[kind[j]]; ctx.beginPath();
+    tr.forEach((Q, s) => { const [x, y] = sp(Q, j); s ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
+    ctx.stroke();
+  }
+  const bones = (Q, alpha, lw) => {
+    ctx.globalAlpha = alpha; ctx.lineWidth = lw * devicePixelRatio;
+    for (let j = 0; j < pv.J; j++) {
+      const p = pv.parents[j]; if (p < 0) continue;
+      const [x, y] = sp(Q, j), [px, py] = sp(Q, p);
+      ctx.strokeStyle = KIND_COLOR[kind[j]]; ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(x, y); ctx.stroke();
+    }
+  };
+  if (tl.single && t == null) bones(tr[0], 1, 2);
+  else if (t == null) {          // 止まっているとき: 始めと終わりを薄く、真ん中を濃く
+    bones(tr[0], 0.22, 1.5); bones(tr[N], 0.22, 1.5); bones(tr[N >> 1], 1, 2);
+  } else bones(tilePose(tl, t), 1, 2);
+  ctx.globalAlpha = 1;
+}
+function renderTiles() {
+  const on = $('optTiles').checked && S.results.length > 0 && !!S.query;
+  $('tiles').classList.toggle('hidden', !on);
+  tileState.obs?.disconnect(); tileState.list = []; tileState.hover = null;
+  if (!on) return;
+  const q = S.query, mir = $('optMirror').checked;
+  $('tiles').innerHTML = S.results.map((r, i) => `<div class="tile ${i === S.selResult ? 'sel' : ''}" data-i="${i}" title="${esc(r.clip)} ${fmtF(r.start)}–${fmtF(r.end)}">
+    <canvas></canvas><div class="cap"><div class="top"><span class="rank">${i + 1}</span>${srcChip(r.source)}<span class="name">${esc(shortName(r))}</span></div>
+    <div class="sub"><span>${(r.end_sec - r.start_sec).toFixed(2)}s</span>${r.score != null ? `<span title="スコア（小さいほど似ている）">${r.score.toFixed(3)}</span>` : ''}${r.mirrored ? '<span>反転</span>' : ''}${q.mode !== 'trajectory' && q.mode !== 'filter' && !r.same_skeleton ? '<span>別骨格</span>' : ''}</div></div></div>`).join('');
+  tileState.obs = new IntersectionObserver((ents) => ents.forEach((en) => {
+    if (!en.isIntersecting) return;
+    tileState.obs.unobserve(en.target);
+    const i = +en.target.dataset.i, r = S.results[i];
+    const tl = { el: en.target, cv: en.target.querySelector('canvas'), r, t0: r.start_sec, t1: Math.max(r.end_sec, r.start_sec + 1e-3), flip: r.mirrored && mir, pv: null };
+    tileState.list[i] = tl;
+    getPreview(r.clip).then((pv) => { tl.pv = pv; drawTile(tl); }).catch(() => { tl.el.querySelector('.cap .sub').insertAdjacentHTML('beforeend', '<span>プレビューなし</span>'); });
+  }), { root: $('tiles') });
+  $('tiles').querySelectorAll('.tile').forEach((el) => tileState.obs.observe(el));
+}
+$('tiles').addEventListener('mouseover', (e) => {
+  const el = e.target.closest('.tile'); const tl = el && tileState.list[+el.dataset.i];
+  if (tl === tileState.hover) return;
+  if (tileState.hover) drawTile(tileState.hover);
+  tileState.hover = tl || null;
+  if (tl) { tl.start = performance.now(); requestAnimationFrame(animTile); }
+});
+$('tiles').addEventListener('mouseleave', () => { if (tileState.hover) drawTile(tileState.hover); tileState.hover = null; });
+function animTile(now) {
+  const tl = tileState.hover; if (!tl || !tl.pv) return;
+  const d = tl.t1 - tl.t0, hold = 0.25;          // 終わりで少し止めてから繰り返す
+  const u = ((now - tl.start) / 1000) % (d + hold);
+  drawTile(tl, tl.t0 + Math.min(u, d));
+  requestAnimationFrame(animTile);
+}
+$('tiles').addEventListener('click', (e) => {
+  const el = e.target.closest('.tile'); if (!el) return;
+  $('optTiles').checked = false;
+  guard(async () => { renderTiles(); await openResult(+el.dataset.i); });
+});
+$('optTiles').addEventListener('change', renderTiles);
+
+// ---------------------------------------------------------------------------
+//  骨格の種類の一覧（同じ骨格のクリップをまとめ、代表の姿勢を描く）
+// ---------------------------------------------------------------------------
+const bodyType = (g) => (g.legs === 0 ? '脚なし' : g.legs === 2 ? '二足' : g.legs === 4 ? '四足' : `脚 ${g.legs} 本`);
+const fmtDur = (s) => (s >= 90 ? `${(s / 60).toFixed(s >= 600 ? 0 : 1)} 分` : `${s.toFixed(0)} 秒`);
+function skeletonGroups() {
+  const g = new Map();
+  for (const c of S.state?.clips || []) {
+    if (c.external) continue;
+    let x = g.get(c.signature);
+    if (!x) g.set(c.signature, (x = { sig: c.signature, clips: [], dur: 0, joints: c.joints, eff: c.effectors, legs: c.n_lower, sources: new Map() }));
+    x.clips.push(c); x.dur += c.duration;
+    if (c.source) x.sources.set(c.source, (x.sources.get(c.source) || 0) + 1);
+  }
+  for (const x of g.values()) {     // 代表のクリップ: 待機らしい名前があればそれ、無ければ最初のもの
+    x.rep = x.clips.find((c) => /idle|wait|stand|待機|立ち/i.test(c.name)) || x.clips[0];
+  }
+  return [...g.values()].sort((a, b) => b.clips.length - a.clips.length);
+}
+const skelState = { list: [], hover: null };
+function showSkels(on) {
+  $('skels').classList.toggle('hidden', !on);
+  $('btnSkels').classList.toggle('active', on);
+  skelState.list = []; skelState.hover = null;
+  if (!on) return;
+  const G = skeletonGroups(), cur = $('filterSkel').value;
+  $('skels').innerHTML = G.map((g, i) => `<div class="tile ${g.sig === cur ? 'sel' : ''}" data-i="${i}" title="例: ${esc(g.rep.name)}">
+    <canvas></canvas><div class="cap"><div class="top"><span class="dot" style="background:${sigColor(g.sig)}"></span><span class="name">${bodyType(g)}・骨 ${g.joints}</span></div>
+    <div class="sub"><span>${g.clips.length} 本</span><span>${fmtDur(g.dur)}</span><span title="末端（手先・足先・頭・尾の先など）の数">末端 ${g.eff}</span></div>
+    ${g.sources.size ? `<div class="chips">${[...g.sources.entries()].map(([s, n]) => srcChip(s).replace('</span>', ` ${n}</span>`)).join('')}</div>` : ''}</div></div>`).join('') ||
+    '<div class="muted center">クリップがありません</div>';
+  G.forEach((g, i) => {
+    const el = $('skels').querySelector(`.tile[data-i="${i}"]`);
+    const tl = { el, cv: el.querySelector('canvas'), g, t0: 0, t1: Math.min(g.rep.duration, 3), single: true, pv: null };
+    skelState.list[i] = tl;
+    getPreview(g.rep.name).then((pv) => { tl.pv = pv; drawTile(tl); }).catch(() => {});
+  });
+}
+$('btnSkels').onclick = () => showSkels($('skels').classList.contains('hidden'));
+$('skels').addEventListener('mouseover', (e) => {
+  const el = e.target.closest('.tile'); const tl = el && skelState.list[+el.dataset.i];
+  if (tl === skelState.hover) return;
+  if (skelState.hover) drawTile(skelState.hover);
+  skelState.hover = tl || null; tileState.hover = tl || null;
+  if (tl) { tl.start = performance.now(); requestAnimationFrame(animTile); }
+});
+$('skels').addEventListener('mouseleave', () => { if (skelState.hover) drawTile(skelState.hover); skelState.hover = null; tileState.hover = null; });
+$('skels').addEventListener('click', (e) => {
+  const el = e.target.closest('.tile'); if (!el) return;
+  const g = skelState.list[+el.dataset.i].g;
+  $('filterSkel').value = $('filterSkel').value === g.sig ? '' : g.sig;
+  renderClipList(); showSkels(false);
+});
+window.addEventListener('resize', () => tileState.list.forEach((tl) => tl && drawTile(tl)));
+
 $('resultList').addEventListener('click', (e) => { const li = e.target.closest('li[data-i]'); if (li) guard(() => openResult(+li.dataset.i)); });
 $('resultList').addEventListener('dblclick', (e) => {
   const li = e.target.closest('li[data-i]'); if (!li) return;
@@ -993,7 +1169,7 @@ async function browse(path) {
   const items = [...r.drives.map((d) => `<li data-dir="${esc(d)}">${icon('build')} ${esc(d)}</li>`),
     ...r.dirs.map((d) => `<li data-dir="${esc(d)}">${icon('folder')} ${esc(d)}</li>`),
     ...(D.mode === 'index' || D.mode === 'wssave' ? r.workspaces.map((f) => `<li data-file="${esc(f)}" title="ワークスペース">${icon('stack')} ${esc(f)}</li>`) : []),
-    ...(D.mode === 'fbx' ? r.files.map((f) => `<li data-file="${esc(f)}">${icon('file')} ${esc(f)}</li>`) : r.files.length ? [`<li class="muted">FBX ${r.files.length} 個</li>`] : [])];
+    ...(D.mode === 'fbx' || D.mode === 'ref' ? r.files.map((f) => `<li data-file="${esc(f)}">${icon('file')} ${esc(f)}</li>`) : r.files.length ? [`<li class="muted">FBX ${r.files.length} 個</li>`] : [])];
   $('dlgList').innerHTML = items.join('') || '<li class="muted">（空）</li>';
   $('dlgMsg').textContent = r.is_index ? '✓ インデックスのフォルダです' : '';
   $('dlgOk').disabled = D.mode === 'add' && !r.is_index;
@@ -1013,7 +1189,7 @@ function commonDir(paths) {
 function openDialog(mode) {
   D.mode = mode;
   const st = S.state || {};
-  const titles = { index: 'インデックス・ワークスペースを開く', build: 'インデックスを作る・更新する', fbx: 'FBX を開く', add: 'インデックスを足す', wssave: 'ワークスペースを保存' };
+  const titles = { ref: '参考の FBX で似た動きを探す', index: 'インデックス・ワークスペースを開く', build: 'インデックスを作る・更新する', fbx: 'FBX を開く', add: 'インデックスを足す', wssave: 'ワークスペースを保存' };
   $('dlgTitle').textContent = titles[mode];
   $('dlgExtra').innerHTML = mode === 'build' ? `
     <div class="field" title="下の一覧で選ぶ（サブフォルダも読みます）"><span class="fl">FBX のフォルダ</span><input id="bFolder" class="grow"></div>
@@ -1049,7 +1225,7 @@ $('dlgPath').addEventListener('keydown', (e) => { if (e.key === 'Enter') guard((
 $('dlgCancel').onclick = () => $('dlg').classList.add('hidden');
 // 開いているインデックスが変わったら、表示をはじめに戻す（クリップの名前が変わることがあるため）
 async function afterIndexChange() {
-  S.motions.clear(); S.results = []; S.query = null; S.selResult = -1;
+  S.motions.clear(); PV.clear(); S.results = []; S.query = null; S.selResult = -1; renderTiles(); showSkels(false);
   leaveDoll(); clearActors(); S.cur = null; $('vpEmpty').classList.remove('hidden'); $('vpTitle').textContent = '';
   await refreshState(); renderResults(); renderTags(); drawTimeline();
 }
@@ -1081,6 +1257,10 @@ $('dlgOk').onclick = () => guard(async () => {
   } else if (D.mode === 'build') {
     const folder = $('bFolder').value.trim(), idx = $('bIndex').value.trim() || join(folder, '_motion_index');
     renderJob(await api('build', { folder, index_dir: idx, force: $('bForce').checked }));
+  } else if (D.mode === 'ref') {
+    if (!D.sel) throw new Error('FBX を選んでください');
+    $('dlg').classList.add('hidden');
+    await searchByReference(await api('load_fbx', { path: D.sel }));
   } else {
     if (!D.sel) throw new Error('FBX を選んでください');
     const r = await api('load_fbx', { path: D.sel });
@@ -1134,6 +1314,41 @@ $('wsSave').onclick = () => openDialog('wssave');
 $('wsClose').onclick = () => $('wsDlg').classList.add('hidden');
 $('btnBuild').onclick = () => openDialog('build');
 $('btnOpenFbx').onclick = () => openDialog('fbx');
+$('btnRefFbx').onclick = () => openDialog('ref');
+
+// ---------------------------------------------------------------------------
+//  参考の FBX で探す（ドロップ・Ctrl+O・上のアイコン）: クリップ全体をクエリにして、似た動きを探す
+// ---------------------------------------------------------------------------
+async function searchByReference(r) {
+  if (!S.state?.has_index) { await refreshState(); await openClip(r.name); throw new Error('インデックスを開くと、似た動きを探せます'); }
+  S.motions.delete(r.name); PV.delete(r.name);
+  await refreshState();
+  await openClip(r.name);
+  document.querySelector('input[name=mode][value=similar]').checked = true;
+  await onModeChanged();
+  setRange(null);
+  await runSearch();
+}
+let dragDepth = 0;
+const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
+window.addEventListener('dragenter', (e) => { if (!hasFiles(e)) return; e.preventDefault(); dragDepth++; $('dropzone').classList.remove('hidden'); });
+window.addEventListener('dragover', (e) => { if (hasFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
+window.addEventListener('dragleave', (e) => { if (!hasFiles(e)) return; if (--dragDepth <= 0) { dragDepth = 0; $('dropzone').classList.add('hidden'); } });
+window.addEventListener('drop', (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault(); dragDepth = 0; $('dropzone').classList.add('hidden');
+  const files = [...e.dataTransfer.files].filter((f) => /\.fbx$/i.test(f.name));
+  if (!files.length) return toast('FBX をドロップしてください', true);
+  if (files.length > 1) toast(`${files.length} 個のうち、最初の ${files[0].name} で探します`, false, 4000);
+  guard(async () => {
+    toast(`${files[0].name} を読んでいます…`, false, 60000);
+    const res = await fetch('/api/upload_fbx?' + qs({ name: files[0].name }), { method: 'POST', body: files[0] });
+    const r = await res.json();
+    if (!res.ok || r.error) throw new Error(r.error || res.statusText);
+    $('toast').classList.add('hidden');
+    await searchByReference(r);
+  });
+});
 
 // ---------------------------------------------------------------------------
 //  そのほかの操作
@@ -1162,6 +1377,7 @@ window.addEventListener('keydown', (e) => {
   const tag = e.target.tagName;
   if (e.key === 'F1') { e.preventDefault(); $('help').classList.remove('hidden'); return; }
   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); runSearch(); return; }
+  if (e.key.toLowerCase() === 'o' && (e.ctrlKey || e.metaKey) && !e.shiftKey) { e.preventDefault(); openDialog('ref'); return; }
   if (S.view === 'doll' && !(tag === 'INPUT' && e.target.type !== 'checkbox' && e.target.type !== 'radio') && tag !== 'SELECT') {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); dollUndo(); return; }
     if (e.key === 'Enter') { e.preventDefault(); addDollPose(); return; }
@@ -1171,6 +1387,8 @@ window.addEventListener('keydown', (e) => {
   if (tag === 'INPUT' && e.target.type !== 'checkbox' && e.target.type !== 'radio' || tag === 'SELECT' || tag === 'TEXTAREA') return;
   if (e.key === 'Escape') {
     if (!$('dlg').classList.contains('hidden')) $('dlg').classList.add('hidden');
+    else if (!$('skels').classList.contains('hidden')) showSkels(false);
+    else if (!$('tiles').classList.contains('hidden')) { $('optTiles').checked = false; renderTiles(); }
     else if (!$('help').classList.contains('hidden')) $('help').classList.add('hidden');
     else setRange(null);
     return;
@@ -1186,6 +1404,11 @@ window.addEventListener('keydown', (e) => {
   else if (k === 'i') setRange([curFrame(), S.range ? S.range[1] : S.cur.src[S.cur.T - 1]]);
   else if (k === 'o') setRange([S.range ? S.range[0] : S.cur.src[0], curFrame()]);
   else if (k === 'p') addPin();
+});
+window.addEventListener('keydown', (e) => {
+  const tag = e.target.tagName;
+  if (tag === 'INPUT' && e.target.type !== 'checkbox' && e.target.type !== 'radio' || tag === 'SELECT' || tag === 'TEXTAREA' || S.view === 'doll') return;
+  if (e.key.toLowerCase() === 't' && !e.ctrlKey && !e.metaKey && S.results.length) { $('optTiles').checked = !$('optTiles').checked; renderTiles(); }
 });
 
 // ---------------------------------------------------------------------------
