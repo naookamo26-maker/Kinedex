@@ -357,6 +357,12 @@ def test_map(idx, root):
     check(d("heroA/walk.fbx", "heroB/walk.fbx") < d("heroA/walk.fbx", "heroA/jump.fbx"),
           "人型A・B の歩きは、A の歩きとジャンプより近い（%.2f < %.2f）"
           % (d("heroA/walk.fbx", "heroB/walk.fbx"), d("heroA/walk.fbx", "heroA/jump.fbx")))
+    # 骨格に無い部位: ヘビ（脚なし）の脚の次元は欠けた値にし、近いクリップの値で補う
+    snake = idx.get("misc/snake.fbx")
+    ds = mm.clip_descriptor(snake.F, idx.stats(), snake.meta.get("n_lower"))
+    check(snake.meta.get("n_lower") == 0 and np.isnan(ds).sum() > 0, "脚の無い骨格の脚の次元は欠けた値（%d 個）" % np.isnan(ds).sum())
+    check(np.isfinite(P["misc/snake.fbx"]).all(), "欠けた値は補って点にする")
+    check(len(axes.ref) > 0 and not np.isnan(axes.ref).any(), "補うための参照のクリップを軸に持つ（%d 本）" % len(axes.ref))
     # 軸の保存と読み直し・版の違い
     path = os.path.join(root, "map.json")
     axes.save(path)

@@ -10,6 +10,8 @@ PCA（主成分分析）で 2 次元に落とす。numpy だけで動く（UMAP�
   - 体型で決まる姿勢の次元（ハブの高さ・脚の開きなど。motion_search.POSTURE_DIMS）と、上の末端の位置の次元
     （UPPER_POSITION_DIMS）は平均を使わず、ばらつきだけを使う（骨格の違いで点が分かれないように）。
   - 左右で符号の変わる次元（横の移動・旋回・左右の偏り）は平均の絶対値を使う（左右反転した動きを同じ場所に置く）。
+  - 骨格に無い部位の次元（脚の無い骨格の脚の次元など）は「動いていない（0）」ではなく欠けた値にし、ほかの次元で
+    近いクリップの値で補う（脚の無い骨格だけが 1 か所に寄らないように）。
 
 ■ 軸（MapAxes）
   - 一度作った軸（要約のそろえ方と主成分）は保存し、新しいクリップはその軸に当てはめるだけにする。
@@ -38,10 +40,14 @@ except ImportError:
 
 MAP_VERSION = 1            # 要約のベクトルの作り方・保存の形式。変えたら上げる（古い軸は作り直す）
 MAP_NAME = "map.json"
+IMPUTE_K = 8              # 欠けた値を埋めるときに使う、近い参照のクリップの数
+IMPUTE_REF_MAX = 2000      # 参照のクリップを軸と一緒に保存する数の上限（多ければ間引く）
 DESC_SD_FLOOR = 0.05       # 要約の列をそろえるときの幅の下限（ほとんど変わらない列で差が付きすぎないように）
 SIGNED_DIMS = [i for i in range(ms.NF) if ms.MIRROR_SIGN[i] < 0]
 NO_MEAN_DIMS = sorted(set(ms.POSTURE_DIMS) | set(ms.UPPER_POSITION_DIMS))
 MEAN_DIMS = [i for i in range(ms.NF) if i not in NO_MEAN_DIMS]
+LEG_DIMS = [5, 6, 7, 8, 9, 16, 19]                  # 脚（下の末端）から出す次元（脚が無ければ 0 のまま）
+UPPER_DIMS = [10, 11, 12, 13, 14, 17, 18, 20, 21]   # 上の末端から出す次元
 
 
 def _squash(X):
@@ -54,27 +60,66 @@ def descriptor_names():
             [n + "（ばらつき）" for n in ms.FEATURE_NAMES])
 
 
-def clip_descriptor(F, stats):
-    """毎フレームの特徴量 F (T, NF) → 要約のベクトル。stats: (平均, 標準偏差)（MotionIndex.stats() の形）"""
+def _missing_dims(F, n_lower=None):
+    """その骨格に無い部位の次元（脚の無い骨格の脚の次元・上の末端の無い骨格の上の次元）。
+    「無い」ので 0 になっている値を「動いていない」と区別するため、欠けた値として扱う"""
+    F = np.asarray(F)
+    out = []
+    no_legs = (n_lower == 0) if n_lower is not None else (len(F) and not np.any(F[:, LEG_DIMS]))
+    if no_legs:
+        out += LEG_DIMS
+    if len(F) and not np.any(F[:, UPPER_DIMS]):
+        out += UPPER_DIMS
+    return out
+
+
+def clip_descriptor(F, stats, n_lower=None):
+    """毎フレームの特徴量 F (T, NF) → 要約のベクトル。stats: (平均, 標準偏差)（MotionIndex.stats() の形）。
+    n_lower: 脚の数（clip.meta["n_lower"]）。0 なら脚の次元を欠けた値（NaN）にする（None なら値から判断する）"""
     mu, sd = stats
     Z = (np.asarray(F, dtype=float) - np.asarray(mu, dtype=float)) / np.asarray(sd, dtype=float)
     if not len(Z):
         Z = np.zeros((1, ms.NF))
     m = Z.mean(axis=0)
     m[SIGNED_DIMS] = np.abs(m[SIGNED_DIMS])
-    return np.concatenate([m[MEAN_DIMS], Z.std(axis=0)])
+    v = Z.std(axis=0)
+    miss = _missing_dims(F, n_lower)
+    if miss:
+        m[miss] = np.nan
+        v[miss] = np.nan
+    return np.concatenate([m[MEAN_DIMS], v])
 
 
 def descriptors(clips, stats):
     if not clips:
         return np.zeros((0, len(MEAN_DIMS) + ms.NF))
-    return np.stack([clip_descriptor(c.F, stats) for c in clips])
+    return np.stack([clip_descriptor(c.F, stats, (c.meta or {}).get("n_lower")) for c in clips])
+
+
+def _normalize(D, center, scale, ref=None):
+    """列をそろえ、外れた値を縮める。欠けた値（NaN）は、ある次元だけで比べて近い参照のクリップ（無い部位の無い
+    クリップ）IMPUTE_K 本の平均で埋める（脚の無い骨格を、ほかの次元の動きが近い脚のある骨格のそばに置く）。
+    参照が無ければ 0（＝その列の中央値）にする"""
+    X = _squash((D - center) / scale)
+    miss = np.isnan(X)
+    if not miss.any():
+        return X
+    if ref is None or not len(ref):
+        return np.where(miss, 0.0, X)
+    X = X.copy()
+    for i in np.flatnonzero(miss.any(axis=1)):
+        m = miss[i]
+        d = ((ref[:, ~m] - X[i, ~m]) ** 2).sum(axis=1)
+        nn = np.argsort(d)[:IMPUTE_K]
+        X[i, m] = ref[nn][:, m].mean(axis=0)
+    return X
 
 
 class MapAxes(object):
     """分布マップの軸。要約のそろえ方（stats・列の平均と標準偏差）と主成分を持ち、保存できる。"""
 
-    def __init__(self, stats, center, scale, components, variance, total_variance, offset=None, n_clips=0):
+    def __init__(self, stats, center, scale, components, variance, total_variance, offset=None, n_clips=0,
+                 ref=None):
         self.stats = (np.asarray(stats[0], dtype=float), np.asarray(stats[1], dtype=float))
         self.center = np.asarray(center, dtype=float)
         self.scale = np.asarray(scale, dtype=float)
@@ -83,6 +128,7 @@ class MapAxes(object):
         self.variance = np.asarray(variance, dtype=float)          # 主成分ごとの分散
         self.total_variance = float(total_variance)
         self.n_clips = int(n_clips)
+        self.ref = np.zeros((0, len(self.center))) if ref is None else np.asarray(ref, dtype=float).reshape(-1, len(self.center))
 
     @classmethod
     def fit(cls, clips, stats, dims=2):
@@ -91,10 +137,19 @@ class MapAxes(object):
         if len(D) < 2:
             raise ValueError("分布マップには 2 本以上のクリップが要ります")
         # 列をそろえる: 中央値と四分位範囲（外れたクリップ数本に軸を引っ張られないように）
-        center = np.median(D, axis=0)
-        q75, q25 = np.percentile(D, [75, 25], axis=0)
+        # 欠けた値（無い部位の次元）は、ある値だけで中央値・幅を出し、そろえたあとは中央値（0）に置く
+        with np.errstate(invalid="ignore"):
+            nan_col = np.isnan(D).all(axis=0)
+            Dc = np.where(nan_col, 0.0, D)
+            center = np.nanmedian(Dc, axis=0)
+            q75, q25 = np.nanpercentile(Dc, [75, 25], axis=0)
         scale = np.maximum((q75 - q25) / 1.349, DESC_SD_FLOOR)
-        X = _squash((D - center) / scale)
+        # 欠けた値を埋める参照: 欠けの無いクリップ（多ければ等間隔に間引く。軸と一緒に保存する）
+        full = np.flatnonzero(~np.isnan(D).any(axis=1))
+        if len(full) > IMPUTE_REF_MAX:
+            full = full[np.linspace(0, len(full) - 1, IMPUTE_REF_MAX).round().astype(int)]
+        ref = np.round(_squash((D[full] - center) / scale), 4)
+        X = _normalize(D, center, scale, ref)
         X_mean = X.mean(axis=0)
         X = X - X_mean
         _, s, Vt = np.linalg.svd(X, full_matrices=False)
@@ -104,7 +159,7 @@ class MapAxes(object):
         for k in range(len(comps)):
             if comps[k][np.argmax(np.abs(comps[k]))] < 0:
                 comps[k] = -comps[k]
-        return cls(stats, center, scale, comps, var[:dims], var.sum(), offset=X_mean, n_clips=len(D))
+        return cls(stats, center, scale, comps, var[:dims], var.sum(), offset=X_mean, n_clips=len(D), ref=ref)
 
     @property
     def explained(self):
@@ -114,7 +169,7 @@ class MapAxes(object):
     def project(self, clips):
         """クリップを軸に当てはめる → (N, dims)"""
         D = descriptors(clips, self.stats)
-        return (_squash((D - self.center) / self.scale) - self.offset) @ self.components.T
+        return (_normalize(D, self.center, self.scale, self.ref) - self.offset) @ self.components.T
 
     def loadings(self, top=4):
         """主成分ごとに、効いている要約の次元（名前と係数）を大きい順に"""
@@ -131,7 +186,7 @@ class MapAxes(object):
                 "stats": [self.stats[0].tolist(), self.stats[1].tolist()],
                 "center": self.center.tolist(), "scale": self.scale.tolist(), "offset": self.offset.tolist(),
                 "components": self.components.tolist(), "variance": self.variance.tolist(),
-                "total_variance": self.total_variance}
+                "total_variance": self.total_variance, "ref": self.ref.tolist()}
 
     @classmethod
     def from_dict(cls, d):
@@ -140,7 +195,7 @@ class MapAxes(object):
                 or d.get("feature_version") != ms.FEATURE_VERSION):
             return None
         return cls(d["stats"], d["center"], d["scale"], d["components"], d["variance"], d["total_variance"],
-                   d.get("offset"), d.get("n_clips", 0))
+                   d.get("offset"), d.get("n_clips", 0), d.get("ref"))
 
     def save(self, path):
         tmp = path + ".tmp"
