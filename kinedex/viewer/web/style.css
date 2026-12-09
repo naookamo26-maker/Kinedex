@@ -349,3 +349,42 @@ table.keys td { padding: 5px 0; }
 #chainBox { margin-top: 8px; border-top: 1px solid var(--border); padding-top: 6px; }
 #chainList .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
 #chainList .rng { color: var(--text-muted); font-size: 11px; flex: none; }
+
+/* パネルの幅・畳む（幅は app.js が #layout の列に入れる） */
+:root { --rail: 40px; --split: 6px; }
+#layout { transition: grid-template-columns .14s ease; }
+#layout.dragging { transition: none; user-select: none; }
+#left, #right, #timeline { position: relative; }
+.splitter { position: absolute; z-index: 5; }
+.splitter.v { top: 0; bottom: 0; width: var(--split); cursor: col-resize; }
+.splitter.h { left: 0; right: 0; top: calc(var(--split) / -2); height: var(--split); cursor: row-resize; }
+#left > .splitter { right: calc(var(--split) / -2); }
+#right > .splitter { left: calc(var(--split) / -2); }
+.splitter:hover, .splitter.on { background: color-mix(in srgb, var(--accent) 45%, transparent); }
+.splitter.v:hover, .splitter.v.on { box-shadow: inset 0 0 0 1px var(--accent); }
+.rail { display: none; flex-direction: column; align-items: center; gap: 4px; padding: 6px 0; }
+#left.collapsed > :not(.rail) { display: none; }
+#left.collapsed > .rail { display: flex; }
+#right.collapsed > .splitter, #right.collapsed > .tab { display: none; }
+#right.collapsed .tabs { flex-direction: column; padding: 6px 4px; border-bottom: none; gap: 4px; }
+#right.collapsed .tabs button { flex: none; position: relative; padding: 7px 0; border-radius: 8px; }
+#right.collapsed .tabs button.active { box-shadow: none; color: var(--text-muted); }
+#right.collapsed .tabs button:hover { background: var(--hover); }
+#right.collapsed .tabs button > span:not(.badge) { display: none; }
+#right.collapsed .tabs .badge { position: absolute; top: 0; right: 0; min-width: 14px; padding: 0 3px; font-size: 9px; line-height: 13px; }
+#topbar .icon-btn.on { color: var(--text); }
+#topbar .vsep { margin: 0 2px; }
+
+/* 要らないときは出さない */
+#center:has(#vpEmpty:not(.hidden)) #timeline { display: none; }
+.floatbar:has(#btnEndCompare.hidden) .cmp { display: none; }
+
+/* 畳めるカード */
+.fold { display: inline-grid; place-items: center; width: 18px; height: 18px; margin: 0 -2px 0 -4px; padding: 0; border: none; border-radius: 5px;
+  background: none; color: var(--text-faint); }
+.fold:hover { background: var(--hover); color: var(--text); }
+.fold svg.i { width: 13px; height: 13px; transition: transform .12s; }
+[data-fold].folded .fold svg.i { transform: rotate(-90deg); }
+[data-fold].folded > :not(.card-head) { display: none; }
+[data-fold].folded > .card-head { margin-bottom: 0; }
+body.dollview .tl-controls > :not(.spacer) { visibility: hidden; }   /* 人形の編集中は再生の操作を使わない */
