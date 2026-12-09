@@ -54,6 +54,9 @@ ACCESSORY_RE = re.compile(r"hair|kami|ponytail|bang|skirt|cape|cloak|mantle|clot
                           r"bag|belt|breast|bust|weapon|sword|shield|prop|accessor|jiggle|dyn_|_dyn|phys|spring",
                           re.IGNORECASE)
 
+# 手・腕の骨の名前。脚が 4 本でも、前の 2 本の先の骨がこの名前なら四つん這いの人型とみなす（準人型）
+HAND_RE = re.compile(r"hand|arm|wrist|finger|palm|thumb|elbow", re.IGNORECASE)
+
 # ファイル名・フォルダ名の言葉（英語は区切り・大文字小文字の境目で分けた語と比べる。日本語は含むかどうか）
 NAME_WORDS = {
     SEMI: ("werewolf werewolves lycan lizardman lizardmen beastman beastmen anthro furry kemono angel demon devil "
@@ -101,7 +104,7 @@ def classify_structure(body, P0):
     acc = [e for e in body.effectors if ACCESSORY_RE.search(e)]
     effs = [e for e in body.effectors if e not in acc]
     legs = [e for e in body.rest_legs if e in effs]
-    out = {"legs": len(legs), "arms": 0, "extras": [], "accessories": acc}
+    out = {"legs": len(legs), "arms": 0, "extras": [], "accessories": acc, "leg_effectors": legs, "arm_effectors": []}
     if not legs:
         return dict(out, type=OTHER, reason="脚が無い")
     if len(legs) == 1:
@@ -137,11 +140,14 @@ def classify_structure(body, P0):
             if best is None or key < best[0]:
                 best = (key, a, b, c, (la + lb) / 2.0)
     if best is None:
+        if _crawling_human(body, legs):
+            return dict(out, type=SEMI, reason=CRAWL_REASON)
         if len(legs) >= 3:
             return dict(out, type=OTHER, reason="脚が %d 本" % len(legs))
         return dict(out, type=OTHER, reason="脚 2 本で腕が無い")
     _, a, b, c, arm_len = best
     out["arms"] = 2
+    out["arm_effectors"] = [a, b]
     arm_tops = [child_toward(c, a), child_toward(c, b)]
     sh_mid = np.mean([P[k] for k in arm_tops], axis=0)
     in_arm = set(m for k in arm_tops for m in body.desc[k])
@@ -178,6 +184,8 @@ def classify_structure(body, P0):
         # 脚が 4 本以上で、腕と頭が縦の胴に乗っていれば（ケンタウロスなど）準人型。3 本（尾が床に着く四足など）は非人型
         if len(legs) >= 4 and tilt <= UPRIGHT_DEG and has_head and head_tilt <= HEAD_DEG:
             return dict(out, type=SEMI, reason="脚が %d 本で、縦の胴に腕と頭がある" % len(legs))
+        if _crawling_human(body, legs):
+            return dict(out, type=SEMI, reason=CRAWL_REASON)
         return dict(out, type=OTHER, reason="脚が %d 本" % len(legs))
     if tilt > LEANING_DEG:
         return dict(out, type=OTHER, reason="胴が水平（%.0f°）" % tilt)
@@ -199,6 +207,27 @@ def classify_structure(body, P0):
     if why:
         return dict(out, type=SEMI, reason="脚 2 本・腕 2 本だが、" + "・".join(why))
     return dict(out, type=HUMAN, reason="脚 2 本・腕 2 本・頭があり、胴が縦")
+
+
+CRAWL_REASON = "脚 4 本だが、前の 2 本の先が手・腕の名前（四つん這いの人型とみなす）"
+
+
+def _crawling_human(body, legs):
+    """床に着いた 4 本が、同じ骨から分かれる 2 本ずつに分かれ、片方の 2 本の先の骨が手・腕の名前で、
+    もう片方はそうでないとき True（最初の姿勢が四つん這いの人型。手・腕の名前を付けた四足のリグは少ない）"""
+    if len(legs) != 4:
+        return False
+    groups = {}
+    for e in legs:
+        q = body.parent[e]
+        while q is not None and not any(o in body.desc[q] for o in legs if o != e):
+            q = body.parent[q]
+        groups.setdefault(q, []).append(e)
+    if len(groups) != 2 or any(len(g) != 2 for g in groups.values()):
+        return False
+    hand = [all(HAND_RE.search(e) for e in g) for g in groups.values()]
+    none = [not any(HAND_RE.search(e) for e in g) for g in groups.values()]
+    return (hand[0] and none[1]) or (hand[1] and none[0])
 
 
 def classify_skeleton(parent_of, P0, up=(0, 1, 0), front=(0, 0, 1), ignore=ms.DEFAULT_IGNORE):

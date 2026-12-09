@@ -639,6 +639,17 @@ def test_body_type(idx, root):
             spec.append((n, par, pos))
         t, r = _spec_type(spec)
         check(t == bt.HUMAN, "人型から%sの骨を外しても人型（%s）" % (nm, r["reason"]))
+    # 四つん這いの人型（手も床に着く）: 前の 2 本の先が手の名前なら準人型。同じ形で名前が脚なら四足（非人型）のまま
+    crawl = {"Hips": (0, .75, 0), "Spine": (0, .8, .18), "Chest": (0, .82, .4), "Neck": (0, .85, .58), "Head": (0, .9, .7),
+             "HeadTop": (0, .95, .85), "LeftShoulder": (.06, .8, .52), "LeftArm": (.18, .78, .52), "LeftForeArm": (.2, .45, .55),
+             "LeftHand": (.2, .1, .56), "LeftHandTip": (.2, .02, .62), "LeftUpLeg": (.1, .72, 0), "LeftLeg": (.1, .3, .15),
+             "LeftFoot": (.1, .08, -.25), "LeftToe": (.1, .02, -.33)}
+    spec = qy._mirror_side([(n, p, crawl[n]) for n, p, _ in qy._BIPED if "Right" not in n])
+    t, r = _spec_type(spec)
+    check(t == bt.SEMI, "四つん這いの人型 → 準人型（%s）" % r["reason"])
+    paw = lambda n: n and n.replace("Hand", "FrontPaw").replace("Arm", "FrontLeg")
+    t, r = _spec_type([(paw(n), paw(p), x) for n, p, x in spec])
+    check(t == bt.OTHER, "同じ形で前脚の名前が脚なら非人型（%s）" % r["reason"])
     tail = [("Tail1", "Hips", (0, 0.9, -0.15)), ("Tail2", "Tail1", (0, 0.7, -0.35)), ("Tail3", "Tail2", (0, 0.5, -0.5))]
     wings = [("LeftWing1", "Chest", (0.08, 1.4, -0.1)), ("LeftWing2", "LeftWing1", (0.4, 1.6, -0.2)),
              ("LeftWing3", "LeftWing2", (0.8, 1.7, -0.25))]
