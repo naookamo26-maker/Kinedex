@@ -711,6 +711,55 @@ class App(object):
             r["added"] = added
         return r
 
+    def suggestions(self, tag=None):
+        """まだ採用・却下していない提案の一覧（信頼度の高い順）。一括の確認画面用"""
+        idx = self._need_index()
+        st = self.store()
+        out = []
+        for cn, lst in st.data.get("suggested", {}).items():
+            if cn not in idx.clips:
+                continue
+            c = None
+            for t in self._visible(st, cn, lst):
+                if tag and t["tag"] != tag:
+                    continue
+                c = c or idx.get(cn)
+                fps = float(c.meta.get("fps", ms.SAMPLE_FPS))
+                r = dict(t, clip=cn, file=c.meta.get("file"), start_sec=c.frame_to_index(t["start"]) / fps,
+                         end_sec=c.frame_to_index(t["end"]) / fps, same_skeleton=True)
+                r["source"], r["local"] = self._source(cn)
+                out.append(r)
+        out.sort(key=lambda r: (-r.get("confidence", 0), r["clip"], r["start"]))
+        counts = {}
+        for cn, lst in st.data.get("suggested", {}).items():
+            if cn in idx.clips:
+                for t in self._visible(st, cn, lst):
+                    counts[t["tag"]] = counts.get(t["tag"], 0) + 1
+        return {"results": out, "counts": counts}
+
+    def tags_bulk(self, ops):
+        """提案をまとめて採用・却下する。ops: [{"op": "accept"|"reject", "clip", "tag", "start"}]"""
+        with self.lock:
+            st = self.store()
+            n = 0
+            for o in ops:
+                clip, tag, start = o["clip"], o["tag"], float(o["start"])
+                sug = st.data["suggested"].get(clip, [])
+                hit = [t for t in sug if t["tag"] == tag and abs(t["start"] - start) < 1e-6]
+                if not hit:
+                    continue
+                if o["op"] == "accept":
+                    st.accept(clip, tag, start)
+                elif o["op"] == "reject":
+                    st.data["suggested"][clip] = [t for t in sug if t not in hit]
+                    rej = st.data.setdefault("rejected", {}).setdefault(clip, [])
+                    rej += [{"tag": t["tag"], "start": t["start"], "end": t["end"], "at": time.time()} for t in hit]
+                else:
+                    raise ValueError("不明な操作: %s" % o["op"])
+                n += 1
+            st.save()
+        return {"done": n}
+
     def find_tag(self, tag):
         st = self.store()
         res = st.find(tag)
@@ -884,6 +933,8 @@ class Handler(BaseHTTPRequestHandler):
                 r = a.find_tag(p["tag"])
             elif route == "ls":
                 r = a.list_dir(p.get("path"))
+            elif route == "suggestions":
+                r = a.suggestions(p.get("tag") or None)
             elif route == "collections" and method == "GET":
                 r = a.collections()
             elif route == "prefs" and method == "GET":
@@ -932,6 +983,8 @@ class Handler(BaseHTTPRequestHandler):
                 r = a.run_auto_tags()
             elif route == "tags/suggest":
                 r = a.run_suggest(float(p.get("min_confidence", 0.7)))
+            elif route == "tags/bulk":
+                r = a.tags_bulk(p.get("ops") or [])
             elif route.startswith("tags/"):
                 r = a.tag_op(route[5:], p)
             else:

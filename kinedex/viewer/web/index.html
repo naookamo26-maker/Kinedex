@@ -105,6 +105,17 @@
       </div>
       <div id="tiles" class="tilegrid hidden"></div>
       <div id="skels" class="tilegrid hidden"></div>
+      <div id="review" class="tilegrid hidden">
+        <div class="gridhead">
+          <select id="reviewTag" title="タグで絞る"></select>
+          <span id="reviewInfo" class="muted small"></span>
+          <span class="spacer"></span>
+          <button id="reviewAcceptAll" class="btn" title="表示している提案をすべて採用する"><svg class="i"><use href="#i-check"/></svg>すべて採用</button>
+          <button id="reviewRejectAll" class="btn" title="表示している提案をすべて却下する"><svg class="i"><use href="#i-x"/></svg>すべて却下</button>
+          <button id="reviewClose" class="icon-btn" title="閉じる（Esc）"><svg class="i"><use href="#i-x"/></svg></button>
+        </div>
+        <div id="reviewGrid" class="subgrid"></div>
+      </div>
       <div id="vpEmpty"><svg class="i big"><use href="#i-logo"/></svg><div>クリップを選んでください</div></div>
     </div>
     <div id="timeline">
@@ -289,6 +300,7 @@
           <button id="btnSuggest" class="btn grow" title="人のタグを、似た動きの区間に提案として広げる"><svg class="i"><use href="#i-bulb"/></svg>提案を作る</button>
           <input id="minConf" type="number" step="0.05" value="0.7" min="0" max="1" title="提案に出す信頼度の下限（0〜1）">
         </div>
+        <button id="btnReview" class="btn wide" title="すべての提案をタイルで並べ、まとめて採用・却下する"><svg class="i"><use href="#i-grid"/></svg>提案をまとめて確認<span id="sugCount" class="badge"></span></button>
       </section>
       <section class="card">
         <div class="searchbox"><svg class="i"><use href="#i-search"/></svg><input id="findTagInput" list="tagOptions" placeholder="タグでクリップを探す"></div>

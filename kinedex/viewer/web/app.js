@@ -684,6 +684,8 @@ async function refreshState() {
   S.state.tag_presets.forEach((g) => g.tags.forEach((t) => opts.add(t.tag)));
   $('tagOptions').innerHTML = [...opts].sort().map((t) => `<option value="${esc(t)}">`).join('');
   renderPresets();
+  const nsug = S.state.clips.reduce((a, c) => a + (c.suggested || 0), 0);
+  $('sugCount').textContent = nsug || '';
   renderClipList();
   renderJob(S.state.job);
 }
@@ -857,6 +859,70 @@ function searchFromResult(i) {
   const r = S.results[i]; if (!r) return;
   return execSearch(similarSpec(r.clip, r.start, r.end));
 }
+
+// ---------------------------------------------------------------------------
+//  提案タグの一括確認（タイルで並べ、採用・却下する）
+// ---------------------------------------------------------------------------
+const RV = { list: [], tiles: [], obs: null };
+async function openReview() {
+  const tag = $('reviewTag').value || '';
+  const r = await api('suggestions?' + qs({ tag }));
+  RV.list = r.results;
+  const total = Object.values(r.counts).reduce((a, b) => a + b, 0);
+  $('reviewTag').innerHTML = `<option value="">すべてのタグ（${total}）</option>` +
+    Object.entries(r.counts).sort((a, b) => b[1] - a[1]).map(([t, n]) => `<option value="${esc(t)}">${esc(t)}（${n}）</option>`).join('');
+  $('reviewTag').value = r.counts[tag] ? tag : '';
+  $('review').classList.remove('hidden');
+  renderReview();
+}
+function renderReview() {
+  RV.obs?.disconnect(); RV.tiles = [];
+  $('reviewInfo').textContent = RV.list.length ? `${RV.list.length} 件・信頼度の高い順` : '';
+  $('reviewGrid').innerHTML = RV.list.map((t, i) => `<div class="tile" data-i="${i}" title="${esc(t.clip)} ${fmtF(t.start)}–${fmtF(t.end)}（例 ${t.examples || 1} 件から）">
+    <canvas></canvas><div class="cap"><div class="top"><span class="chip sug">${esc(t.tag)}</span>${srcChip(t.source)}<span class="name">${esc(shortName(t))}</span></div>
+    <div class="sub"><span>${fmtF(t.start)}–${fmtF(t.end)}</span><span title="信頼度">${((t.confidence ?? 0) * 100).toFixed(0)}%</span></div>
+    <div class="verdict"><button class="btn ok" data-v="accept" title="採用（人のタグにする）">${icon('check')}採用</button><button class="btn ng" data-v="reject" title="却下（次に提案を作っても出さない）">${icon('x')}却下</button></div></div></div>`).join('') ||
+    '<div class="muted center" style="grid-column:1/-1;padding:30px">確認する提案はありません。［提案を作る］で作ります</div>';
+  RV.obs = new IntersectionObserver((ents) => ents.forEach((en) => {
+    if (!en.isIntersecting) return;
+    RV.obs.unobserve(en.target);
+    const t = RV.list[+en.target.dataset.i];
+    const tl = { el: en.target, cv: en.target.querySelector('canvas'), t0: t.start_sec, t1: Math.max(t.end_sec, t.start_sec + 1e-3), pv: null };
+    RV.tiles[+en.target.dataset.i] = tl;
+    getPreview(t.clip).then((pv) => { tl.pv = pv; drawTile(tl); }).catch(() => {});
+  }), { root: $('review') });
+  $('reviewGrid').querySelectorAll('.tile').forEach((el) => RV.obs.observe(el));
+}
+async function reviewOps(items, op) {
+  if (!items.length) return;
+  await api('tags/bulk', { ops: items.map((t) => ({ op, clip: t.clip, tag: t.tag, start: t.start })) });
+  const gone = new Set(items);
+  RV.list = RV.list.filter((t) => !gone.has(t));
+  renderReview(); refreshState(); loadTags();
+  toast(`${items.length} 件を${op === 'accept' ? '採用' : '却下'}しました`, false, 2000);
+}
+function closeReview() { $('review').classList.add('hidden'); RV.obs?.disconnect(); tileState.hover = null; }
+$('btnReview').onclick = () => guard(openReview);
+$('reviewTag').addEventListener('change', () => guard(openReview));
+$('reviewClose').onclick = closeReview;
+$('reviewAcceptAll').onclick = () => guard(() => reviewOps(RV.list.slice(), 'accept'));
+$('reviewRejectAll').onclick = () => guard(() => reviewOps(RV.list.slice(), 'reject'));
+$('reviewGrid').addEventListener('click', (e) => {
+  const el = e.target.closest('.tile'); if (!el) return;
+  const t = RV.list[+el.dataset.i];
+  const v = e.target.closest('[data-v]')?.dataset.v;
+  if (v) return guard(() => reviewOps([t], v));
+  closeReview();
+  guard(async () => { await openClip(t.clip, { range: [t.start, t.end] }); showTab('tags'); });
+});
+$('reviewGrid').addEventListener('mouseover', (e) => {
+  const el = e.target.closest('.tile'); const tl = el && RV.tiles[+el.dataset.i];
+  if (tl === tileState.hover) return;
+  if (tileState.hover) drawTile(tileState.hover);
+  tileState.hover = tl || null;
+  if (tl) { tl.start = performance.now(); requestAnimationFrame(animTile); }
+});
+$('reviewGrid').addEventListener('mouseleave', () => { if (tileState.hover) drawTile(tileState.hover); tileState.hover = null; });
 
 // ---------------------------------------------------------------------------
 //  コレクション（見つけたクリップの区間を名前を付けた箱にまとめる。インデックスのフォルダに保存）
@@ -1380,7 +1446,7 @@ $('dlgPath').addEventListener('keydown', (e) => { if (e.key === 'Enter') guard((
 $('dlgCancel').onclick = () => $('dlg').classList.add('hidden');
 // 開いているインデックスが変わったら、表示をはじめに戻す（クリップの名前が変わることがあるため）
 async function afterIndexChange() {
-  S.motions.clear(); PV.clear(); S.results = []; S.query = null; S.selResult = -1; renderTiles(); showSkels(false);
+  S.motions.clear(); PV.clear(); S.results = []; S.query = null; S.selResult = -1; renderTiles(); showSkels(false); closeReview();
   leaveDoll(); clearActors(); S.cur = null; $('vpEmpty').classList.remove('hidden'); $('vpTitle').textContent = '';
   await refreshState(); renderResults(); renderTags(); drawTimeline();
   await loadCollections();
@@ -1543,6 +1609,7 @@ window.addEventListener('keydown', (e) => {
   if (tag === 'INPUT' && e.target.type !== 'checkbox' && e.target.type !== 'radio' || tag === 'SELECT' || tag === 'TEXTAREA') return;
   if (e.key === 'Escape') {
     if (!$('dlg').classList.contains('hidden')) $('dlg').classList.add('hidden');
+    else if (!$('review').classList.contains('hidden')) closeReview();
     else if (!$('skels').classList.contains('hidden')) showSkels(false);
     else if (!$('tiles').classList.contains('hidden')) { $('optTiles').checked = false; renderTiles(); }
     else if (!$('help').classList.contains('hidden')) $('help').classList.add('hidden');

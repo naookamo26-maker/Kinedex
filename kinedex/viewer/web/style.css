@@ -230,6 +230,14 @@ details summary svg.i { width: 14px; height: 14px; }
 .tile .cap .sub { color: var(--text-muted); display: flex; gap: 8px; font-variant-numeric: tabular-nums; }
 .tile .cap .chips { display: flex; gap: 3px; flex-wrap: wrap; margin-top: 2px; }
 #skels .tile canvas { aspect-ratio: 1 / 1; }
+#review { display: block; padding: 0; }
+#review:not(.hidden) { display: block; }
+.gridhead { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 8px; padding: 8px 10px; background: var(--surface); border-bottom: 1px solid var(--border); }
+.subgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px; padding: 10px; }
+.tile .verdict { display: flex; gap: 4px; margin-top: 4px; }
+.tile .verdict .btn { flex: 1; height: 26px; padding: 0 6px; font-size: 12px; }
+.tile .verdict .ok:hover { border-color: var(--user); color: var(--user); }
+.tile .verdict .ng:hover { border-color: var(--danger); color: var(--danger); }
 .tile .rank { color: var(--text-faint); font-variant-numeric: tabular-nums; }
 .results li { padding: 7px 8px; border-radius: 8px; cursor: pointer; margin-bottom: 2px; }
 .results li:hover { background: var(--hover); }
