@@ -35,6 +35,6 @@ node --check kinedex/viewer/web/app.js    # 画面の JS の構文
 
 機能を足した・変えた PR では、exe（`python build.py`、設定は `packaging/Kinedex.spec`）に足りないものと要らないものが無いかを確かめる。
 
-- 足りないもの: 新しい画面のファイル・データファイル・後から import するモジュール・新しく使う Qt の部品が exe に入るか。`python build.py` の「できた exe を確かめる」が通ること（画面のファイルがすべて同梱され、exe が起きて画面と API が返る）。新しい API を足したら、`check_exe` で叩くパスにも足す。
+- 足りないもの: 新しい画面のファイル・データファイル・後から import するモジュール・新しく使う Qt の部品が exe に入るか。`python build.py` の「できた exe を確かめる」が通ること（画面のファイルがすべて同梱され、exe が起きて画面と API が返る）。新しい API を足したら、`check_exe` か `check_exe_build`（インデックスが要るもの）で叩くパスにも足す。
 - 要らないもの: 「大きいもの」の一覧に、画面に使わない部品が増えていないか。増えていたら spec の `UNUSED_QT` などで外し、残した部品が外した部品を読まないことを確かめる（docs/packaging.md）。
 - 同梱するライブラリを足したら、`THIRD_PARTY_LICENSES.md` にライセンスを書く。

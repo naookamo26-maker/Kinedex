@@ -18,6 +18,7 @@ PyInstaller はクロスコンパイルできないので、Windows 用の exe �
 """
 import argparse
 import importlib.util
+import os
 import platform
 import shutil
 import subprocess
@@ -120,6 +121,8 @@ def check_exe(folder):
     1. 画面のファイル（kinedex/viewer/web 以下）がすべて同梱されているか
     2. exe をサーバーだけで起こし（--no-browser）、画面・画面が読むファイル・API が返るか
     （Python のモジュールの不足は、ここで exe が起きない・API がエラーになることでわかる）
+    3. exe で合成の FBX からインデックスを作り、複数のプロセスで読めるか（exe の子プロセスは exe 自身を
+       起動するので、freeze_support が無いと子プロセスが落ちて 1 つずつ読みに切り替わる）
     """
     import re
     import urllib.request
@@ -132,9 +135,14 @@ def check_exe(folder):
         sys.exit("画面のファイルが exe に入っていません: " + ", ".join(missing) + "（packaging/Kinedex.spec の datas を直してください）")
     print(f"   画面のファイル: {sum(1 for p in web.rglob('*') if p.is_file())} 個すべて同梱")
 
+    import tempfile
+    work = Path(tempfile.mkdtemp(prefix="kinedex_check_"))
+    home = work / "home"                              # 使う人の設定（~/.kinedex_viewer.json）を汚さない
+    home.mkdir()
+    env = dict(os.environ, HOME=str(home), USERPROFILE=str(home))
     port = free_port()
     proc = subprocess.Popen([str(folder / exe_name()), "--no-browser", "--port", str(port)],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
     base = f"http://127.0.0.1:{port}/"
     try:
         html = None
@@ -159,9 +167,60 @@ def check_exe(folder):
         if bad:
             sys.exit("exe で読めないものがあります: " + ", ".join(bad))
         print(f"   起動して画面と API が返ることを確認（{', '.join(paths)}）")
+        check_exe_build(base, work)
     finally:
         proc.kill()
         proc.wait()
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def check_exe_build(base, work):
+    """exe の API でインデックスを作り、複数のプロセスで読めたかを見る"""
+    import json
+    import urllib.parse
+    import urllib.request
+    sys.path.insert(0, str(ROOT / "tests"))
+    import synth
+    anims = work / "anims"
+    anims.mkdir()
+    for k in ("idle", "walk", "run", "jump"):
+        synth.write_ascii_fbx(str(anims / f"{k}.fbx"), synth.biped_motion(k, synth.BIPED_A))
+
+    def api(route, body=None):
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(base + "api/" + route, data=data, headers={"Content-Type": "application/json"})
+        return json.loads(urllib.request.urlopen(req, timeout=30).read().decode("utf-8"))
+
+    api("build", {"folder": str(anims), "index_dir": str(work / "index")})
+    for _ in range(240):                            # 最大 2 分待つ
+        job = api("job")
+        if not job["running"]:
+            break
+        time.sleep(0.5)
+    else:
+        sys.exit("exe でのインデックス作成が 2 分で終わりませんでした")
+    log = "\n".join(job["log"])
+    if job["error"] or "失敗 0" not in log:
+        sys.exit("exe でインデックスを作れませんでした:\n" + log)
+    if "1 つずつ" in log:
+        sys.exit("exe でインデックス作成を複数のプロセスで読めませんでした（freeze_support を確かめてください）:\n" + log)
+    line = next((x for x in job["log"] if "プロセスで読みます" in x), "1 プロセスで作成（CPU が 1 つ）")
+    print(f"   exe でインデックスを作成: {line}")
+    # 作ったインデックスを開いた状態で、インデックスが要る API を叩く（重複の検出は裏の処理）
+    clip = api("state")["clips"][0]["name"]
+    q = urllib.parse.quote(clip)
+    gets = ["api/collections", "api/suggestions", "api/prefs?key=searches", f"api/preview?clip={q}", f"api/motion?clip={q}"]
+    for p in gets:
+        api(p[4:])
+    api("dupes", {})
+    for _ in range(120):
+        job = api("job")
+        if not job["running"]:
+            break
+        time.sleep(0.5)
+    if job["error"] or api("dupes").get("results") is None:
+        sys.exit("exe で重複の検出ができませんでした:\n" + "\n".join(job["log"]))
+    print(f"   インデックスを使う API も返ることを確認（{', '.join(p.split('?')[0] for p in gets)}, api/dupes）")
 
 
 def report_largest(folder, n=12):
