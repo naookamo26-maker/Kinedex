@@ -395,11 +395,16 @@ class App(object):
             if self.job["running"]:
                 raise ValueError("ほかの処理の途中です（%s）" % self.job["kind"])
             self.job = {"running": True, "kind": kind, "log": [], "error": None, "done_at": None,
-                        "started_at": time.time()}
-        log = self.job["log"]
+                        "started_at": time.time(), "progress": None}
+        job = self.job
+        log = job["log"]
+
+        def progress(i, n):
+            job["progress"] = [i, n] if n > 0 else None
 
         def run():
             ms._log_sink = log
+            ms._progress_sink = progress
             try:
                 fn()
             except Exception as e:
@@ -408,6 +413,7 @@ class App(object):
                 traceback.print_exc()
             finally:
                 ms._log_sink = None
+                ms._progress_sink = None
                 self.job["running"] = False
                 self.job["done_at"] = time.time()
 
@@ -456,7 +462,7 @@ class App(object):
             self.dupe_result = None
             ms._log("%d 本のクリップを比べています…" % len(names))
             res = qy.find_duplicates(idx, max_score=max_score, names=names, mirror=bool(p.get("mirror", True)),
-                                     progress=lambda i, n: ms._log("候補を集めています %d / %d" % (i, n)))
+                                     progress=lambda i, n: (ms._log("候補を集めています %d / %d" % (i, n)), ms._progress(i, n)))
             self.dupe_result = {"index": id(idx), "results": res, "total": len(names), "max_score": max_score}
             ms._log("%d 組見つかりました" % len(res))
 
@@ -568,12 +574,17 @@ class App(object):
         return out
 
     # ---- 外部の FBX ------------------------------------------------------
-    def load_external(self, path, take=0):
+    def load_external(self, path, take=0, reference=False):
+        """インデックスの外の FBX を読む。reference: 参考の FBX（ドロップ・Ctrl+O）。前の参考の FBX は一覧から外す
+        （探すたびに一覧に溜まらないように）"""
         path = os.path.abspath(os.path.expanduser(path))
         clip = ms.clip_from_fbx(path, take=take)
         base = EXTERNAL_PREFIX + os.path.basename(path) + ("" if not take else "::%s" % clip.meta.get("take"))
         clip.meta["take_index"] = take
+        clip.meta["reference"] = bool(reference)
         with self.lock:
+            if reference:
+                self.clear_external(reference_only=True)
             # 同じ名前の別のファイル（A/attack.fbx と B/attack.fbx など）は「(2)」を付けて分ける。同じファイルは読み直す
             name, k = base, 1
             while name in self.external and (os.path.normcase(self.external[name].meta.get("file") or "")
@@ -586,6 +597,16 @@ class App(object):
             self.motion_cache.pop(name, None)
             self.preview_cache.pop(name, None)
         return {"name": name}
+
+    def clear_external(self, reference_only=False):
+        """インデックスの外の FBX を一覧から外す（reference_only なら参考の FBX だけ）。戻り値: 外した数"""
+        with self.lock:
+            names = [n for n, c in self.external.items() if not reference_only or c.meta.get("reference")]
+            for n in names:
+                del self.external[n]
+                self.motion_cache.pop(n, None)
+                self.preview_cache.pop(n, None)
+        return {"removed": len(names)}
 
     UPLOAD_LIMIT = 2 << 30                 # ドロップで受け取る FBX の大きさの上限（2GB）
 
@@ -1167,7 +1188,7 @@ class Handler(BaseHTTPRequestHandler):
             q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
             try:
                 path = self.app.save_upload(q.get("name") or "drop.fbx", self.rfile, n)
-                return self._api("POST", "load_fbx", {"path": path})
+                return self._api("POST", "load_fbx", {"path": path, "reference": True})
             except (ValueError, OSError) as e:
                 return self._json({"error": str(e)}, 400)
         try:
@@ -1232,7 +1253,9 @@ class Handler(BaseHTTPRequestHandler):
             elif route == "build":
                 r = a.build(p["folder"], p["index_dir"], bool(p.get("force")), p.get("prefix"))
             elif route == "load_fbx":
-                r = a.load_external(p["path"], int(p.get("take", 0)))
+                r = a.load_external(p["path"], int(p.get("take", 0)), bool(p.get("reference")))
+            elif route == "external/clear":
+                r = a.clear_external(bool(p.get("reference_only")))
             elif route == "search/similar":
                 r = a.search_similar(p)
             elif route == "search/poses":
