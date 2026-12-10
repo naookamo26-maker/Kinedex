@@ -751,7 +751,7 @@ class App(object):
         idx = self._need_index()
         f = p.get("filter") or p
         t0 = time.time()
-        names = self._source_names(p)
+        names = self._body_names(p, self._source_names(p))
         res = qy.filter_clips(idx, f.get("conds") or {}, f.get("tags") or None, names=names, cache=self.stats_cache)
         return {"results": self._with_source(res), "seconds": time.time() - t0,
                 "total": len(idx.clips) if names is None else len(names)}
@@ -766,10 +766,23 @@ class App(object):
             raise ValueError("対象のインデックスにクリップがありません")
         return names
 
+    def _body_names(self, p, names):
+        """骨格の区分（p["body_type"]: humanlike・human・semi・other）で names を絞る。指定が無ければ names のまま"""
+        want = bt.GROUPS.get(p.get("body_type") or "")
+        if not want:
+            return names
+        types = self.body_types()
+        clips = self.index.clips
+        out = [n for n in (names if names is not None else self.index.names())
+               if (types.get(clips[n].get("signature")) or {}).get("type", bt.SEMI) in want]
+        if not out:
+            raise ValueError("%sの骨格のクリップがありません" % bt.GROUP_LABELS[p["body_type"]])
+        return out
+
     def _include_names(self, p):
-        """検索の前に、対象のインデックスと、数値の条件・タグでクリップを絞る（条件が無ければ None = すべて）"""
+        """検索の前に、対象のインデックス・骨格の区分と、数値の条件・タグでクリップを絞る（条件が無ければ None = すべて）"""
         f = p.get("filter") or {}
-        names = self._source_names(p)
+        names = self._body_names(p, self._source_names(p))
         if not (f.get("conds") or f.get("tags")):
             return names
         names = [r["clip"] for r in qy.filter_clips(self._need_index(), f.get("conds") or {}, f.get("tags") or None,
@@ -868,7 +881,8 @@ class App(object):
             res = tr.search_transitions(idx, clip, direction=p.get("direction", "next"), top=int(p.get("top", 20)),
                                         weights=w or None, same_skeleton=self._same(p.get("skeleton")),
                                         names=names, frame=frame, anywhere=bool(p.get("anywhere")),
-                                        per_clip=int(p.get("per_clip", 1)), spans=spans)
+                                        per_clip=int(p.get("per_clip", 1)), spans=spans,
+                                        exclude_self=not p.get("include_self"))   # 同じアニメーションは出さない
         for r in res:          # ほかの検索の結果と同じ形（区間・スコア）も付ける（コレクション・似た動きへ渡すため）
             c = idx.get(r["clip"])
             fr, fps = c.src_frames, float(c.meta["fps"])

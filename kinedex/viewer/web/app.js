@@ -475,7 +475,32 @@ function step(d) { setPlaying(false); setT(Math.round(S.t) + d); }
 // ---------------------------------------------------------------------------
 const tl = $('tlCanvas');
 const TL = { pad: 12, ruler: 20, laneH: 13, lanes: 4, bottom: 18 };
-let tagHits = [];
+let tagHits = [], seqHits = [];
+// 接続のプレビューで、タイムラインにシーケンサのように並べるクリップの帯（無ければ null）。
+// [{clip, side: 'q'|'r', a, b, s0, s1, k}]: a・b はタイムラインのフレーム、s0・s1 はその間に使う元のクリップのフレーム
+function seqBlocks() {
+  if (S.joined) {
+    const n = S.joined.layers.length;
+    return S.joined.layers.map((L, k) => ({ clip: L.orig.name, side: (n - 1 - k) % 2 ? 'q' : 'r', k, a: L.start, b: L.end,
+      s0: L.orig.src[L.from], s1: L.orig.src[Math.min(L.orig.T - 1, L.from + L.end - L.start)] }));
+  }
+  // 末端が対応しない候補（並べて再生）: 起点はタイムライン全体で並べて動く（つなぐ点に合わせて写したフレーム。端で止まる）、
+  // 候補はつなぐ点から（prev ならつなぐ点まで）
+  const r = S.compare?.qm && S.query?.mode === 'transition' ? S.results[S.selResult] : null;
+  if (!r) return null;
+  const qm = S.compare.qm, m = S.cur, f0 = m.src[0], f1 = m.src[m.T - 1], nxt = S.query.direction === 'next';
+  const toQ = (f) => Math.max(qm.src[0], Math.min(qm.src[qm.T - 1], mapToQuery(f)));
+  const qb = { clip: qm.name, side: 'q', a: f0, b: f1, s0: toQ(f0), s1: toQ(f1) };
+  const rb = { clip: m.name, side: 'r', a: nxt ? r.src_frame : f0, b: nxt ? f1 : r.src_frame };
+  Object.assign(rb, { s0: rb.a, s1: rb.b });
+  return nxt ? [{ ...qb, k: 0 }, { ...rb, k: 1 }] : [{ ...rb, k: 0 }, { ...qb, k: 1 }];
+}
+// タイムラインのフレーム t で見えている帯と、その元のクリップのフレーム
+function seqAt(t) {
+  const L = S.joined?.layers.find((x) => t < x.end + 0.5) || S.joined?.layers.at(-1);
+  return L ? { clip: L.orig.name, f: L.orig.src[Math.max(0, Math.min(L.orig.T - 1, L.from + Math.round(t) - L.start))] } : null;
+}
+const cssVar = (k) => getComputedStyle(document.documentElement).getPropertyValue(k).trim();
 function tlX(f) {
   const m = S.cur, W = tl.clientWidth;
   const f0 = m.src[0], f1 = m.src[m.T - 1];
@@ -541,14 +566,36 @@ function drawTimeline() {
     g.fillText(fmtF(f), x, 10);
   }
   g.strokeStyle = '#444'; g.beginPath(); g.moveTo(0, TL.ruler + 0.5); g.lineTo(W, TL.ruler + 0.5); g.stroke();
+  // 接続のプレビュー: クリップごとの帯を 2 段に交互に並べる（シーケンサのように。色はビューポートの青と橙）
+  tagHits = []; seqHits = [];
+  const seq = seqBlocks();
+  if (seq) {
+    const top = TL.ruler + 3, th = Math.max(10, Math.min(24, (yB - top - 4) / 2));
+    const col = { q: cssVar('--q') || '#6fb5ff', r: cssVar('--r') || '#ffa851' };
+    g.font = '11px sans-serif'; g.textAlign = 'left';
+    for (const s of seq) {
+      const xa = tlX(s.a), xb = Math.max(tlX(s.b), xa + 3), y = top + (s.k % 2) * (th + 2);
+      const live = S.joined ? seqAt(S.t)?.clip === s.clip && S.t >= s.a - 0.5 && S.t <= s.b + 0.5 : true;
+      g.fillStyle = col[s.side]; g.globalAlpha = live ? 0.55 : 0.3;
+      g.fillRect(xa, y, xb - xa, th);
+      g.globalAlpha = 1; g.strokeStyle = col[s.side]; g.strokeRect(xa + 0.5, y + 0.5, xb - xa - 1, th - 1);
+      g.save(); g.beginPath(); g.rect(xa + 1, y, xb - xa - 2, th); g.clip();
+      g.fillStyle = '#fff';
+      const label = `${s.k + 1}. ${clipLabel(s.clip)}`, rng = s.s0 === s.s1 ? `${fmtF(s.s0)} で止まる` : `${fmtF(s.s0)}–${fmtF(s.s1)}`;
+      g.fillText(label, xa + 4, y + th / 2 + 4);
+      const lw = g.measureText(label).width;
+      if (xb - xa > lw + g.measureText(rng).width + 16) { g.fillStyle = 'rgba(255,255,255,0.7)'; g.textAlign = 'right'; g.fillText(rng, xb - 4, y + th / 2 + 4); g.textAlign = 'left'; }
+      g.restore();
+      seqHits.push({ x0: xa, x1: xb, y0: y, y1: y + th, s });
+    }
+  }
   // タグの帯
-  tagHits = [];
   const rows = [];
   const all = [...S.tags.user.map((t) => ({ ...t, src: 'user' })), ...S.tags.suggested.map((t) => ({ ...t, src: 'suggested' })),
     ...S.tags.auto.map((t) => ({ ...t, src: 'auto' }))];
   const colors = { user: '#49b36b', auto: '#6f6f6f', suggested: '#9168cc' };
   g.textAlign = 'left'; g.font = '10px sans-serif';
-  for (const t of all) {
+  for (const t of seq ? [] : all) {
     const xa = tlX(t.start), xb = Math.max(tlX(t.end), xa + 3);
     const label = t.tag + (t.src === 'suggested' ? '?' : '');
     const need = xa + Math.max(xb - xa, g.measureText(label).width + 6);
@@ -611,6 +658,17 @@ window.addEventListener('mousemove', (e) => {
   }
 });
 window.addEventListener('mouseup', () => { if (tlDrag?.mode === 'range') onRangeChanged(true); tlDrag = null; });
+// 接続の帯: マウスを乗せると元のクリップと区間を出し、ダブルクリックでそのクリップをその区間で開く
+const seqHit = (e) => { const rc = tl.getBoundingClientRect(), x = e.clientX - rc.left, y = e.clientY - rc.top;
+  return seqHits.find((h) => x >= h.x0 && x <= h.x1 && y >= h.y0 && y <= h.y1)?.s; };
+tl.addEventListener('mousemove', (e) => {
+  const s = !tlDrag && seqHit(e);
+  tl.title = s ? `${s.k + 1}. ${s.clip}\n元のフレーム ${fmtF(s.s0)}–${fmtF(s.s1)}\nダブルクリックでこのクリップを開く` : '';
+});
+tl.addEventListener('dblclick', (e) => {
+  const s = seqHit(e);
+  if (s) guard(() => openClip(s.clip, { keepResult: true, origin: false, range: [Math.min(s.s0, s.s1), Math.max(s.s0, s.s1)] }));
+});
 function snap(f) {
   const m = S.cur;
   return m.src[Math.round(srcToIdx(m, f))];
@@ -642,7 +700,8 @@ function updateFrameUI() {
     S.origin.frame = f;
     if (mode() === 'transition' && $('transAtCur').checked) renderQueryDesc();
   }
-  $('frameInfo').textContent = `${Math.round(S.t) + 1}/${S.cur.T}  ${(S.t / S.cur.fps).toFixed(2)}s`;
+  const sa = S.joined ? seqAt(S.t) : null;
+  $('frameInfo').textContent = `${Math.round(S.t) + 1}/${S.cur.T}  ${(S.t / S.cur.fps).toFixed(2)}s` + (sa ? `  ${clipLabel(sa.clip)} ${fmtF(sa.f)}` : '');
   drawTimeline();
 }
 
@@ -731,12 +790,12 @@ async function setResults(q, results, { view = true, nav = true } = {}) {
   if (view && (S.compare || (S.joined && !S.cur?.chainView))) await backToBase();
   renderResults(); renderClipList(); renderTiles(); drawMap(); renderHistPanel();
 }
-// 結果を開く（選ぶ）。選び直しは操作の履歴に足す（nav: false なら足さない）
-async function openResult(i, { nav = true } = {}) {
-  await openResultView(i);
+// 結果を開く（選ぶ）。選び直しは操作の履歴に足す（nav: false なら足さない）。play: false なら開いても再生を始めない（検索した直後）
+async function openResult(i, { play = true, nav = true } = {}) {
+  await openResultView(i, { play });
   if (nav && S.selResult === i) navSel(i);
 }
-async function openResultView(i) {
+async function openResultView(i, { play = true } = {}) {
   const r = S.results[i], q = S.query;
   if (!r || !q) return;
   if (q.mode === 'dupes') Object.assign(q, { clip: r.q.clip, start: r.q.start, end: r.q.end });   // 組ごとに a をクエリにする
@@ -745,7 +804,7 @@ async function openResultView(i) {
     await openClip(r.clip, { keepResult: true, range: q.mode === 'collection' ? [r.start, r.end] : undefined });
     return;
   }
-  if (q.mode === 'transition') return openTransition(i);
+  if (q.mode === 'transition') return openTransition(i, { play });
   const traj = q.mode === 'trajectory', t = viewTicket();
   let rm, qm;
   try { [rm, qm] = await viewLoad(t, Promise.all([getMotion(r.clip), traj ? null : q.motion || getMotion(q.clip)])); } catch (e) { if (e === VIEW_STALE) return; throw e; }
@@ -777,14 +836,14 @@ async function openResultView(i) {
   layoutActors(); frameActors(true);
   onRangeChanged(true);
   renderClipList(); renderResults(); renderPins();
-  setPlaying(true);
+  setPlaying(play);
   await loadTags();
   renderInfo();
 }
 
 // 接続の候補を開く: 末端の役割が対応すればつないだ動きを作って再生（骨格が違えばつなぎ目で骨格が切り替わる）、
 // 対応しなければ（脚の数が違うなど）並べて再生。列の続きを探した結果なら、列の全体に候補をつないで再生する
-async function openTransition(i) {
+async function openTransition(i, { play = true } = {}) {
   const r = S.results[i], q = S.query, t = viewTicket();
   let qm, rm, chain;
   try {
@@ -823,7 +882,7 @@ async function openTransition(i) {
   layoutActors(); frameActors(true);
   onRangeChanged(true);
   renderClipList(); renderResults(); renderPins();
-  setPlaying(true);
+  setPlaying(play);
   await loadTags();
   renderInfo();
 }
@@ -1020,7 +1079,8 @@ function buildChain(segs, { blend = 0.2, align = true, anchor = 'planted' } = {}
   const common = { joined: true, file: '', take: '', stats: null, describe: '', T, frames: T, src, src_frames: src, src_fps: fps, fps };
   const name = '接続: ' + sg.map((s) => clipLabel(s.m.name)).join(' → ');
   for (const L of layers) L.m = { ...L.motion.M, ...common, name, pos: L.motion.pos, fwd: L.motion.fwd, contacts: L.motion.con };
-  return { layers: layers.map(({ m, start, end, same }) => ({ m, start, end, same })), T, bands, seams: layers.slice(1).map((L) => L.start - 1) };
+  // orig・from: 元のクリップと、区間の最初のサンプル番号（タイムラインに元のクリップのフレームを出すため）
+  return { layers: layers.map(({ m, start, end, same, from }, k) => ({ m, start, end, same, from, orig: sg[k].m })), T, bands, seams: layers.slice(1).map((L) => L.start - 1) };
 }
 // 位置を合わせる基準の末端 [A の番号の列, B の番号の列]（null なら腰）。planted: A のフレーム ta で接地している足と、
 // それに対応する B の足（無ければ両足の中心）
@@ -1155,14 +1215,14 @@ const SHELF = { kind: 'all', value: '' };          // ライブラリで選ん�
 function shelfHas(c, kind = SHELF.kind, value = SHELF.value) {
   if (kind === 'src') return c.source === value;
   if (kind === 'skel') return c.signature === value;
-  if (kind === 'body') return !c.external && bodyTypeOf(c.signature) === value;
+  if (kind === 'body') return !c.external && inBodyGroup(bodyTypeOf(c.signature), value);
   if (kind === 'tag') return value === '__none' ? !c.user_tags.length : value === '__sug' ? c.suggested > 0 : c.user_tags.includes(value) || c.auto_tags.includes(value);
   return true;
 }
 function shelfLabel(kind = SHELF.kind, value = SHELF.value) {
   if (kind === 'src') return `インデックス ${value}`;
   if (kind === 'skel') { const g = skeletonGroups().find((x) => x.sig === value); return g ? `${bodyType(g)}・骨 ${g.joints}` : '骨格'; }
-  if (kind === 'body') return BODY_LABEL[value] || '骨格';
+  if (kind === 'body') return BODY_GROUP_LABEL[value] || '骨格';
   if (kind === 'tag') return value === '__none' ? '人のタグなし' : value === '__sug' ? '提案あり' : `タグ ${value}`;
   return 'すべてのクリップ';
 }
@@ -1180,38 +1240,37 @@ function renderClipList() {
   $('clipCount').textContent = `${shelfLabel()} ・ ${S.visibleClips.length}${nameOn || SHELF.kind !== 'all' ? ` / ${clips.length}` : ''} 本`;
   const row = (kind, value, label, n, extra = '', tip = label, cls = '') => `<li data-kind="${kind}" data-value="${esc(value)}" class="${cls} ${SHELF.kind === kind && SHELF.value === value ? 'sel' : ''}" title="${esc(tip)}">
     ${extra}<span class="nm">${esc(label)}</span><span class="n">${n}</span></li>`;
-  const count = (kind, value) => clips.reduce((a, c) => a + (shelfHas(c, kind, value) ? 1 : 0), 0);
+  const count = (kind, value) => clips.reduce((a, c) => a + (shelfHas(c, kind, value) ? 1 : 0), 0);   // 行の少ない棚だけに使う（タグは下でまとめて数える）
   $('shelfTop').innerHTML = row('all', '', 'すべてのクリップ', clips.length, icon('list'));
   // インデックス（複数のときだけ）
   const ents = wsEntries().filter((e) => e.enabled !== false && e.label);
   $('shelf-src').classList.toggle('hidden', !isMulti());
   $('shelf-src').querySelector('ul').innerHTML = isMulti() ? ents.map((e) => row('src', e.label, e.label, count('src', e.label), srcChip(e.label).replace(/>[^<]*</, '><'))).join('') : '';
-  // 骨格（1 種類だけなら出さない）。区分（人型・準人型・非人型）ごとにまとめ、その下に骨格を並べる
+  // 骨格（1 種類だけなら出さない）。区分ごとにまとめ、その下に骨格を並べる。
+  // 人型と準人型は「人型（準人型を含む）」の下に入れ、まとめても分けても選べるようにする
   const G = skeletonGroups();
   $('shelf-skel').classList.toggle('hidden', G.length <= 1);
-  $('shelf-skel').querySelector('ul').innerHTML = BODY_TYPES.map((t) => {
-    const gs = G.filter((g) => bodyTypeOf(g.sig) === t);
-    if (!gs.length) return '';
-    return row('body', t, BODY_LABEL[t], gs.reduce((a, g) => a + g.clips.length, 0), `<span class="btype ${t}"></span>`) +
-      gs.map((g) => row('skel', g.sig, `${bodyType(g)}・骨 ${g.joints}`, g.clips.length,
-        `<span class="dot" style="background:${sigColor(g.sig)}"></span>`, bodyTip(g.sig, g.rep.name), 'sub')).join('');
-  }).join('');
+  $('shelf-skel').querySelector('ul').innerHTML = bodySections(G).map(({ key, gs, n, depth }) =>
+    row('body', key, BODY_GROUP_LABEL[key], n, `<span class="btype ${key}"></span>`, BODY_GROUP_LABEL[key], depth ? 'sub' : '') +
+    (key === 'humanlike' ? '' : gs.map((g) => row('skel', g.sig, `${bodyType(g)}・骨 ${g.joints}`, g.clips.length,
+      `<span class="dot" style="background:${sigColor(g.sig)}"></span>`, bodyTip(g.sig, g.rep.name), depth ? 'sub2' : 'sub')).join(''))).join('');
   // タグ（人のタグが先、自動のタグが後）
-  const user = new Map(), auto = new Map();
+  const user = new Map(), auto = new Map(), tagN = new Map();
   let none = 0, sug = 0;
   for (const c of clips) {
-    c.user_tags.forEach((t) => user.set(t, (user.get(t) || 0) + 1));
-    c.auto_tags.forEach((t) => { if (!c.user_tags.includes(t)) auto.set(t, (auto.get(t) || 0) + 1); });
+    c.user_tags.forEach((t) => { user.set(t, (user.get(t) || 0) + 1); tagN.set(t, (tagN.get(t) || 0) + 1); });
+    c.auto_tags.forEach((t) => { if (!c.user_tags.includes(t)) { auto.set(t, (auto.get(t) || 0) + 1); tagN.set(t, (tagN.get(t) || 0) + 1); } });
     if (!c.user_tags.length) none++;
     if (c.suggested > 0) sug++;
   }
   const tagRows = [...new Set([...user.keys(), ...auto.keys()])]
     .sort((a, b) => (user.has(b) - user.has(a)) || a.localeCompare(b))
-    .map((t) => row('tag', t, t, count('tag', t), `<span class="swatch" style="background:var(--${user.has(t) ? 'user' : 'auto'})"></span>`));
+    .map((t) => row('tag', t, t, tagN.get(t) || 0, `<span class="swatch" style="background:var(--${user.has(t) ? 'user' : 'auto'})"></span>`));
   $('shelf-tag').querySelector('ul').innerHTML = tagRows.join('') +
     (sug ? row('tag', '__sug', '提案あり', sug, '<span class="swatch" style="background:var(--sug)"></span>') : '') +
     (clips.length ? row('tag', '__none', '人のタグなし', none, '<span class="swatch"></span>') : '');
   $('shelf-tag').classList.toggle('hidden', !clips.length);
+  if (!$('skels').classList.contains('hidden')) renderSkels();
   document.querySelectorAll('#shelves [data-fold]').forEach((el) => el.classList.toggle('folded', !!LY.folded[el.id]));
 }
 // 棚を選ぶ: その中のクリップを結果に並べる（箱は区間ごと）
@@ -1238,6 +1297,7 @@ function refreshShelfResults() {
 }
 function setShelf(kind, value = '') {
   Object.assign(SHELF, { kind, value });
+  markSkels();
   return guard(showShelf);
 }
 // 棚・名前の絞り込みを外す（すべてのクリップ）
@@ -1245,8 +1305,7 @@ function clearShelf() { $('filterText').value = ''; return setShelf('all'); }
 $('shelves').addEventListener('click', (e) => {
   const li = e.target.closest('.shelf-list li[data-kind]'); if (!li) return;
   const { kind, value } = li.dataset, listing = S.query?.mode === 'shelf' || S.query?.mode === 'collection';
-  if (!$('skels').classList.contains('hidden')) showSkels(false);      // 骨格の一覧から棚を選ぶのと同じに、一覧を閉じる
-  // ライブラリで選んでいるものをもう一度押すと外す（結果がほかの検索に変わっていれば、その棚をもう一度並べる）
+  // 選んでいる棚をもう一度押すと外す（結果がほかの検索に変わっていれば、その棚をもう一度並べる）
   if (kind !== 'all' && SHELF.kind === kind && SHELF.value === value && listing) return setShelf('all');
   setShelf(kind, value);
 });
@@ -1364,6 +1423,7 @@ function renderQueryDesc() {
   // 条件の要約
   const chips = [];
   if (md === 'transition') { chips.push(transDir() === 'next' ? '後につなぐ' : '前につなぐ'); if ($('transAnywhere').checked) chips.push('途中にも入る'); }
+  if ($('optBody').value) chips.push($('optBody').selectedOptions[0].textContent);
   if (md !== 'filter' && md !== 'trajectory' && $('optSkeleton').value) chips.push($('optSkeleton').selectedOptions[0].textContent);
   if ((md === 'similar' || md === 'poses') && $('optSearchMirror').checked) chips.push('左右反転も');
   if (md !== 'filter' && hasFilter(getFilter())) chips.push(`絞り込み: ${filterDesc(getFilter())}`);
@@ -1409,7 +1469,7 @@ function addPin() {
 
 // 検索の指定 {route, body, q, label, doll?, dollPoses?} を今の画面の入力から作る
 function searchCommon() {
-  return { clip: S.origin?.clip, top: +$('optTop').value || 20, skeleton: $('optSkeleton').value, mirror: $('optSearchMirror').checked, weights: weights(), filter: getFilter(), sources: isMulti() && $('optSources').value ? [$('optSources').value] : [] };
+  return { clip: S.origin?.clip, top: +$('optTop').value || 20, skeleton: $('optSkeleton').value, body_type: $('optBody').value, mirror: $('optSearchMirror').checked, weights: weights(), filter: getFilter(), sources: isMulti() && $('optSources').value ? [$('optSources').value] : [] };
 }
 const clipLabel = (name) => { const c = S.clipsByName.get(name); return c ? shortName(c) : String(name).replace(/^外部:/, ''); };
 function buildSearchSpec() {
@@ -1427,7 +1487,7 @@ function buildSearchSpec() {
   }
   if (md === 'filter') {
     const f = getFilter(true);
-    return { route: 'search/filter', body: { filter: f, sources: common.sources }, q: { mode: 'filter', desc: filterDesc(f) }, label: `条件: ${filterDesc(f)}` };
+    return { route: 'search/filter', body: { filter: f, sources: common.sources, body_type: common.body_type }, q: { mode: 'filter', desc: filterDesc(f) }, label: `条件: ${filterDesc(f)}` };
   }
   if (md === 'trajectory') {
     const pts = trajQueryPoints();
@@ -1488,7 +1548,7 @@ async function execSearch(spec, { record = true } = {}) {
     const open = res.results.length > 0;
     await setResults(q, res.results, { view: !open });
     showTab('results');
-    if (open) await openResult(0);
+    if (open) { setPlaying(false); await openResult(0, { play: false }); }    // 検索したときは止めたまま見せる（再生は Space か結果を選び直す）
   } catch (e) {
     $('searchMsg').textContent = ''; toast(e.message, true, 6000);
   } finally { $('btnSearch').disabled = false; }
@@ -1616,6 +1676,7 @@ function renderResultQuery() {
   const [ic, lb, sub] = describeQuery(q), u = q.ui, b = q.body || {};
   const chips = [];
   if (q.mode === 'transition') { chips.push(q.direction === 'next' ? '後につなぐ' : '前につなぐ'); chips.push(q.anywhere ? '途中にも入る' : '端だけ'); }
+  if (b.body_type) chips.push(BODY_GROUP_LABEL[b.body_type] || b.body_type);
   if (b.skeleton) chips.push({ same: '同じ骨格', other: '違う骨格' }[b.skeleton] || b.skeleton);
   if ((q.mode === 'similar' || q.mode === 'poses') && b.mirror) chips.push('左右反転も');
   if (b.top) chips.push(`${b.top} 件まで`);
@@ -1699,7 +1760,7 @@ function renderReview() {
     const t = RV.list[+en.target.dataset.i];
     const tl = { el: en.target, cv: en.target.querySelector('canvas'), t0: t.start_sec, t1: Math.max(t.end_sec, t.start_sec + 1e-3), pv: null };
     RV.tiles[+en.target.dataset.i] = tl;
-    getPreview(t.clip).then((pv) => { tl.pv = pv; drawTile(tl); }).catch(() => {});
+    getPreview(t.clip).then((pv) => { tl.pv = pv; queueDraw(tl); }).catch(() => {});
   }), { root: $('review') });
   $('reviewGrid').querySelectorAll('.tile').forEach((el) => RV.obs.observe(el));
 }
@@ -2031,9 +2092,25 @@ function tileView(tl) {
   }
   return { proj, x0, x1, y0, y1 };
 }
-function drawTile(tl, t) {
+// 止まった絵をまとめて描く: 先にすべての大きさを読み、そのあとで描く
+// （1 枚ずつ読んで描くと、描くたびに配置の計算をやり直して、タイルが多いと重い）
+const DQ = { set: new Set(), raf: 0 };
+function queueDraw(tl) {
+  DQ.set.add(tl);
+  if (DQ.raf) return;
+  DQ.raf = requestAnimationFrame(() => {
+    DQ.raf = 0;
+    const L = [...DQ.set]; DQ.set.clear();
+    const sz = L.map((x) => [x.cv.clientWidth, x.cv.clientHeight]);
+    L.forEach((x, i) => { if (x !== tileState.hover) drawTile(x, undefined, sz[i]); });
+  });
+}
+function drawTile(tl, t, size) {
   const cv = tl.cv, ctx = cv.getContext('2d');
-  const W = cv.width = cv.clientWidth * devicePixelRatio, H = cv.height = cv.clientHeight * devicePixelRatio;
+  const [cw, ch] = size || [cv.clientWidth, cv.clientHeight];
+  const W = Math.round(cw * devicePixelRatio), H = Math.round(ch * devicePixelRatio);
+  if (cv.width !== W) cv.width = W;
+  if (cv.height !== H) cv.height = H;
   ctx.clearRect(0, 0, W, H);
   if (!tl.pv) return;
   const v = tl.view || (tl.view = tileView(tl)), pad = 0.12;
@@ -2064,24 +2141,43 @@ function drawTile(tl, t) {
   } else bones(tilePose(tl, t), 1, 2);
   ctx.globalAlpha = 1;
 }
+// 結果のタイルは、先頭から少しずつ足す（千件を一度に作ると、出すたび・棚を変えるたびに重い）。末尾の印が見えたら次を足す
+const TILE_CHUNK = 48;
 function renderTiles() {
   const on = $('optTiles').checked && S.results.length > 0 && !!S.query;
   $('tiles').classList.toggle('hidden', !on);
-  tileState.obs?.disconnect(); tileState.list = []; tileState.hover = null;
+  tileState.obs?.disconnect(); tileState.list = []; tileState.hover = null; tileState.n = 0;
   if (!on) return;
-  const q = S.query, mir = $('optMirror').checked;
-  $('tiles').innerHTML = S.results.map((r, i) => `<div class="tile ${i === S.selResult ? 'sel' : ''}" data-i="${i}" title="${esc(r.clip)} ${fmtF(r.start)}–${fmtF(r.end)}">
-    <canvas></canvas><div class="cap"><div class="top"><span class="rank">${i + 1}</span>${srcChip(r.source)}<span class="name">${q.mode === 'dupes' ? `${esc(shortName(r.q))} ↔ ` : ''}${esc(shortName(r))}</span><span class="rowacts">${resultActs()}</span></div>
-    <div class="sub"><span>${(r.end_sec - r.start_sec).toFixed(2)}s</span>${r.score != null ? `<span title="${SCORE_TIP}">${r.score.toFixed(3)}</span>` : ''}${r.mirrored ? '<span>反転</span>' : ''}${q.mode !== 'trajectory' && q.mode !== 'filter' && !r.same_skeleton ? '<span>別骨格</span>' : ''}</div></div></div>`).join('');
+  const mir = $('optMirror').checked;
+  $('tiles').innerHTML = '<div class="tilemore"></div>';
+  // 速くスクロールして通り過ぎただけのタイルは読み込まない（見えたまま少し経ってから取る）
+  const wait = new Map();
   tileState.obs = new IntersectionObserver((ents) => ents.forEach((en) => {
-    if (!en.isIntersecting) return;
-    tileState.obs.unobserve(en.target);
-    const i = +en.target.dataset.i, r = S.results[i];
+    if (en.target.classList.contains('tilemore')) { if (en.isIntersecting) addTiles(TILE_CHUNK); return; }
+    if (!en.isIntersecting) { clearTimeout(wait.get(en.target)); wait.delete(en.target); return; }
+    if (!wait.has(en.target)) wait.set(en.target, setTimeout(() => { wait.delete(en.target); loadTile(en.target); }, 120));
+  }), { root: $('tab-results'), rootMargin: '300px 0px' });
+  const loadTile = (el) => {
+    if (!el.isConnected || $('tiles').classList.contains('hidden')) return;     // 作り直した・隠したあとに残った待ち
+    tileState.obs.unobserve(el);
+    const i = +el.dataset.i, r = S.results[i], en = { target: el };
     const tl = { el: en.target, cv: en.target.querySelector('canvas'), r, t0: r.start_sec, t1: Math.max(r.end_sec, r.start_sec + 1e-3), flip: r.mirrored && mir, pv: null };
     tileState.list[i] = tl;
-    getPreview(r.clip).then((pv) => { tl.pv = pv; drawTile(tl); }).catch(() => { tl.el.querySelector('.cap .sub').insertAdjacentHTML('beforeend', '<span>プレビューなし</span>'); });
-  }), { root: $('tab-results') });
-  $('tiles').querySelectorAll('.tile').forEach((el) => tileState.obs.observe(el));
+    getPreview(r.clip).then((pv) => { tl.pv = pv; queueDraw(tl); }).catch(() => { tl.el.querySelector('.cap .sub').insertAdjacentHTML('beforeend', '<span>プレビューなし</span>'); });
+  };
+  addTiles(Math.max(TILE_CHUNK, S.selResult + 1));
+}
+function addTiles(k) {
+  const q = S.query, from = tileState.n, to = Math.min(S.results.length, from + k), more = $('tiles').querySelector('.tilemore');
+  if (from >= to) { more?.remove(); return; }
+  more.insertAdjacentHTML('beforebegin', S.results.slice(from, to).map((r, j) => { const i = from + j; return `<div class="tile ${i === S.selResult ? 'sel' : ''}" data-i="${i}" title="${esc(r.clip)} ${fmtF(r.start)}–${fmtF(r.end)}">
+    <canvas></canvas><div class="cap"><div class="top"><span class="rank">${i + 1}</span>${srcChip(r.source)}<span class="name">${q.mode === 'dupes' ? `${esc(shortName(r.q))} ↔ ` : ''}${esc(shortName(r))}</span><span class="rowacts">${resultActs()}</span></div>
+    <div class="sub"><span>${(r.end_sec - r.start_sec).toFixed(2)}s</span>${r.score != null ? `<span title="${SCORE_TIP}">${r.score.toFixed(3)}</span>` : ''}${r.mirrored ? '<span>反転</span>' : ''}${q.mode !== 'trajectory' && q.mode !== 'filter' && !r.same_skeleton ? '<span>別骨格</span>' : ''}</div></div></div>`; }).join(''));
+  tileState.n = to;
+  $('tiles').querySelectorAll('.tile:not([data-seen])').forEach((el) => { el.dataset.seen = ''; tileState.obs.observe(el); });
+  // 印は末尾に残し、見えたままなら次を足すよう観察し直す
+  tileState.obs.unobserve(more);
+  if (to < S.results.length) tileState.obs.observe(more); else more.remove();
 }
 $('tiles').addEventListener('mouseover', (e) => {
   const el = e.target.closest('.tile'); const tl = el && tileState.list[+el.dataset.i];
@@ -2106,6 +2202,7 @@ $('tiles').addEventListener('click', (e) => {
 $('optTiles').addEventListener('change', () => setTiles($('optTiles').checked));
 // 開いている結果のタイルに印を付ける（並べ直さない）
 function markTiles() {
+  if (!$('tiles').classList.contains('hidden') && S.selResult >= tileState.n) addTiles(S.selResult + 1 - tileState.n);
   $('tiles').querySelectorAll('.tile').forEach((el) => el.classList.toggle('sel', +el.dataset.i === S.selResult));
 }
 
@@ -2165,6 +2262,21 @@ $('colList').addEventListener('mouseleave', hideRowHover);
 // 骨格の区分（人型・準人型・非人型）。判定はサーバー（body_type.py）、手で直した区分は body_types.json に残る
 const BODY_TYPES = ['human', 'semi', 'other'];
 const BODY_LABEL = { human: '人型', semi: '準人型', other: '非人型' };
+// 棚・検索で選ぶまとまり。区分は分けたまま、人型には準人型を含めても選べる（body_type.GROUPS と同じ）
+const BODY_GROUPS = { humanlike: ['human', 'semi'], human: ['human'], semi: ['semi'], other: ['other'] };
+const BODY_GROUP_LABEL = { humanlike: '人型（準人型を含む）', ...BODY_LABEL };
+const inBodyGroup = (type, group) => (BODY_GROUPS[group] || []).includes(type);
+// 骨格を区分の見出しごとに: 人型（準人型を含む）→ 人型 → 準人型 → 非人型（depth 1 は人型（準人型を含む）の下）
+function bodySections(G) {
+  const by = (t) => G.filter((g) => bodyTypeOf(g.sig) === t), n = (gs) => gs.reduce((a, g) => a + g.clips.length, 0);
+  const h = by('human'), sm = by('semi'), o = by('other'), out = [];
+  if (h.length && sm.length) out.push({ key: 'humanlike', gs: [...h, ...sm], n: n(h) + n(sm), depth: 0 });
+  const d = h.length && sm.length ? 1 : 0;
+  if (h.length) out.push({ key: 'human', gs: h, n: n(h), depth: d });
+  if (sm.length) out.push({ key: 'semi', gs: sm, n: n(sm), depth: d });
+  if (o.length) out.push({ key: 'other', gs: o, n: n(o), depth: 0 });
+  return out;
+}
 const bodyTypeOf = (sig) => S.state?.body_types?.[sig]?.type || 'semi';
 function bodyTip(sig, example) {
   const b = S.state?.body_types?.[sig];
@@ -2180,9 +2292,13 @@ async function setBodyType(sig, type) {
 }
 const bodyType = (g) => (g.legs === 0 ? '脚なし' : g.legs === 2 ? '二足' : g.legs === 4 ? '四足' : `脚 ${g.legs} 本`);
 const fmtDur = (s) => (s >= 90 ? `${(s / 60).toFixed(s >= 600 ? 0 : 1)} 分` : `${s.toFixed(0)} 秒`);
+// 同じクリップの一覧からは作り直さない（棚・ラベル・一覧から何度も呼ぶので、数万本だと重い）
+const SKG = { clips: null, list: [] };
 function skeletonGroups() {
+  const clips = S.state?.clips || [];
+  if (SKG.clips === clips) return SKG.list;
   const g = new Map();
-  for (const c of S.state?.clips || []) {
+  for (const c of clips) {
     if (c.external) continue;
     let x = g.get(c.signature);
     if (!x) g.set(c.signature, (x = { sig: c.signature, clips: [], dur: 0, joints: c.joints, eff: c.effectors, legs: c.n_lower, sources: new Map() }));
@@ -2192,52 +2308,79 @@ function skeletonGroups() {
   for (const x of g.values()) {     // 代表のクリップ: 待機らしい名前があればそれ、無ければ最初のもの
     x.rep = x.clips.find((c) => /idle|wait|stand|待機|立ち/i.test(c.name)) || x.clips[0];
   }
-  return [...g.values()].sort((a, b) => b.clips.length - a.clips.length);
+  SKG.clips = clips; SKG.list = [...g.values()].sort((a, b) => b.clips.length - a.clips.length);
+  return SKG.list;
 }
-const skelState = { list: [], hover: null };
-// 骨格の種類の一覧は、左のパネルに棚の代わりに出す
+const skelState = { list: [], hover: null, key: null, obs: null };
+// 骨格の種類の一覧は、左のパネルに棚の代わりに出す。選んでも閉じない（続けてほかの種類を選べる）
 function showSkels(on) {
   if (on && LY.left.collapsed) setPanel('left', false);
   $('skels').classList.toggle('hidden', !on);
   $('btnSkels').classList.toggle('active', on);
-  skelState.list = []; skelState.hover = null;
+  if (skelState.hover) { drawTile(skelState.hover); skelState.hover = null; tileState.hover = null; }
   if (!on) return;
-  const G = skeletonGroups(), cur = SHELF.kind === 'skel' ? SHELF.value : '';
-  $('skels').innerHTML = `<div class="skhead"><span>骨格の種類</span><span class="spacer"></span><button class="icon-btn xs" data-close title="閉じる（Esc）">${icon('x')}</button></div>` + G.map((g, i) => `<div class="tile ${g.sig === cur ? 'sel' : ''}" data-i="${i}" title="${esc(bodyTip(g.sig, g.rep.name))}">
+  renderSkels();
+  skelState.list.forEach((tl) => tl.pv && queueDraw(tl));      // 隠しているあいだに幅が変わっていてもよいように描き直す
+}
+// クリップ・区分が変わったときだけ作り直す。同じなら選択の印だけ直す（絵は描いたものを残す）
+function renderSkels() {
+  const key = [S.state?.clips, S.state?.body_types];
+  if (skelState.key && skelState.key[0] === key[0] && skelState.key[1] === key[1]) return markSkels();
+  skelState.key = key; skelState.list = []; skelState.hover = null;
+  skelState.obs?.disconnect();
+  const G = skeletonGroups(), secs = bodySections(G);
+  let i = 0;
+  const tile = (g) => { const k = i++; skelState.list[k] = { g }; return `<div class="tile" data-i="${k}" title="${esc(bodyTip(g.sig, g.rep.name))}">
     <canvas></canvas><div class="cap"><div class="top"><span class="dot" style="background:${sigColor(g.sig)}"></span><span class="name">${bodyType(g)}・骨 ${g.joints}</span></div>
     <div class="sub"><span>${BODY_LABEL[bodyTypeOf(g.sig)]}</span><span>${g.clips.length} 本</span><span>${fmtDur(g.dur)}</span><span title="末端（手先・足先・頭・尾の先など）の数">末端 ${g.eff}</span></div>
-    ${g.sources.size ? `<div class="chips">${[...g.sources.entries()].map(([s, n]) => srcChip(s).replace('</span>', ` ${n}</span>`)).join('')}</div>` : ''}</div></div>`).join('') ||
-    '<div class="muted center">クリップがありません</div>';
-  G.forEach((g, i) => {
-    const el = $('skels').querySelector(`.tile[data-i="${i}"]`);
-    const tl = { el, cv: el.querySelector('canvas'), g, t0: 0, t1: Math.min(g.rep.duration, 3), single: true, pv: null };
-    skelState.list[i] = tl;
-    getPreview(g.rep.name).then((pv) => { tl.pv = pv; drawTile(tl); }).catch(() => {});
-  });
+    ${g.sources.size ? `<div class="chips">${[...g.sources.entries()].map(([s, n]) => srcChip(s).replace('</span>', ` ${n}</span>`)).join('')}</div>` : ''}</div></div>`; };
+  // 区分が 1 つだけなら見出しは出さない
+  const body = secs.length <= 1 ? G.map(tile).join('') : secs.map(({ key: k, gs, n }) =>
+    `<div class="skgrp" data-body="${k}" title="${BODY_GROUP_LABEL[k]}のクリップを結果に並べる（もう一度押すと外す）"><span class="btype ${k}"></span><span>${BODY_GROUP_LABEL[k]}</span><span class="n" title="骨格 ${gs.length} 種">${n} 本</span></div>` +
+    (k === 'humanlike' ? '' : gs.map(tile).join(''))).join('');
+  $('skels').innerHTML = `<div class="skhead"><span>骨格の種類</span><span class="spacer"></span><button class="icon-btn xs" data-close title="閉じる（Esc）">${icon('x')}</button></div>` +
+    (body || '<div class="muted center">クリップがありません</div>');
+  // 見えているタイルだけプレビューを取って描く（種類が多くても一度に読み込まない）
+  skelState.obs = new IntersectionObserver((ents) => ents.forEach((en) => {
+    if (!en.isIntersecting) return;
+    skelState.obs.unobserve(en.target);
+    const tl = skelState.list[+en.target.dataset.i];
+    Object.assign(tl, { el: en.target, cv: en.target.querySelector('canvas'), t0: 0, t1: Math.min(tl.g.rep.duration, 3), single: true, pv: null });
+    getPreview(tl.g.rep.name).then((pv) => { tl.pv = pv; queueDraw(tl); }).catch(() => {});
+  }), { root: $('skels'), rootMargin: '200px 0px' });
+  $('skels').querySelectorAll('.tile').forEach((el) => skelState.obs.observe(el));
+  markSkels();
+}
+// 選んでいる棚（骨格・区分）に印を付ける
+function markSkels() {
+  if ($('skels').classList.contains('hidden')) return;
+  $('skels').querySelectorAll('.tile').forEach((el) => el.classList.toggle('sel', SHELF.kind === 'skel' && skelState.list[+el.dataset.i]?.g.sig === SHELF.value));
+  $('skels').querySelectorAll('.skgrp').forEach((el) => el.classList.toggle('sel', SHELF.kind === 'body' && el.dataset.body === SHELF.value));
 }
 $('btnSkels').onclick = () => showSkels($('skels').classList.contains('hidden'));
 $('skels').addEventListener('mouseover', (e) => {
   const el = e.target.closest('.tile'); const tl = el && skelState.list[+el.dataset.i];
-  if (tl === skelState.hover) return;
+  const cur = tl && tl.cv ? tl : null;
+  if (cur === skelState.hover) return;
   if (skelState.hover) drawTile(skelState.hover);
-  skelState.hover = tl || null; tileState.hover = tl || null;
-  if (tl) { tl.start = performance.now(); requestAnimationFrame(animTile); }
+  skelState.hover = cur; tileState.hover = cur;
+  if (cur) { cur.start = performance.now(); requestAnimationFrame(animTile); }
 });
 $('skels').addEventListener('mouseleave', () => { if (skelState.hover) drawTile(skelState.hover); skelState.hover = null; tileState.hover = null; });
 $('skels').addEventListener('click', (e) => {
   if (e.target.closest('[data-close]')) return showSkels(false);
+  const gh = e.target.closest('.skgrp');
+  if (gh) return SHELF.kind === 'body' && SHELF.value === gh.dataset.body ? setShelf('all') : setShelf('body', gh.dataset.body);
   const el = e.target.closest('.tile'); if (!el) return;
   const g = skelState.list[+el.dataset.i].g;
-  showSkels(false);
   if (SHELF.kind === 'skel' && SHELF.value === g.sig) setShelf('all'); else setShelf('skel', g.sig);
 });
-window.addEventListener('resize', () => tileState.list.forEach((tl) => tl && drawTile(tl)));
+window.addEventListener('resize', () => [...tileState.list, ...($('skels').classList.contains('hidden') ? [] : skelState.list)].forEach((tl) => tl?.pv && queueDraw(tl)));
 
 // ---------------------------------------------------------------------------
 //  分布マップ: すべてのクリップを動きの特徴（要約のベクトル）で平面に並べる。軸はサーバーが保存する
 // ---------------------------------------------------------------------------
 const MP = { open: false, data: null, pts: [], view: null, sel: new Set(), hover: -1, drag: null, tl: null, colors: null, group: null, groupSeq: 0, iso: null, axis: -1 };
-const cssVar = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 function mapPalette() {
   return { cat: [1, 2, 3, 4, 5, 6, 7, 8].map((k) => cssVar(`--map-${k}`)), other: cssVar('--map-other'), dim: cssVar('--map-dim'),
     lo: cssVar('--map-seq-lo'), hi: cssVar('--map-seq-hi'), accent: cssVar('--accent'), text: cssVar('--text'), r: cssVar('--r') };
@@ -3029,10 +3172,11 @@ function updateModeUI() {
   show('velWRow', src === 'clip');
   show('dollBox', needsDoll());
   show('trajBox', md === 'trajectory');
-  show('optsBox', md !== 'filter');
+  show('optsBox', true);
+  $('optsBox').classList.toggle('only-body', md === 'filter');      // 条件の一覧では区分（と対象）だけ
   show('weightsBox', md !== 'trajectory' && md !== 'transition');
   $('optSearchMirror').closest('.switch').classList.toggle('hidden', md === 'transition');
-  $('optSkeleton').closest('.field').classList.toggle('hidden', md === 'trajectory');
+  $('skelRow').classList.toggle('hidden', md === 'trajectory' || md === 'filter');
   $('btnSearch').querySelector('span').textContent = md === 'filter' ? '一覧' : '検索';
   trajGroup.visible = md === 'trajectory' && S.view === 'doll';
   if (md !== 'trajectory' && S.drawMode) setDrawMode(false);
