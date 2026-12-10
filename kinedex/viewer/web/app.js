@@ -2002,15 +2002,21 @@ function renderTiles() {
   if (!on) return;
   const mir = $('optMirror').checked;
   $('tiles').innerHTML = '<div class="tilemore"></div>';
+  // 速くスクロールして通り過ぎただけのタイルは読み込まない（見えたまま少し経ってから取る）
+  const wait = new Map();
   tileState.obs = new IntersectionObserver((ents) => ents.forEach((en) => {
-    if (!en.isIntersecting) return;
-    if (en.target.classList.contains('tilemore')) return addTiles(TILE_CHUNK);
-    tileState.obs.unobserve(en.target);
-    const i = +en.target.dataset.i, r = S.results[i];
+    if (en.target.classList.contains('tilemore')) { if (en.isIntersecting) addTiles(TILE_CHUNK); return; }
+    if (!en.isIntersecting) { clearTimeout(wait.get(en.target)); wait.delete(en.target); return; }
+    if (!wait.has(en.target)) wait.set(en.target, setTimeout(() => { wait.delete(en.target); loadTile(en.target); }, 120));
+  }), { root: $('tab-results'), rootMargin: '300px 0px' });
+  const loadTile = (el) => {
+    if (!el.isConnected || $('tiles').classList.contains('hidden')) return;     // 作り直した・隠したあとに残った待ち
+    tileState.obs.unobserve(el);
+    const i = +el.dataset.i, r = S.results[i], en = { target: el };
     const tl = { el: en.target, cv: en.target.querySelector('canvas'), r, t0: r.start_sec, t1: Math.max(r.end_sec, r.start_sec + 1e-3), flip: r.mirrored && mir, pv: null };
     tileState.list[i] = tl;
     getPreview(r.clip).then((pv) => { tl.pv = pv; queueDraw(tl); }).catch(() => { tl.el.querySelector('.cap .sub').insertAdjacentHTML('beforeend', '<span>プレビューなし</span>'); });
-  }), { root: $('tab-results'), rootMargin: '300px 0px' });
+  };
   addTiles(Math.max(TILE_CHUNK, S.selResult + 1));
 }
 function addTiles(k) {
