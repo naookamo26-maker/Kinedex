@@ -1175,9 +1175,9 @@ function shelfClips() {
 function renderClipList() {
   if (!S.state) return;
   const clips = S.state.clips;
-  S.visibleClips = SHELF.kind === 'col' ? clips : shelfClips();
+  S.visibleClips = shelfClips();
   const nameOn = !!$('filterText').value.trim();
-  $('clipCount').textContent = SHELF.kind === 'col' ? `全 ${clips.length} 本` : `${shelfLabel()} ・ ${S.visibleClips.length}${nameOn || SHELF.kind !== 'all' ? ` / ${clips.length}` : ''} 本`;
+  $('clipCount').textContent = `${shelfLabel()} ・ ${S.visibleClips.length}${nameOn || SHELF.kind !== 'all' ? ` / ${clips.length}` : ''} 本`;
   const row = (kind, value, label, n, extra = '', tip = label, cls = '') => `<li data-kind="${kind}" data-value="${esc(value)}" class="${cls} ${SHELF.kind === kind && SHELF.value === value ? 'sel' : ''}" title="${esc(tip)}">
     ${extra}<span class="nm">${esc(label)}</span><span class="n">${n}</span></li>`;
   const count = (kind, value) => clips.reduce((a, c) => a + (shelfHas(c, kind, value) ? 1 : 0), 0);
@@ -1212,22 +1212,12 @@ function renderClipList() {
     (sug ? row('tag', '__sug', '提案あり', sug, '<span class="swatch" style="background:var(--sug)"></span>') : '') +
     (clips.length ? row('tag', '__none', '人のタグなし', none, '<span class="swatch"></span>') : '');
   $('shelf-tag').classList.toggle('hidden', !clips.length);
-  renderShelfCols();
   document.querySelectorAll('#shelves [data-fold]').forEach((el) => el.classList.toggle('folded', !!LY.folded[el.id]));
-}
-function renderShelfCols() {
-  $('shelf-col').querySelector('ul').innerHTML = CL.list.map((c) => `<li data-kind="col" data-value="${esc(c.name)}" class="${SHELF.kind === 'col' && SHELF.value === c.name ? 'sel' : ''}" title="${esc(c.name)}">
-    ${icon('star')}<span class="nm">${esc(c.name)}</span><span class="n">${c.items.length}</span></li>`).join('') ||
-    '<li class="empty">結果の ☆ か B キーで加えます</li>';
 }
 // 棚を選ぶ: その中のクリップを結果に並べる（箱は区間ごと）
 const SHELF_SHOW = 1000;                 // 結果に並べる数の上限（多いときは名前で絞る）
 // 棚の中のクリップを結果の形で（箱は区間ごと）
 function shelfResults() {
-  if (SHELF.kind === 'col') {
-    const c = CL.list.find((x) => x.name === SHELF.value); if (!c) return null;
-    return { q: { mode: 'collection', desc: c.name }, results: c.items.map((x) => ({ ...x })) };
-  }
   const list = shelfClips(), name = $('filterText').value.trim();
   return { q: { mode: 'shelf', kind: SHELF.kind, desc: shelfLabel() + (name ? ` ・ 「${name}」` : ''), total: list.length, icon: SHELF_ICON[SHELF.kind] },
     results: list.slice(0, SHELF_SHOW).map((c) => ({ clip: c.name, source: c.source, local: c.local, file: c.file, start: c.start ?? 0, end: c.end ?? 0, start_sec: 0, end_sec: c.duration, score: null, same_skeleton: true, tags: c.user_tags })) };
@@ -1235,7 +1225,6 @@ function shelfResults() {
 async function showShelf() {
   if (!S.state) return;
   const r = shelfResults(); if (!r) return;
-  if (SHELF.kind === 'col') { CL.sel = SHELF.value; renderCollections(); }
   await setResults(r.q, r.results);
   showTab('results');
 }
@@ -1264,7 +1253,7 @@ $('shelves').addEventListener('click', (e) => {
 let nameTimer = 0;
 $('filterText').addEventListener('input', () => {
   clearTimeout(nameTimer);
-  nameTimer = setTimeout(() => { if (SHELF.kind === 'col') Object.assign(SHELF, { kind: 'all', value: '' }); guard(showShelf); }, 200);
+  nameTimer = setTimeout(() => guard(showShelf), 200);
 });
 $('filterText').addEventListener('keydown', (e) => { if (e.key === 'Escape' && $('filterText').value) { $('filterText').value = ''; guard(showShelf); } });
 
@@ -1516,7 +1505,7 @@ function searchFromResult(i) {
 const NAV_MAX = 100;
 function navPush(q, results) {
   const nv = S.nav, cur = nv.list[nv.pos];
-  const shelf = q.mode === 'shelf' || q.mode === 'collection' ? { kind: SHELF.kind, value: SHELF.value, name: $('filterText').value } : null;
+  const shelf = q.mode === 'shelf' ? { kind: SHELF.kind, value: SHELF.value, name: $('filterText').value } : null;
   const e = { q, results, sel: -1, shelf, at: Date.now() };
   // 何も選ばずに続けた、同じ棚での名前の打ち直し・分布マップの選び直しは 1 つにまとめる
   const plainMap = (x) => x.mode === 'map' && !x.group && !x.outliers;
@@ -1540,8 +1529,8 @@ async function navGo(i) {
   if (e.shelf) {
     $('filterText').value = e.shelf.name || '';
     Object.assign(SHELF, { kind: e.shelf.kind, value: e.shelf.value });
-    if (SHELF.kind === 'col') { CL.sel = SHELF.value; renderCollections(); }
   }
+  if (e.q.mode === 'collection' && CL.list.some((c) => c.name === e.q.desc)) { CL.sel = e.q.desc; renderCollections(); }
   await setResults(e.q, e.results, { nav: false, view: e.sel < 0 });
   showTab('results');
   if (e.sel >= 0) await openResult(e.sel, { nav: false });
@@ -1767,7 +1756,6 @@ function renderCollections() {
     `<li class="muted small">結果の ${icon('star')} か［今の範囲を足す］で加えます</li>`;
   $('colCount').textContent = items.length || '';
   $('btnColDel').disabled = $('btnColRename').disabled = CL.sel === 'お気に入り';
-  renderShelfCols();
 }
 async function addToCollection(clip, start, end) {
   await loadCollections(await api('collections/add', { name: CL.sel, clip, start, end }));
