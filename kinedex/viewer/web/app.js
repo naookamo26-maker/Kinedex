@@ -1229,7 +1229,7 @@ function shelfResults() {
     return { q: { mode: 'collection', desc: c.name }, results: c.items.map((x) => ({ ...x })) };
   }
   const list = shelfClips(), name = $('filterText').value.trim();
-  return { q: { mode: 'shelf', desc: shelfLabel() + (name ? ` ・ 「${name}」` : ''), total: list.length, icon: SHELF_ICON[SHELF.kind] },
+  return { q: { mode: 'shelf', kind: SHELF.kind, desc: shelfLabel() + (name ? ` ・ 「${name}」` : ''), total: list.length, icon: SHELF_ICON[SHELF.kind] },
     results: list.slice(0, SHELF_SHOW).map((c) => ({ clip: c.name, source: c.source, local: c.local, file: c.file, start: c.start ?? 0, end: c.end ?? 0, start_sec: 0, end_sec: c.duration, score: null, same_skeleton: true, tags: c.user_tags })) };
 }
 async function showShelf() {
@@ -1334,7 +1334,7 @@ function originFromResult(i) {
   toast(`起点: ${clipLabel(r.clip)}${S.origin.range ? ` ${fmtF(r.start)}–${fmtF(r.end)}` : ''}`, false, 1800);
 }
 const MODE_INFO = { similar: ['range', '似た動き'], poses: ['poses', 'ポーズ'], trajectory: ['curve', '軌跡'], transition: ['link', '接続'], filter: ['filter', '条件'],
-  dupes: ['copy', '重複'], shelf: ['list', '棚'], collection: ['star', 'お気に入り'], map: ['scatter', '分布マップ'] };
+  dupes: ['copy', '重複'], shelf: ['list', '一覧'], collection: ['star', 'お気に入り'], map: ['scatter', '分布マップ'] };
 const hasFilter = (f) => !!(f && (f.tags?.length || Object.keys(f.conds || {}).length));
 // 検索バー: 起点（またはそのモードの入力）・条件の要約・入力のあるタブの印。結果の見出しの「条件が変わった」も合わせて直す
 function renderQueryDesc() {
@@ -1590,6 +1590,10 @@ function describeQuery(q = {}) {
   else if (q.mode === 'poses') sub = `${cl(q.clip)} ポーズ ${q.pins.map(fmtF).join(' · ')}`;
   else if (q.mode === 'similar') sub = `${cl(q.clip)} ${fmtF(q.start)}–${fmtF(q.end)}`;
   else if (q.mode === 'dupes') sub = 'ほぼ同じ動きの組';
+  else if (q.mode === 'shelf') {      // 左のパネルで選んだもの（タグ walk → 「タグ」walk）
+    const lbk = { src: 'インデックス', skel: '骨格', body: '骨格', tag: 'タグ' }[q.kind];
+    return [q.icon || ic, lbk || lb, esc((q.desc || '').replace(/^(タグ|インデックス) /, ''))];
+  }
   else sub = esc(q.desc || '');
   return [q.icon || ic, lb, sub];
 }
