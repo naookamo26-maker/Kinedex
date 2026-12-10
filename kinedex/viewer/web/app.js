@@ -386,6 +386,14 @@ function frameActors(immediate = true) {
   updateCamera();
 }
 
+// クリップ・結果を開いたときのカメラ。最初の 1 回だけ全体が入るように合わせ、あとは今のカメラを保つ
+// （固定カメラなら向き・距離・注視点をそのまま。体に追従しているなら注視点だけ合わせる）。F でいつでも合わせ直せる
+let camFramed = false;
+function frameOnOpen() {
+  if (!camFramed) { frameActors(true); camFramed = true; return; }
+  if ($('optFollow').checked) frameActors(false);
+}
+
 function followCamera() {
   if (!$('optFollow').checked || S.view === 'doll') return;
   const list = liveActors();
@@ -678,7 +686,7 @@ async function openClip(name, opts = {}) {
   $('btnEndCompare').classList.add('hidden');
   $('vpTitle').innerHTML = S.originLive ? `<span class="q">${esc(name)}</span>` : esc(name);
   $('vpTitle').title = '';
-  layoutActors(); frameActors(true);
+  layoutActors(); frameOnOpen();
   onRangeChanged(true);
   renderClipList(); renderPins(); renderResults();
   await loadTags();
@@ -706,7 +714,7 @@ function clearViewport() {
   $('vpEmpty').classList.remove('hidden'); $('vpTitle').textContent = ''; $('vpTitle').title = '';
   $('btnEndCompare').classList.add('hidden');
   $('frameInfo').textContent = ''; $('frameInput').value = '';
-  cam.target.set(0, 0.8, 0); Object.assign(cam, { dist: 5, yaw: 0.6, pitch: 0.25 }); updateCamera();
+  cam.target.set(0, 0.8, 0); Object.assign(cam, { dist: 5, yaw: 0.6, pitch: 0.25 }); updateCamera(); camFramed = false;
   onRangeChanged(true);
   S.tags = { user: [], auto: [], suggested: [] };
   renderTags(); renderInfo(); renderPins(); renderClipList();
@@ -767,7 +775,7 @@ async function openResult(i) {
   const qdesc = traj ? `描いた軌跡（${esc(q.partLabel)}）` : q.motion ? `人形のポーズ ${q.pins.length} 個` : `${esc(q.clip)} ${fmtF(q.start)}〜${fmtF(q.end)}`;
   $('vpTitle').innerHTML = `<span class="q">クエリ: ${qdesc}</span><br>` +
     `<span class="r">結果 ${i + 1}: ${esc(r.clip)} ${fmtF(r.start)}〜${fmtF(r.end)}${r.effector ? '・' + esc(r.effector) : ''}${r.mirrored ? '（左右反転）' : ''}</span>`;
-  layoutActors(); frameActors(true);
+  layoutActors(); frameOnOpen();
   onRangeChanged(true);
   renderClipList(); renderResults(); renderPins();
   setPlaying(true);
@@ -813,7 +821,7 @@ async function openTransition(i) {
     $('vpTitle').innerHTML = head;
   }
   S.originLive = false;
-  layoutActors(); frameActors(true);
+  layoutActors(); frameOnOpen();
   onRangeChanged(true);
   renderClipList(); renderResults(); renderPins();
   setPlaying(true);
@@ -904,7 +912,7 @@ async function openChain(atLast = false) {
   S.t = atLast && j.seams.length ? Math.max(0, j.seams[j.seams.length - 1] - Math.round(2 * S.cur.fps)) : 0;
   $('vpTitle').innerHTML = `つなぎの列（${segs.length} 本・${(j.T / S.cur.fps).toFixed(1)} 秒）: ` +
     segs.map((s, k) => `<span class="${(segs.length - 1 - k) % 2 ? 'q' : 'r'}">${esc(clipLabel(s.clip))}</span>`).join(' → ');
-  layoutActors(); frameActors(true);
+  layoutActors(); frameOnOpen();
   onRangeChanged(true);
   renderClipList(); renderResults(); renderPins();
   setPlaying(true);
@@ -1121,10 +1129,12 @@ function renderIndexChip() {
   if (bad.length) chip.title += '\n⚠ 作り直しが必要なインデックスがあります';
   chip.classList.toggle('warn', bad.length > 0);
   // 対象・絞り込みのインデックス（複数のときだけ出す）
+  // 絞っているインデックスが無くなった（外した・別のワークスペースを開いた）ら、絞り込みをやめる
+  if (SCOPE.src && !(ws.multi && on.some((e) => e.label === SCOPE.src))) SCOPE.src = '';
   for (const [id, first] of [['optSources', 'すべてのインデックス']]) {
-    const sel = $(id), v = sel.value;
+    const sel = $(id);
     sel.innerHTML = `<option value="">${first}</option>` + on.map((e) => `<option>${esc(e.label)}</option>`).join('');
-    sel.value = on.some((e) => e.label === v) ? v : '';
+    sel.value = SCOPE.src;
   }
   $('srcRow').classList.toggle('hidden', !ws.multi);
   if (!$('wsDlg').classList.contains('hidden')) renderWsDlg();
@@ -1145,6 +1155,20 @@ async function refreshState() {
   if (MP.open) await loadMap();
 }
 const SHELF = { kind: 'all', value: '' };          // 選んでいる棚
+// 絞っているインデックス（ワークスペースで複数のとき）。棚の数・骨格・タグ・結果・分布マップ・検索の対象をその中だけにする
+const SCOPE = { src: '' };
+const inScope = (c) => !SCOPE.src || c.source === SCOPE.src;
+const scopeClips = () => (S.state?.clips || []).filter(inScope);
+// インデックスで絞る（もう一度同じものを選ぶか '' で外す）。今の棚がその中で空になるなら、すべてのクリップに戻す
+function setScope(src) {
+  SCOPE.src = src && isMulti() ? src : '';
+  $('optSources').value = SCOPE.src;
+  renderQueryDesc();
+  if (SHELF.kind !== 'all' && SHELF.kind !== 'col' && !scopeClips().some((c) => shelfHas(c))) Object.assign(SHELF, { kind: 'all', value: '' });
+  if (!$('skels').classList.contains('hidden')) showSkels(true);
+  if (MP.open) drawMap();
+  return guard(showShelf);
+}
 function shelfHas(c, kind = SHELF.kind, value = SHELF.value) {
   if (kind === 'src') return c.source === value;
   if (kind === 'skel') return c.signature === value;
@@ -1153,6 +1177,10 @@ function shelfHas(c, kind = SHELF.kind, value = SHELF.value) {
   return true;
 }
 function shelfLabel(kind = SHELF.kind, value = SHELF.value) {
+  if (SCOPE.src && kind !== 'col' && kind !== 'src') return `${SCOPE.src}・${shelfLabel1(kind, value)}`;
+  return shelfLabel1(kind, value);
+}
+function shelfLabel1(kind, value) {
   if (kind === 'src') return `インデックス ${value}`;
   if (kind === 'skel') { const g = skeletonGroups().find((x) => x.sig === value); return g ? `${bodyType(g)}・骨 ${g.joints}` : '骨格'; }
   if (kind === 'body') return BODY_LABEL[value] || '骨格';
@@ -1163,22 +1191,24 @@ const SHELF_ICON = { all: 'list', src: 'stack', skel: 'doll', body: 'doll', tag:
 // 棚と名前の絞り込みに入るクリップ（分布マップの薄さ・重複の対象にも使う）
 function shelfClips() {
   const words = $('filterText').value.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  return (S.state?.clips || []).filter((c) => shelfHas(c) && (!words.length || words.every((w) => c.name.toLowerCase().includes(w))));
+  return scopeClips().filter((c) => shelfHas(c) && (!words.length || words.every((w) => c.name.toLowerCase().includes(w))));
 }
 function renderClipList() {
   if (!S.state) return;
-  const clips = S.state.clips;
-  S.visibleClips = SHELF.kind === 'col' ? clips : shelfClips();
+  const all = S.state.clips, clips = scopeClips();      // 骨格・タグの数は、絞っているインデックスの中で数える
+  S.visibleClips = SHELF.kind === 'col' ? all : shelfClips();
   const nameOn = !!$('filterText').value.trim();
-  $('clipCount').textContent = SHELF.kind === 'col' ? `全 ${clips.length} 本` : `${shelfLabel()} ・ ${S.visibleClips.length}${nameOn || SHELF.kind !== 'all' ? ` / ${clips.length}` : ''} 本`;
+  $('clipCount').textContent = SHELF.kind === 'col' ? `全 ${all.length} 本` : `${shelfLabel()} ・ ${S.visibleClips.length}${nameOn || SHELF.kind !== 'all' || SCOPE.src ? ` / ${all.length}` : ''} 本`;
   const row = (kind, value, label, n, extra = '', tip = label, cls = '') => `<li data-kind="${kind}" data-value="${esc(value)}" class="${cls} ${SHELF.kind === kind && SHELF.value === value ? 'sel' : ''}" title="${esc(tip)}">
     ${extra}<span class="nm">${esc(label)}</span><span class="n">${n}</span></li>`;
   const count = (kind, value) => clips.reduce((a, c) => a + (shelfHas(c, kind, value) ? 1 : 0), 0);
-  $('shelfTop').innerHTML = row('all', '', 'すべてのクリップ', clips.length, icon('list'));
+  $('shelfTop').innerHTML = row('all', '', SCOPE.src ? `${SCOPE.src} のすべて` : 'すべてのクリップ', clips.length, icon('list'));
   // インデックス（複数のときだけ）
   const ents = wsEntries().filter((e) => e.enabled !== false && e.label);
   $('shelf-src').classList.toggle('hidden', !isMulti());
-  $('shelf-src').querySelector('ul').innerHTML = isMulti() ? ents.map((e) => row('src', e.label, e.label, count('src', e.label), srcChip(e.label).replace(/>[^<]*</, '><'))).join('') : '';
+  const srcN = new Map(); for (const c of all) srcN.set(c.source, (srcN.get(c.source) || 0) + 1);
+  $('shelf-src').querySelector('ul').innerHTML = isMulti() ? ents.map((e) => row('src', e.label, e.label, srcN.get(e.label) || 0, srcChip(e.label).replace(/>[^<]*</, '><'),
+    `${e.label}\n${e.path || ''}\nクリックでこのインデックスだけにする（骨格・タグ・結果・検索もこの中だけ）。もう一度で外す`, SCOPE.src === e.label ? 'sel' : '')).join('') : '';
   // 骨格（1 種類だけなら出さない）。区分（人型・準人型・非人型）ごとにまとめ、その下に骨格を並べる
   const G = skeletonGroups();
   $('shelf-skel').classList.toggle('hidden', G.length <= 1);
@@ -1219,7 +1249,8 @@ const SHELF_SHOW = 1000;                 // 結果に並べる数の上限（多
 function shelfResults() {
   if (SHELF.kind === 'col') {
     const c = CL.list.find((x) => x.name === SHELF.value); if (!c) return null;
-    return { q: { mode: 'collection', desc: c.name }, results: c.items.map((x) => ({ ...x })) };
+    const ok = (x) => !SCOPE.src || inScope(S.clipsByName.get(x.clip) || {});
+    return { q: { mode: 'collection', desc: c.name + (SCOPE.src ? `（${SCOPE.src}）` : '') }, results: c.items.filter(ok).map((x) => ({ ...x })) };
   }
   const list = shelfClips(), name = $('filterText').value.trim();
   return { q: { mode: 'shelf', desc: shelfLabel() + (name ? ` ・ 「${name}」` : ''), total: list.length, icon: SHELF_ICON[SHELF.kind] },
@@ -1243,10 +1274,13 @@ function setShelf(kind, value = '') {
   return guard(showShelf);
 }
 // 棚・名前の絞り込みを外す（すべてのクリップ）
-function clearShelf() { $('filterText').value = ''; return setShelf('all'); }
+function clearShelf() { $('filterText').value = ''; SCOPE.src = ''; $('optSources').value = ''; return setShelf('all'); }
+// 詳細の［対象］で選んだインデックスも、左の棚の絞り込みと同じにする
+$('optSources').addEventListener('change', () => setScope($('optSources').value));
 $('shelves').addEventListener('click', (e) => {
   const li = e.target.closest('.shelf-list li[data-kind]'); if (!li) return;
   const { kind, value } = li.dataset, listing = S.query?.mode === 'shelf' || S.query?.mode === 'collection';
+  if (kind === 'src') return setScope(SCOPE.src === value ? '' : value);     // インデックスは棚ではなく、ほかの棚を絞る
   if (!$('skels').classList.contains('hidden')) showSkels(false);      // 骨格の一覧から棚を選ぶのと同じに、一覧を閉じる
   // 選んでいる棚をもう一度押すと外す（結果がほかの検索に変わっていれば、その棚をもう一度並べる）
   if (kind !== 'all' && SHELF.kind === kind && SHELF.value === value && listing) return setShelf('all');
@@ -1365,6 +1399,7 @@ function renderQueryDesc() {
   el.title = md === 'similar' || md === 'transition' ? '検索の起点です。結果を開いても変わりません（棚から開いたクリップ・◎・結果の「ここから探す」で変わります）' : '';
   // 条件の要約
   const chips = [];
+  if (isMulti() && $('optSources').value) chips.push(`インデックス ${$('optSources').value}`);
   if (md === 'transition') { chips.push(transDir() === 'next' ? '後につなぐ' : '前につなぐ'); if ($('transAnywhere').checked) chips.push('途中にも入る'); }
   if (md !== 'filter' && md !== 'trajectory' && $('optSkeleton').value) chips.push($('optSkeleton').selectedOptions[0].textContent);
   if ((md === 'similar' || md === 'poses') && $('optSearchMirror').checked) chips.push('左右反転も');
@@ -2092,9 +2127,9 @@ async function setBodyType(sig, type) {
 }
 const bodyType = (g) => (g.legs === 0 ? '脚なし' : g.legs === 2 ? '二足' : g.legs === 4 ? '四足' : `脚 ${g.legs} 本`);
 const fmtDur = (s) => (s >= 90 ? `${(s / 60).toFixed(s >= 600 ? 0 : 1)} 分` : `${s.toFixed(0)} 秒`);
-function skeletonGroups() {
+function skeletonGroups() {           // 絞っているインデックスの中の骨格だけ
   const g = new Map();
-  for (const c of S.state?.clips || []) {
+  for (const c of scopeClips()) {
     if (c.external) continue;
     let x = g.get(c.signature);
     if (!x) g.set(c.signature, (x = { sig: c.signature, clips: [], dur: 0, joints: c.joints, eff: c.effectors, legs: c.n_lower, sources: new Map() }));
@@ -2700,7 +2735,7 @@ async function afterIndexChange() {
   S.chain = null; S.useChain = false; renderChain();
   S.pins = []; S.pinsClip = null; S.base = null; S.origin = null; S.rh = { list: [], pos: -1 };
   clearViewport();
-  Object.assign(SHELF, { kind: 'all', value: '' }); $('filterText').value = '';
+  Object.assign(SHELF, { kind: 'all', value: '' }); SCOPE.src = ''; $('filterText').value = '';
   Object.assign(MP, { data: null, pts: [], view: null, sel: new Set(), hover: -1, group: null, iso: null, outliers: null, axis: -1 });
   hideMapHover(); $('mapAxisInfo').classList.add('hidden');
   RV.list = [];
@@ -3459,4 +3494,4 @@ guard(async () => {
   if (!S.state.has_index) toast('［インデックスを開く…］か［作成・更新…］から始めてください', false, 6000);
 });
 requestAnimationFrame(tick);
-window.__msv = { S, MP, SHELF, scene, actors: () => actors, mapToScreen, api, openClip, openResult, runSearch, setRange, addPin, setShelf, showMap, openIndex, searchByReference, screenOf: (j) => { const rc = canvas.getBoundingClientRect(); const p = dollP(j).project(camera); return [rc.left + (p.x + 1) / 2 * rc.width, rc.top + (1 - p.y) / 2 * rc.height]; } };   // 動作確認用
+window.__msv = { S, MP, SHELF, SCOPE, cam, scene, actors: () => actors, mapToScreen, api, openClip, openResult, runSearch, setRange, addPin, setShelf, showMap, openIndex, searchByReference, screenOf: (j) => { const rc = canvas.getBoundingClientRect(); const p = dollP(j).project(camera); return [rc.left + (p.x + 1) / 2 * rc.width, rc.top + (1 - p.y) / 2 * rc.height]; } };   // 動作確認用
