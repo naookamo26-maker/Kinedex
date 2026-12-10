@@ -118,12 +118,14 @@ function decodeMotion(m) {
     src: m.src_frames,
   };
 }
+let motionGen = 0;           // インデックスを開き直す・作り直すと増やす（前のインデックスの読み込みを覚えないように）
 async function getMotion(name) {
   if (S.motions.has(name)) return S.motions.get(name);
-  const m = decodeMotion(await api('motion?' + qs({ clip: name })));
-  S.motions.set(name, m);
+  const g = motionGen, m = decodeMotion(await api('motion?' + qs({ clip: name })));
+  if (g === motionGen) S.motions.set(name, m);
   return m;
 }
+function forgetMotions() { motionGen++; S.motions.clear(); PV.clear(); }
 // 元ファイルのフレーム番号 → サンプル番号（小数）
 function srcToIdx(m, f) {
   const s = m.src;
@@ -648,8 +650,18 @@ function updateFrameUI() {
 //  クリップを開く・比較
 // ---------------------------------------------------------------------------
 // opts.origin: 起点にするか（省略時は、検索の結果ではなく棚・一覧から開いたときだけ起点にする）
+// ビューポートに出すものを変える操作の番号。読み込みを待つあいだにほかの操作（別の結果・モードの切り替え・人形・
+// インデックスの開き直し）があったら、待っていた古い操作は何もせずにやめる（後から古いものが出て、画面に残らないように）
+let viewSeq = 0;
+const viewTicket = () => ++viewSeq;
+async function viewLoad(t, p) {
+  try { const v = await p; if (t !== viewSeq) throw VIEW_STALE; return v; } catch (e) { throw t !== viewSeq ? VIEW_STALE : e; }
+}
+const VIEW_STALE = new Error('（古い操作）');
 async function openClip(name, opts = {}) {
-  const m = await getMotion(name);
+  const t = viewTicket();
+  let m;
+  try { m = await viewLoad(t, getMotion(name)); } catch (e) { if (e === VIEW_STALE) return; throw e; }
   if (!opts.keepOverlay) closeOverlays();
   S.base = name;
   S.compare = null; S.selResult = opts.keepResult ? S.selResult : -1;
@@ -687,6 +699,7 @@ function setTiles(on) {
 }
 // 何も開いていない状態に戻す
 function clearViewport() {
+  viewTicket();
   setPlaying(false);
   leaveDoll(); clearActors();
   S.cur = null; S.compare = null; S.range = null; S.selResult = -1; S.originLive = false;
@@ -699,9 +712,12 @@ function clearViewport() {
   renderTags(); renderInfo(); renderPins(); renderClipList();
 }
 // 比較・つないだプレビューをやめて、最後に 1 本で開いたクリップ（無ければ何も無い状態）に戻る
+// 比較・つないだプレビューからは、その検索の起点のクリップに戻る（つないだプレビューの先頭と同じ）。無ければ最後に開いたクリップ
 async function backToBase(opts = {}) {
-  const name = S.base;
-  if (name && (S.motions.has(name) || S.clipsByName.has(name))) {
+  const has = (n) => n && (S.motions.has(n) || S.clipsByName.has(n));
+  const from = (S.compare || S.joined) && S.origin && !S.origin.chain ? S.origin.clip : null;
+  const name = has(from) ? from : S.base;
+  if (has(name)) {
     try { return await openClip(name, { keepOverlay: true, origin: false, ...opts }); } catch (e) { console.error(e); }
   }
   clearViewport();
@@ -723,8 +739,10 @@ async function openResult(i) {
     return;
   }
   if (q.mode === 'transition') return openTransition(i);
-  const traj = q.mode === 'trajectory';
-  const [rm, qm] = await Promise.all([getMotion(r.clip), traj ? null : q.motion || getMotion(q.clip)]);
+  const traj = q.mode === 'trajectory', t = viewTicket();
+  let rm, qm;
+  try { [rm, qm] = await viewLoad(t, Promise.all([getMotion(r.clip), traj ? null : q.motion || getMotion(q.clip)])); } catch (e) { if (e === VIEW_STALE) return; throw e; }
+  if (S.query !== q) return;                 // 待つあいだに結果が入れ替わった
   closeOverlays();
   leaveDoll();
   clearActors();
@@ -760,12 +778,16 @@ async function openResult(i) {
 // 接続の候補を開く: 末端の役割が対応すればつないだ動きを作って再生（骨格が違えばつなぎ目で骨格が切り替わる）、
 // 対応しなければ（脚の数が違うなど）並べて再生。列の続きを探した結果なら、列の全体に候補をつないで再生する
 async function openTransition(i) {
-  const r = S.results[i], q = S.query;
-  const [qm, rm] = await Promise.all([getMotion(q.clip), getMotion(r.clip)]);
+  const r = S.results[i], q = S.query, t = viewTicket();
+  let qm, rm, chain;
+  try {
+    [qm, rm] = await viewLoad(t, Promise.all([getMotion(q.clip), getMotion(r.clip)]));
+    chain = q.chain && S.chain ? await viewLoad(t, chainSegs(r.query_frame)) : null;
+  } catch (e) { if (e === VIEW_STALE) return; throw e; }
+  if (S.query !== q) return;
   const next = q.direction === 'next';
   const [A, ai, B, bi] = next ? [qm, r.query_frame, rm, r.frame] : [rm, r.frame, qm, r.query_frame];
   const pairs = (r.pairs || []).map(([x, y]) => (next ? [x, y] : [y, x]));     // [A の末端, B の末端]
-  const chain = q.chain && S.chain ? await chainSegs(r.query_frame) : null;
   closeOverlays();
   leaveDoll();
   clearActors();
@@ -866,7 +888,10 @@ async function chainSearch(atCur) {
 // 列の全体を再生する
 async function openChain(atLast = false) {
   if (!S.chain) return;
-  const segs = await chainSegs(null);
+  const t = viewTicket();
+  let segs;
+  try { segs = await viewLoad(t, chainSegs(null)); } catch (e) { if (e === VIEW_STALE) return; throw e; }
+  if (!S.chain) return;
   closeOverlays();
   leaveDoll();
   clearActors();
@@ -1300,7 +1325,7 @@ function originFromResult(i) {
   toast(`起点: ${clipLabel(r.clip)}${S.origin.range ? ` ${fmtF(r.start)}–${fmtF(r.end)}` : ''}`, false, 1800);
 }
 const MODE_INFO = { similar: ['range', '似た動き'], poses: ['poses', 'ポーズ'], trajectory: ['curve', '軌跡'], transition: ['link', '接続'], filter: ['filter', '条件'],
-  dupes: ['copy', '重複'], shelf: ['list', '棚'], collection: ['star', '箱'], map: ['scatter', '分布マップ'] };
+  dupes: ['copy', '重複'], shelf: ['list', '棚'], collection: ['star', 'お気に入り'], map: ['scatter', '分布マップ'] };
 const hasFilter = (f) => !!(f && (f.tags?.length || Object.keys(f.conds || {}).length));
 // 検索バー: 起点（またはそのモードの入力）・条件の要約・入力のあるタブの印。結果の見出しの「条件が変わった」も合わせて直す
 function renderQueryDesc() {
@@ -1679,7 +1704,7 @@ function renderCollections() {
   const items = curCol().items;
   $('colList').innerHTML = items.map((x, i) => `<li data-i="${i}">
     <div class="top">${srcChip(x.source)}<span class="name" title="${esc(x.file || '')}">${esc(shortName(x))}</span>
-      <span class="rowacts"><button class="icon-btn xs" data-op="remove" title="コレクションから外す">${icon('x')}</button></span></div>
+      <span class="rowacts"><button class="icon-btn xs" data-op="remove" title="このリストから外す">${icon('x')}</button></span></div>
     <div class="sub"><span>${fmtF(x.start)}–${fmtF(x.end)}</span><span>${(x.end_sec - x.start_sec).toFixed(2)}s</span></div></li>`).join('') ||
     `<li class="muted small">結果の ${icon('star')} か［今の範囲を足す］で加えます</li>`;
   $('colCount').textContent = items.length || '';
@@ -1726,7 +1751,7 @@ $('btnColDel').onclick = () => guard(async () => {
   await loadCollections(await api('collections/delete', { name: CL.sel }));
 });
 $('btnColTiles').onclick = () => guard(async () => {
-  const c = curCol(); if (!c.items.length) return toast('コレクションが空です');
+  const c = curCol(); if (!c.items.length) return toast('このリストは空です');
   await setResults({ mode: 'collection', desc: c.name }, c.items.map((x) => ({ ...x })));
   setTiles(true); showTab('results');
 });
@@ -2438,7 +2463,7 @@ new ResizeObserver(() => drawMap()).observe($('mapBody'));
 // 結果の行・タイルのボタン（これに似たもの）
 const resultActs = () => `<button class="icon-btn xs" data-act="origin" title="ここから探す: このクリップ（区間）を検索の起点にする（検索はまだしません）">${icon('target')}</button>` +
   `<button class="icon-btn xs" data-act="similar" title="これに似たものを探す（この区間をクエリに）">${icon('search')}</button>` +
-  `<button class="icon-btn xs" data-act="collect" title="コレクション「${esc(CL.sel)}」に足す">${icon('star')}</button>`;
+  `<button class="icon-btn xs" data-act="collect" title="お気に入り「${esc(CL.sel)}」に足す">${icon('star')}</button>`;
 function resultAct(e) {
   const b = e.target.closest('[data-act]'); if (!b) return false;
   e.stopPropagation();
@@ -2463,7 +2488,9 @@ $('btnEndCompare').onclick = () => guard(() => (S.joined ? backToBase({ keepResu
 // ---------------------------------------------------------------------------
 async function loadTags() {
   if (!S.cur || !S.state?.has_index || S.cur.joined) { S.tags = { user: [], auto: [], suggested: [] }; renderTags(); return; }
-  S.tags = await api('tags?' + qs({ clip: S.cur.name }));
+  const name = S.cur.name, tags = await api('tags?' + qs({ clip: name }));
+  if (S.cur?.name !== name || S.cur.joined) return;      // 待つあいだに別のクリップを開いた
+  S.tags = tags;
   renderTags();
 }
 function tagRow(t, src) {
@@ -2588,7 +2615,7 @@ $('jobStatus').onclick = () => { const el = $('jobStatus'); if (el.classList.con
 // 裏の処理が終わったとき: インデックスを作った・作り直したなら、読み込んだ動きとプレビューを捨てて表示を合わせる
 async function onJobDone(nj) {
   const before = indexKey();
-  if (nj.kind === 'インデックス作成') { S.motions.clear(); PV.clear(); }
+  if (nj.kind === 'インデックス作成') { forgetMotions(); }
   await refreshState();
   if (nj.kind === 'インデックス作成' && indexKey() !== before) await afterIndexChange();
   else { await loadTags(); if (S.query?.mode === 'shelf') refreshShelfResults(); }
@@ -2667,7 +2694,7 @@ $('dlgCancel').onclick = () => $('dlg').classList.add('hidden');
 // 前のインデックスの結果・比較・つなぎの列・ポーズ・棚・分布マップの選択などはすべて消す
 // （人形・描いた軌跡・数値の条件・重みなどの、検索の入力の設定は残す）
 async function afterIndexChange() {
-  S.motions.clear(); PV.clear();
+  forgetMotions();
   closeOverlays();
   S.results = []; S.query = null; S.selResult = -1;
   S.chain = null; S.useChain = false; renderChain();
@@ -3051,6 +3078,7 @@ async function makeDoll(src) {
 }
 function showDoll() {
   if (!S.doll) return;
+  viewTicket();                 // 読み込みを待っているクリップ・結果は出さない
   closeOverlays();
   S.view = 'doll'; document.body.classList.add('dollview'); S.compare = null; setPlaying(false);
   clearActors();
@@ -3431,4 +3459,4 @@ guard(async () => {
   if (!S.state.has_index) toast('［インデックスを開く…］か［作成・更新…］から始めてください', false, 6000);
 });
 requestAnimationFrame(tick);
-window.__msv = { S, MP, SHELF, mapToScreen, api, openClip, openResult, runSearch, setRange, addPin, setShelf, showMap, openIndex, searchByReference, screenOf: (j) => { const rc = canvas.getBoundingClientRect(); const p = dollP(j).project(camera); return [rc.left + (p.x + 1) / 2 * rc.width, rc.top + (1 - p.y) / 2 * rc.height]; } };   // 動作確認用
+window.__msv = { S, MP, SHELF, scene, actors: () => actors, mapToScreen, api, openClip, openResult, runSearch, setRange, addPin, setShelf, showMap, openIndex, searchByReference, screenOf: (j) => { const rc = canvas.getBoundingClientRect(); const p = dollP(j).project(camera); return [rc.left + (p.x + 1) / 2 * rc.width, rc.top + (1 - p.y) / 2 * rc.height]; } };   // 動作確認用
