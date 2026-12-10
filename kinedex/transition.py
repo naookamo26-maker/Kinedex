@@ -400,6 +400,7 @@ def search_transitions(index, clip, direction="next", top=20, weights=None, same
     frame   : つなぐ点（clip のサンプル番号）。None なら末尾（next）／冒頭（prev）
     anywhere: True なら候補の途中のサンプルも入り口（出口）にする（クリップごとに一番つながる点。per_clip 個まで）
     same_skeleton: None=すべて / True=同じ骨格だけ / False=違う骨格だけ。names: 候補をこの名前に絞る。
+    exclude_self: True なら clip 自身と、中身がまったく同じクリップ（コピー）を候補にしない。
     戻り値: 末端の役割で比べた候補（matched）を先に、それぞれ cost の小さい順。parts は項目ごとの距離（重みを掛ける前）、weighted は重みを掛けたもの。
     matched: 末端の役割で比べたか（False なら骨格をまたぐ特徴で比べた）。
     spans   : {クリップ名: [(最初, 最後), ...]}（元ファイルのフレーム）。あれば、そのクリップの入り口（出口）をこの区間に
@@ -435,6 +436,8 @@ def search_transitions(index, clip, direction="next", top=20, weights=None, same
         if n not in allx or (exclude_self and n == qname):
             continue
         c = allx[n]
+        if exclude_self and c.P.shape == q.P.shape and np.array_equal(c.P, q.P):
+            continue                       # 中身が同じクリップ（コピー・書き出し直し）も自分と同じに扱う
         same = c.signature == q.signature and c.P.shape[1] == q.P.shape[1]
         if same_skeleton is True and not same or same_skeleton is False and same:
             continue
