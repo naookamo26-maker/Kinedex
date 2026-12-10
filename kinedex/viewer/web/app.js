@@ -2,6 +2,8 @@
 import * as THREE from './vendor/three.module.min.js';
 
 const $ = (id) => document.getElementById(id);
+// 専用ウィンドウ（PySide6 の Qt WebEngine）では、ツール名はタイトルバーに出るので上のバーには出さない
+if (/QtWebEngine/.test(navigator.userAgent)) document.documentElement.classList.add('app');
 const SIDE_COLOR = { L: 0x4aa3ff, R: 0xff5a5a, C: 0xffd24a };
 const ACTOR_COLOR = { single: 0xd8d8d8, q: 0x7fc0ff, r: 0xffb366 };
 const SCORE_TIP = '上ほど似ています。バーは、この結果の中で一番似ているものを満たんにした長さです（ほかの検索の結果とは比べられません）';
