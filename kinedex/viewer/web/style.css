@@ -329,6 +329,14 @@ table.keys td { padding: 5px 0; }
 #mapLegend .lg { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
 #mapLegend .lg .n { color: var(--text-muted); margin-left: auto; padding-left: 8px; font-variant-numeric: tabular-nums; }
 #mapLegend .ramp { height: 8px; width: 140px; border-radius: 4px; background: linear-gradient(90deg, var(--map-seq-lo), var(--map-seq-hi)); margin: 3px 0; }
+#mapSel { position: absolute; left: 10px; bottom: 28px; width: 250px; max-height: calc(100% - 60px); overflow-y: auto; background: color-mix(in srgb, var(--surface) 92%, transparent);
+  border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px 8px; font-size: 11px; display: flex; flex-direction: column; gap: 5px; }
+#mapSel .head { display: flex; align-items: center; gap: 6px; }
+#mapSel .bar { display: grid; grid-template-columns: minmax(0, 1fr) 60px 34px; align-items: center; gap: 6px; }
+#mapSel .bar .fill { height: 6px; border-radius: 3px; background: var(--accent); }
+#mapSel .bar .pct { text-align: right; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+#mapSel .bar .track { background: var(--border); border-radius: 3px; overflow: hidden; }
+#mapSelRep a { cursor: pointer; color: var(--accent); }
 #mapHover { position: absolute; width: 180px; pointer-events: none; z-index: 2; box-shadow: var(--shadow); }
 #mapHover canvas { aspect-ratio: 1 / 1; }
 

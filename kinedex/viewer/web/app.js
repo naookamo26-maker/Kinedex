@@ -1510,9 +1510,11 @@ function renderResults() {
   if (q.mode === 'filter' || q.mode === 'collection' || q.mode === 'map') {
     const col = q.mode !== 'filter';
     $('resultHead').innerHTML = col ? `${icon(q.mode === 'map' ? 'scatter' : 'star')} ${esc(q.desc)} ・ ${S.results.length} 件` : `${icon('filter')} ${esc(q.desc)} ・ ${S.results.length} / ${q.total} 本`;
+    $('resultHead').title = q.group ? `特徴の要約（平面に落とす前）での、選んだクリップのうち近いほうの半分までの距離の平均。小さいほど近く、選んだ ${q.n} 本どうしの距離の平均は ${q.spread.toFixed(2)} です` : '';
+    const gtip = '選んだ群までの距離（小さいほど近い）。選んだクリップどうしの距離の平均と比べられます';
     $('resultList').innerHTML = S.results.map((r, i) => `<li data-i="${i}" class="${i === S.selResult ? 'sel' : ''}">
       <div class="top"><span class="rank">${i + 1}</span>${srcChip(r.source)}<span class="name" title="${esc(r.file || '')}">${esc(shortName(r))}</span><span class="rowacts">${resultActs()}</span></div>
-      <div class="sub ${col ? '' : 'stats'}">${col ? `<span>${fmtF(r.start)}–${fmtF(r.end)}</span><span>${(r.end_sec - r.start_sec).toFixed(2)}s</span>` : statSummary(r.stats)}</div></li>`).join('');
+      <div class="sub ${col ? '' : 'stats'}">${col ? `<span>${fmtF(r.start)}–${fmtF(r.end)}</span><span>${(r.end_sec - r.start_sec).toFixed(2)}s</span>${r.score != null ? `<span title="${gtip}">${r.score.toFixed(2)}</span>` : ''}` : statSummary(r.stats)}</div></li>`).join('') || '<li class="muted">見つかりませんでした</li>';
     return;
   }
   if (q.mode === 'dupes') {
@@ -1758,7 +1760,7 @@ window.addEventListener('resize', () => tileState.list.forEach((tl) => tl && dra
 // ---------------------------------------------------------------------------
 //  分布マップ: すべてのクリップを動きの特徴（要約のベクトル）で平面に並べる。軸はサーバーが保存する
 // ---------------------------------------------------------------------------
-const MP = { open: false, data: null, pts: [], view: null, sel: new Set(), hover: -1, drag: null, tl: null, colors: null };
+const MP = { open: false, data: null, pts: [], view: null, sel: new Set(), hover: -1, drag: null, tl: null, colors: null, group: null, groupSeq: 0 };
 const cssVar = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 function mapPalette() {
   return { cat: [1, 2, 3, 4, 5, 6, 7, 8].map((k) => cssVar(`--map-${k}`)), other: cssVar('--map-other'), dim: cssVar('--map-dim'),
@@ -1788,7 +1790,8 @@ async function loadMap(refit = false) {
   $('mapAxisY').textContent = `↑ 第 2 軸（${(d.explained[1] * 100).toFixed(0)}%）: ${ax(1)}`;
   $('mapAxisY').title = '第 2 軸に強く効いている特徴: ' + d.loadings[1].map((x) => `${x.name} ${x.weight > 0 ? '+' : '−'}`).join('、');
   const added = d.clips - d.fit_clips;
-  $('mapInfo').textContent = `${d.clips} 本` + (added > 0 ? `・軸を作ったあとに ${added} 本増えています` : '');
+  $('mapInfo').textContent = `${d.clips} 本` + (d.refit_reason === 'outdated' ? '・特徴の計算が変わったので軸を作り直しました' : added > 0 ? `・軸を作ったあとに ${added} 本増えています` : '');
+  if (d.refit_reason === 'outdated') toast('特徴の計算が新しい版になったので、分布マップの軸を作り直しました。点の位置が前と変わっています', false, 6000);
   $('mapInfo').title = (d.saved ? '軸は保存してあり、クリップを足しても点の位置は変わりません。' : '保存していないワークスペースなので、軸はビューアを閉じるまでだけ保ちます。') +
     '平面にすると情報が落ちます。近い点が本当に似ているかは、検索と再生で確かめてください。';
   updateMapButtons(); drawMap();
@@ -1862,6 +1865,8 @@ function drawMap() {
   const ring = (p, color, rr, lw) => { const [x, y] = mapToScreen(p); ctx.strokeStyle = color; ctx.lineWidth = lw; ctx.beginPath(); ctx.arc(x, y, rr, 0, 7); ctx.stroke(); };
   for (const p of MP.pts) if (inRes.has(p.name)) ring(p, pal.r, r0 + 3, 1.5);
   for (const p of MP.pts) if (MP.sel.has(p.name)) ring(p, pal.text, r0 + 2.5, 2);
+  const rep = MP.group && MP.pts.find((p) => p.name === MP.group.representative);
+  if (rep) { const [x, y] = mapToScreen(rep); ctx.fillStyle = pal.text; ctx.beginPath(); ctx.moveTo(x, y - r0 - 9); ctx.lineTo(x - 4, y - r0 - 15); ctx.lineTo(x + 4, y - r0 - 15); ctx.fill(); }
   const cur = S.cur && MP.pts.find((p) => p.name === S.cur.name);
   if (cur) ring(cur, pal.accent, r0 + 6, 2);
   if (MP.hover >= 0) ring(MP.pts[MP.hover], pal.text, r0 + 4, 1.5);
@@ -1884,7 +1889,56 @@ function updateMapButtons() {
   const n = MP.sel.size;
   $('mapToResults').disabled = $('mapToCol').disabled = !n;
   $('mapToResults').title = n ? `選んだ ${n} 本を結果に送る（タイルで並べて見比べられます）` : 'クリックか、ドラッグで囲んで点を選んでください';
+  updateMapSel();
 }
+// 選んだ点の情報: 本数・平均の長さ・タグの割合（その場で数える）と、代表・特徴（サーバーが要約の空間で出す）
+function updateMapSel() {
+  const ps = mapSelected(), box = $('mapSel');
+  box.classList.toggle('hidden', !ps.length);
+  if (!ps.length) { MP.group = null; return; }
+  const dur = ps.reduce((a, p) => a + (p.c.duration || 0), 0) / ps.length;
+  $('mapSelCount').innerHTML = `<b>${ps.length}</b> 本 ・ 平均 ${dur.toFixed(1)}s`;
+  const cnt = new Map(); let none = 0;
+  for (const { c } of ps) {
+    const ts = new Set([...c.user_tags, ...c.auto_tags]);
+    if (!ts.size) none++;
+    ts.forEach((t) => cnt.set(t, (cnt.get(t) || 0) + 1));
+  }
+  const rows = [...cnt.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6);
+  if (none) rows.push(['タグなし', none]);
+  const bar = (t, n) => { const r = n / ps.length; return `<div class="bar" title="${esc(t)}: ${n} / ${ps.length} 本"><span class="ellipsis">${esc(t)}</span><span class="track"><span class="fill" style="display:block;width:${(100 * r).toFixed(0)}%"></span></span><span class="pct">${(100 * r).toFixed(0)}%</span></div>`; };
+  $('mapSelTags').innerHTML = rows.map(([t, n]) => bar(t, n)).join('');
+  $('mapSelTags').title = 'そのタグ（人のタグ・自動タグ）を持つクリップの割合。1 本に複数のタグがあるので、足すと 100% を超えることがあります';
+  const key = ps.map((p) => p.name).join('\n'), seq = ++MP.groupSeq;
+  if (MP.group?.key === key) return renderMapGroup();
+  $('mapSelRep').textContent = ''; $('mapSelTraits').textContent = '';
+  clearTimeout(MP.groupTimer);
+  MP.groupTimer = setTimeout(() => api('map/group', { names: ps.map((p) => p.name) }).then((g) => {
+    if (seq !== MP.groupSeq) return;
+    MP.group = { ...g, key }; renderMapGroup(); drawMap();
+  }).catch(() => {}), 150);
+}
+const traitText = (t) => `${t.name.replace(/（(平均|ばらつき)）$/, (m, k) => (k === '平均' ? '' : 'のばらつき'))}が${t.z > 0 ? '大きい' : '小さい'}`;
+function renderMapGroup() {
+  const g = MP.group; if (!g) return;
+  const c = S.clipsByName.get(g.representative);
+  $('mapSelRep').innerHTML = `代表: <a data-clip="${esc(g.representative)}">${esc(c ? shortName(c) : g.representative)}</a>`;
+  $('mapSelTraits').innerHTML = g.traits.length ? g.traits.map((t) => `<div>${esc(traitText(t))} <span class="small">(${t.z > 0 ? '+' : '−'}${Math.abs(t.z).toFixed(1)})</span></div>`).join('') : '<div>全体の平均に近い群です</div>';
+}
+$('mapSelRep').addEventListener('click', (e) => { const a = e.target.closest('a[data-clip]'); if (a) { showMap(false); guard(() => openClip(a.dataset.clip)); } });
+// 選んだ群に近いクリップを探す（平面ではなく要約の空間で）。結果は右に並べ、マップは開いたまま輪で示す
+async function mapGroupSearch() {
+  const ps = mapSelected(); if (!ps.length) return toast('点を選んでください', true);
+  const g = await api('map/group', { names: ps.map((p) => p.name), search: true, top: 30 });
+  S.query = { mode: 'map', group: true, n: ps.length, spread: g.spread, desc: `分布マップで選んだ ${ps.length} 本に近いクリップ` };
+  S.results = g.results.map((x) => {
+    const c = S.clipsByName.get(x.clip) || {};
+    return { clip: x.clip, source: c.source, local: c.local, file: c.file, start: c.start ?? 0, end: c.end ?? 0, start_sec: 0, end_sec: c.duration || 0, score: x.score, same_skeleton: true };
+  });
+  S.selResult = -1;
+  renderResults(); renderTiles(); showTab('results'); drawMap();
+}
+$('mapGroupSearch').onclick = () => guard(mapGroupSearch);
 function hideMapHover() { $('mapHover').classList.add('hidden'); if (MP.tl && tileState.hover === MP.tl) tileState.hover = null; MP.tl = null; }
 function showMapHover(i, mx, my) {
   const p = MP.pts[i], el = $('mapHover'), body = $('mapBody');
@@ -2377,6 +2431,7 @@ window.addEventListener('keydown', (e) => {
   if (e.key.toLowerCase() === 't' && !e.ctrlKey && !e.metaKey && S.results.length) { $('optTiles').checked = !$('optTiles').checked; renderTiles(); }
   if (e.key.toLowerCase() === 'm' && !e.ctrlKey && !e.metaKey && !e.altKey) guard(() => showMap(!MP.open));
   if (e.key.toLowerCase() === 'f' && MP.open && MP.view) { fitMap(); drawMap(); }
+  if (e.key.toLowerCase() === 'g' && MP.open && MP.sel.size && !e.ctrlKey && !e.metaKey && !e.altKey) guard(mapGroupSearch);
 });
 
 // ---------------------------------------------------------------------------

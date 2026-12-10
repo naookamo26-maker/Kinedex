@@ -166,10 +166,15 @@ class MapAxes(object):
         """主成分ごとの寄与率（0〜1）"""
         return self.variance / max(self.total_variance, 1e-12)
 
-    def project(self, clips):
-        """クリップを軸に当てはめる → (N, dims)"""
-        D = descriptors(clips, self.stats)
-        return (_normalize(D, self.center, self.scale, self.ref) - self.offset) @ self.components.T
+    def normalized(self, clips):
+        """クリップの要約を、この軸のそろえ方でそろえる → (N, 要約の長さ)。2 次元に落とす前の空間（群の検索・外れ値に使う）"""
+        return _normalize(descriptors(clips, self.stats), self.center, self.scale, self.ref)
+
+    def project(self, clips, X=None):
+        """クリップを軸に当てはめる → (N, dims)。X: normalized() の結果があれば渡す"""
+        if X is None:
+            X = self.normalized(clips)
+        return (X - self.offset) @ self.components.T
 
     def loadings(self, top=4):
         """主成分ごとに、効いている要約の次元（名前と係数）を大きい順に"""
@@ -215,7 +220,7 @@ class MapAxes(object):
 
 def build_map(index, axes=None, refit=False, path=None):
     """インデックスの全クリップの点を返す。軸が無い（または refit）ときは作り、path があれば保存する。
-    戻り値: dict(names, xy=(N, 2), axes, refit=作り直したか)"""
+    戻り値: dict(names, xy=(N, 2), X=(N, 要約の長さ) のそろえた要約, axes, refit=作り直したか)"""
     if axes is None and path and not refit:
         axes = MapAxes.load(path)
     clips = index.all()
@@ -225,4 +230,42 @@ def build_map(index, axes=None, refit=False, path=None):
         made = True
         if path:
             axes.save(path)
-    return {"names": [c.name for c in clips], "xy": axes.project(clips), "axes": axes, "refit": made}
+    X = axes.normalized(clips)
+    return {"names": [c.name for c in clips], "xy": axes.project(clips, X), "X": X, "axes": axes, "refit": made}
+
+
+# ---- 選んだクリップ群 ---------------------------------------------------------
+# 2 次元の近さではなく、そろえた要約の空間（normalized()、平面に落とす前）の距離で比べる。
+
+def _dist(X, Y):
+    """(N, d) と (k, d) の距離 → (N, k)"""
+    d2 = (X ** 2).sum(1)[:, None] + (Y ** 2).sum(1)[None, :] - 2.0 * X @ Y.T
+    return np.sqrt(np.maximum(d2, 0.0))
+
+
+def group_profile(X, members, top=3):
+    """選んだクリップ群の要約。X: (N, d) のそろえた要約、members: 行の番号。
+    戻り値: dict(representative=重心に一番近いメンバーの行, spread=メンバーどうしの距離の平均,
+    traits=[{name, z}]: 全体と比べて群の平均がずれている要約の次元（z は全体の標準偏差を単位にしたずれ）)"""
+    members = np.asarray(members, dtype=int)
+    if not len(members):
+        raise ValueError("クリップを 1 本以上選んでください")
+    G = X[members]
+    c = G.mean(axis=0)
+    rep = int(members[np.argmin(((G - c) ** 2).sum(axis=1))])
+    spread = float(_dist(G, G)[np.triu_indices(len(G), 1)].mean()) if len(G) > 1 else 0.0
+    sd = np.maximum(X.std(axis=0), 1e-6)
+    z = (c - X.mean(axis=0)) / sd
+    names = descriptor_names()
+    order = np.argsort(-np.abs(z))[:top]
+    return {"representative": rep, "spread": spread,
+            "traits": [{"name": names[i], "z": float(z[i])} for i in order if abs(z[i]) >= 0.5]}
+
+
+def group_scores(X, members):
+    """選んだクリップ群に近い順の距離 → (N,)。それぞれのクリップから、近いほうの半分のメンバーまでの距離の平均。
+    重心だけで比べると、いくつかのまとまりにまたがる群（同じ動作の別のスタイルなど）で、どのまとまりにも
+    近くない「あいだ」のクリップが上に来る。一番近い 1 本だけだと、1 本に似たものばかりになる"""
+    members = np.asarray(members, dtype=int)
+    d = np.sort(_dist(X, X[members]), axis=1)
+    return d[:, :max(1, (len(members) + 1) // 2)].mean(axis=1)
