@@ -105,8 +105,6 @@
         <button id="btnSkels" class="icon-btn xs" title="骨格の種類をタイルで見る（クリックでその骨格の棚に）"><svg class="i"><use href="#i-grid"/></svg></button></div><ul class="shelf-list" data-kind="skel"></ul></div>
       <div class="shelf-grp" data-fold id="shelf-tag"><div class="card-head"><button class="fold" title="畳む・開く"><svg class="i"><use href="#i-chev"/></svg></button><span>タグ</span></div><ul class="shelf-list" data-kind="tag"></ul></div>
       <div class="shelf-grp" data-fold id="shelf-col"><div class="card-head"><button class="fold" title="畳む・開く"><svg class="i"><use href="#i-chev"/></svg></button><span>お気に入り</span></div><ul class="shelf-list" data-kind="col"></ul></div>
-      <div class="shelf-grp" data-fold id="searchBox"><div class="card-head"><button class="fold" title="畳む・開く"><svg class="i"><use href="#i-chev"/></svg></button><span title="前の検索をもう一度（＋で名前を付けて保存）">検索の履歴</span><span id="searchCount" class="badge"></span></div>
-        <ul id="searchList" class="list compact searches"></ul></div>
       <div class="shelf-grp" data-fold id="shelf-tools"><div class="card-head"><button class="fold" title="畳む・開く"><svg class="i"><use href="#i-chev"/></svg></button><span>道具</span></div>
         <ul class="shelf-list">
           <li id="btnMap" title="すべてのクリップを動きの特徴で平面に並べる（M）"><svg class="i"><use href="#i-scatter"/></svg><span class="nm">分布マップ</span><kbd>M</kbd></li>
@@ -372,6 +370,7 @@
 
     <div class="tab active" id="tab-results">
       <div id="resultQuery" class="rhead hidden"></div>
+      <div id="histPanel" class="hist-panel hidden"></div>
       <div id="chainBox" class="hidden" data-fold>
           <div class="card-head"><button class="fold" title="畳む・開く"><svg class="i"><use href="#i-chev"/></svg></button><svg class="i"><use href="#i-link"/></svg><span>つなぎの列</span>
             <span class="spacer"></span>
@@ -481,7 +480,7 @@
     <div class="dlg-title">操作方法</div>
     <table class="keys">
       <tr><th>視点</th><td>左ドラッグ 回転 ・ 中ドラッグ 移動 ・ 右ドラッグ／ホイール ズーム ・ F 体に合わせる</td></tr>
-      <tr><th>棚</th><td>左は「どこを探すか」の棚です。すべてのクリップ・インデックス・骨格・タグ・お気に入りを選ぶと、その中のクリップを［結果］に並べます。選んでいる棚をもう一度押すと外れます（すべてのクリップに戻る）。上の欄で名前で絞れます（Esc で消す）。検索の履歴（＋で保存）・分布マップ・重複を探すも左にあります。中央の上は「何を探すか」の検索バー、右は結果です</td></tr>
+      <tr><th>棚</th><td>左は「どこを探すか」の棚です。すべてのクリップ・インデックス・骨格・タグ・お気に入りを選ぶと、その中のクリップを［結果］に並べます。選んでいる棚をもう一度押すと外れます（すべてのクリップに戻る）。上の欄で名前で絞れます（Esc で消す）。分布マップ・重複を探すも左にあります。中央の上は「何を探すか」の検索バー、右は結果です</td></tr>
       <tr><th>画面</th><td>[ 左の棚 ・ ] 右のパネル ・ L タイムライン ・ \ すべてを表示・隠す（3D を広く）。タイムラインを畳むと、再生の操作と細い帯だけが残ります。パネルの縁・タイムラインの上の縁をドラッグで幅・高さ（ダブルクリックで元に。細くしきると畳みます）。畳んだ右のパネルは、タブのアイコンで開きます。カードの ⌄ で畳めます。幅と畳んだ状態は次に開いたときも残ります。分布マップ・提案の確認は 1 つずつ重ねて出し、別のものを開くと前のものは閉じます。クリップや結果を開くと、重ねたものは閉じます。結果のタイルは右、骨格の一覧は左のパネルに出します。比較・つないだプレビューは右上の × でやめられます。インデックスの作成・自動タグなどの裏の処理は、上のバーに進み具合（済んだ数 / 全体）を出し、検索や読み込みで待つあいだは動く帯を出します。インデックスを開き直すと、前の結果・比較・つなぎの列・ポーズ・棚の選択・分布マップの選択は消えます（人形・描いた軌跡・数値の条件・重みは残ります）</td></tr>
       <tr><th>再生</th><td>Space 再生・停止 ・ ← → 1 コマ ・ Home／End 先頭・最後</td></tr>
       <tr><th>範囲</th><td>タイムラインの下の段をドラッグ（Shift+ドラッグでも）・ I／O 開始・終了 ・ Esc 消す</td></tr>
@@ -492,7 +491,8 @@
       <tr><th>色</th><td><span class="sw" style="background:#4aa3ff"></span>左 <span class="sw" style="background:#ff5a5a"></span>右 <span class="sw" style="background:#ffd24a"></span>中央 <span class="sw" style="background:#fff"></span>ハブ ・ クエリ<span class="sw" style="background:#7fc0ff"></span> 結果<span class="sw" style="background:#ffb366"></span> ・ タグ 人<span class="sw" style="background:#49b36b"></span> 自動<span class="sw" style="background:#6f6f6f"></span> 提案<span class="sw" style="background:#9168cc"></span></td></tr>
       <tr><th>接続</th><td>検索バーの［接続］で、起点のクリップの末尾（［前につなぐ］なら冒頭）に自然につながるクリップを探します。順位は姿勢・速さ（末端の動きの向き）・移動（進む速さ・旋回・加速）・接地の差の合計で、つなぎ目の補正をしない相性で決めます。［今のフレームでつなぐ］でタイムラインの今のフレームから、［候補の途中にも入る］で候補の途中の一番つながるフレームへつなぎます。末端は役割（脚・腕・頭、左右）で対応させるので、背骨や首の骨の数・末端の数が違う骨格どうしでも比べます。結果をクリックするとつないで再生し（つなぎ目までが青、後が橙。タイムラインの帯がブレンドの区間。骨格が違えばつなぎ目で切り替わります）、脚の数が違うなど末端が対応しないときは並べて再生します。［絞り込み］にタグを入れると、そのタグの区間の頭（［候補の途中にも入る］なら区間の中、［前につなぐ］なら区間の終わり）でつながる候補だけを探します。結果の ＋ で候補を「つなぎの列」に足すと、その続きをすぐ探します（何本でも続けられます）。列は［結果］の上の「つなぎの列」で、全体の再生（▶）・続きを探す・最後を外す・消すができます。参考の FBX（ドロップ・Ctrl+O）は、［接続］を選んでいればつながる候補を探します。位置を合わせる基準は［基準］で選べます（接地している足: つなぎ目で着いている足を滑らせない／両足の中心／腰）。ブレンドと位置合わせはプレビューだけの補正で、元のクリップは変えません。</td></tr>
       <tr><th>お気に入り</th><td>結果の ☆ か B キーで、クリップの区間をお気に入りに入れます。［お気に入り］タブで名前を付けたリストに分けられます。インデックスのフォルダに保存するので、フォルダごと共有できます。</td></tr>
-      <tr><th>続ける</th><td>結果の虫めがねで、その区間に似たものを続けて探します。左の棚の「検索の履歴」で前の検索をもう一度（＋で保存）。</td></tr>
+      <tr><th>続ける</th><td>結果の虫めがねで、その区間に似たものを続けて探します。</td></tr>
+      <tr><th>履歴</th><td>Alt+← 戻る ・ Alt+→ 進む（マウスの戻る・進むのボタンでも）・ H 履歴の一覧。結果の一覧を出したこと（検索・棚・お気に入り・分布マップ）と結果を選んだことを残し、前の一覧と選んでいた結果に戻ります（検索し直しません）。一覧は結果の見出しの時計のボタンでも開き、前に開いたときの検索も並びます（クリックでもう一度検索、☆ で保存、鉛筆で名前）</td></tr>
       <tr><th>骨格</th><td>左の棚の［骨格］は、人型（脚 2 本・腕 2 本・頭・縦の胴）・準人型（尾・翼・追加の腕がある、比率が大きく違う、決めきれない）・非人型（脚が 0 本か 3 本以上、腕が無い、胴が水平など）の区分ごとにまとめてあります。骨の構造で判定し、ファイル名・フォルダ名の言葉（human・dog・werewolf など）も使います。構造と名前が食い違うときは準人型にします。指・顔・髪・スカートの骨のあるなしでは区分は変わりません。最初の姿勢が四つん這いでも、前の 2 本の先の骨が手・腕の名前（Hand・Arm・Wrist など）なら準人型にします。行にマウスを乗せると理由が出ます。直すときは、クリップを開いて［情報］の［区分］で選びます（その骨格のクリップすべてに効きます。［自動］で判定に戻ります）。</td></tr>
       <tr><th>整理</th><td>［タグ］の［提案をまとめて確認］で提案をタイルで並べて採用・却下します。左の［道具］の［重複を探す］で、ほぼ同じ動きのクリップの組を探します（棚と名前で絞っていればその中から）。</td></tr>
       <tr><th>参考</th><td>FBX を画面にドロップするか Ctrl+O で選ぶと、その動き全体に似た区間を探します。検索バーで［接続］を選んでいれば、その FBX につながる候補を探します（インデックスには入れません）。次の参考の FBX を読むと、前のものは一覧から外れます。</td></tr>
