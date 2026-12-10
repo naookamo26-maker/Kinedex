@@ -61,6 +61,10 @@
     <symbol id="i-sideR" viewBox="0 0 24 24"><path d="M4 5h16v14H4zM15 5v14"/></symbol>
     <symbol id="i-chev" viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></symbol>
     <symbol id="i-sideB" viewBox="0 0 24 24"><path d="M4 5h16v14H4zM4 14h16"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><path d="M6 11h12v10H6zM8 11V7a4 4 0 018 0v4"/></symbol>
+    <symbol id="i-target" viewBox="0 0 24 24"><path d="M12 4a8 8 0 100 16 8 8 0 000-16zM12 9a3 3 0 100 6 3 3 0 000-6z"/></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></symbol>
+    <symbol id="i-fwd" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></symbol>
     <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0M14 4v4M8 10v4M16 16v4"/></symbol>
   </defs>
 </svg>
@@ -109,11 +113,28 @@
           <li id="btnDupes" title="重複・ほぼ同じ動きのクリップを探す（コピー・左右反転・速さだけ違うものなど。選んでいる棚と名前の絞り込みの中から）"><svg class="i"><use href="#i-copy"/></svg><span class="nm">重複を探す</span></li>
         </ul></div>
     </nav>
+    <div id="skels" class="tilegrid side hidden"></div>
     <div class="panel-foot muted" id="clipCount"></div>
   </section>
 
   <!-- 中央: ビューポートとタイムライン -->
   <section id="center">
+    <!-- 検索バー: 何を基準に探すか（タブ）・起点・条件の要約。細かい条件は「詳細」の引き出しに -->
+    <div id="qbar">
+      <div class="qtabs" role="radiogroup">
+      <label title="範囲を選んで、似た動きを探す"><input type="radio" name="mode" value="similar" checked><svg class="i"><use href="#i-range"/></svg><span>似た動き</span><i class="has"></i></label>
+      <label title="ポーズを順番どおりに満たす動きを探す"><input type="radio" name="mode" value="poses"><svg class="i"><use href="#i-poses"/></svg><span>ポーズ</span><i class="has"></i></label>
+      <label title="手先・足先などの通り道を描いて探す"><input type="radio" name="mode" value="trajectory"><svg class="i"><use href="#i-curve"/></svg><span>軌跡</span><i class="has"></i></label>
+      <label title="開いているクリップの末尾（冒頭）に自然につながるクリップを探す"><input type="radio" name="mode" value="transition"><svg class="i"><use href="#i-link"/></svg><span>接続</span><i class="has"></i></label>
+      <label title="タグと数値の条件だけで探す"><input type="radio" name="mode" value="filter"><svg class="i"><use href="#i-filter"/></svg><span>条件</span><i class="has"></i></label>
+      </div>
+      <div id="qOrigin" class="qbase"></div>
+      <div id="qChips" class="qchips"></div>
+      <span class="spacer"></span>
+      <span id="searchMsg" class="muted small"></span>
+      <button id="btnQMore" class="btn more" title="検索の条件を開く・閉じる（Q）"><svg class="i"><use href="#i-sliders"/></svg><span>詳細</span><svg class="i chev"><use href="#i-chev"/></svg></button>
+      <button id="btnSearch" class="btn primary"><svg class="i"><use href="#i-search"/></svg><span>検索</span><kbd>Ctrl+Enter</kbd></button>
+    </div>
     <div id="viewport">
       <canvas id="gl"></canvas>
       <div id="labels"></div>
@@ -128,8 +149,6 @@
         <label class="tog cmp" title="比較: 左右反転で見つかった結果を反転して表示"><input type="checkbox" id="optMirror" checked><svg class="i"><use href="#i-mirror"/></svg></label>
         <button id="btnEndCompare" class="icon-btn sm hidden" title="比較・つないだプレビューをやめて、クリップだけを表示する"><svg class="i"><use href="#i-x"/></svg></button>
       </div>
-      <div id="tiles" class="tilegrid hidden"></div>
-      <div id="skels" class="tilegrid hidden"></div>
       <div id="review" class="tilegrid hidden">
         <div class="gridhead">
           <select id="reviewTag" title="タグで絞る"></select>
@@ -174,62 +193,14 @@
           <div id="mapHover" class="tile hidden"><canvas></canvas><div class="cap"><div class="top"><span class="name"></span></div><div class="sub"></div></div></div>
         </div>
       </div>
-      <div id="vpEmpty"><svg class="i big"><use href="#i-logo"/></svg><div>クリップを選んでください</div></div>
-    </div>
-    <div id="timeline">
-      <div class="splitter h" data-split="timeline" title="ドラッグでタイムラインの高さを変える（ダブルクリックで元の高さ）"></div>
-      <div class="tl-controls">
-        <div class="btngroup">
-          <button id="btnFirst" class="icon-btn sm" title="先頭（Home）"><svg class="i"><use href="#i-first"/></svg></button>
-          <button id="btnPrev" class="icon-btn sm" title="1 コマ戻る（←）"><svg class="i"><use href="#i-prev"/></svg></button>
-          <button id="btnPlay" class="icon-btn play" title="再生・停止（Space）"><svg class="i"><use href="#i-play"/></svg></button>
-          <button id="btnNext" class="icon-btn sm" title="1 コマ進む（→）"><svg class="i"><use href="#i-next"/></svg></button>
-          <button id="btnLast" class="icon-btn sm" title="最後（End）"><svg class="i"><use href="#i-last"/></svg></button>
+      <!-- 検索の条件（詳細）。検索バーから下に開く -->
+      <div id="qdrawer" class="hidden">
+        <div class="dhead"><span id="qdTitle"></span><span class="spacer"></span>
+          <label class="tog" title="開いたままにする（検索しても閉じない）"><input type="checkbox" id="optQPin"><svg class="i"><use href="#i-pin"/></svg></label>
+          <button id="btnQClose" class="icon-btn xs" title="閉じる（Q・Esc）"><svg class="i"><use href="#i-x"/></svg></button>
         </div>
-        <input id="frameInput" type="number" step="1" title="フレーム">
-        <span id="frameInfo" class="muted mono"></span>
-        <span class="spacer"></span>
-        <div class="rangefield" title="範囲（I・O で今のフレームを開始・終了に。Esc で消す）">
-          <svg class="i"><use href="#i-range"/></svg>
-          <input id="rangeStart" type="number" step="1" placeholder="開始">
-          <input id="rangeEnd" type="number" step="1" placeholder="終了">
-          <button id="btnClearRange" class="icon-btn xs" title="範囲を消す（Esc）"><svg class="i"><use href="#i-x"/></svg></button>
-        </div>
-        <button id="btnPin" class="icon-btn sm" title="今のフレームをポーズにする（P）"><svg class="i"><use href="#i-pin"/></svg></button>
-        <label class="tog" title="ループ"><input type="checkbox" id="optLoop" checked><svg class="i"><use href="#i-loop"/></svg></label>
-        <select id="speed" title="再生の速さ">
-          <option value="0.25">¼×</option><option value="0.5">½×</option>
-          <option value="1" selected>1×</option><option value="2">2×</option>
-        </select>
-      </div>
-      <div id="tlMini" title="クリックかドラッグで移動（タイムラインを畳んでいるとき）"><div class="rng"></div><div class="head"></div></div>
-      <canvas id="tlCanvas"></canvas>
-    </div>
-  </section>
+        <div class="qcols">
 
-  <!-- 右: タブ -->
-  <section id="right" class="panel">
-    <div class="splitter v" data-split="right" title="ドラッグで幅を変える（ダブルクリックで元の幅。細くしきると畳みます）"></div>
-    <nav class="tabs">
-      <button data-tab="search" class="active" title="検索"><svg class="i"><use href="#i-search"/></svg><span>検索</span></button>
-      <button data-tab="results" title="結果"><svg class="i"><use href="#i-list"/></svg><span>結果</span><span id="resultCount" class="badge"></span></button>
-      <button data-tab="tags" title="タグ"><svg class="i"><use href="#i-tag"/></svg><span>タグ</span></button>
-      <button data-tab="cols" title="コレクション（見つけたクリップをまとめる箱）"><svg class="i"><use href="#i-star"/></svg><span>箱</span><span id="colCount" class="badge"></span></button>
-      <button data-tab="info" title="情報"><svg class="i"><use href="#i-info"/></svg><span>情報</span></button>
-    </nav>
-
-    <div class="tab active" id="tab-search">
-      <div class="seg4 seg5" role="radiogroup">
-        <label title="範囲を選んで、似た動きを探す"><input type="radio" name="mode" value="similar" checked><svg class="i"><use href="#i-range"/></svg><span>似た動き</span></label>
-        <label title="ポーズを順番どおりに満たす動きを探す"><input type="radio" name="mode" value="poses"><svg class="i"><use href="#i-poses"/></svg><span>ポーズ</span></label>
-        <label title="手先・足先などの通り道を描いて探す"><input type="radio" name="mode" value="trajectory"><svg class="i"><use href="#i-curve"/></svg><span>軌跡</span></label>
-        <label title="開いているクリップの末尾（冒頭）に自然につながるクリップを探す"><input type="radio" name="mode" value="transition"><svg class="i"><use href="#i-link"/></svg><span>接続</span></label>
-        <label title="タグと数値の条件だけで探す"><input type="radio" name="mode" value="filter"><svg class="i"><use href="#i-filter"/></svg><span>条件</span></label>
-      </div>
-
-      <section class="card" id="queryBox">
-        <div id="queryDesc" class="query"></div>
-      </section>
 
       <section class="card" id="posesBox">
         <div class="seg2" role="radiogroup">
@@ -275,16 +246,6 @@
           <summary><svg class="i"><use href="#i-sliders"/></svg>重み</summary>
           <div id="transWeights"></div>
         </details>
-        <div id="chainBox" class="hidden" data-fold>
-          <div class="card-head"><button class="fold" title="畳む・開く"><svg class="i"><use href="#i-chev"/></svg></button><svg class="i"><use href="#i-link"/></svg><span>つなぎの列</span>
-            <span class="spacer"></span>
-            <button id="btnChainPlay" class="icon-btn xs" title="列の全体をつないで再生"><svg class="i"><use href="#i-play"/></svg></button>
-            <button id="btnChainNext" class="icon-btn xs" title="列の最後の続きを探す（［今のフレームでつなぐ］なら、列を再生して最後の区間の今のフレームから）"><svg class="i"><use href="#i-search"/></svg></button>
-            <button id="btnChainPop" class="icon-btn xs" title="最後のクリップを外す"><svg class="i"><use href="#i-erase"/></svg></button>
-            <button id="btnChainClear" class="icon-btn xs" title="列を消す"><svg class="i"><use href="#i-x"/></svg></button>
-          </div>
-          <ul id="chainList" class="steps"></ul>
-        </div>
       </section>
 
       <section class="card" id="dollBox" data-fold>
@@ -364,16 +325,69 @@
         </details>
       </section>
 
-      <button id="btnSearch" class="btn primary wide big"><svg class="i"><use href="#i-search"/></svg><span>検索</span><kbd>Ctrl+Enter</kbd></button>
-      <div id="searchMsg" class="muted small center"></div>
+        </div>
+      </div>
+      <div id="vpEmpty"><svg class="i big"><use href="#i-logo"/></svg><div>クリップを選んでください</div></div>
     </div>
+    <div id="timeline">
+      <div class="splitter h" data-split="timeline" title="ドラッグでタイムラインの高さを変える（ダブルクリックで元の高さ）"></div>
+      <div class="tl-controls">
+        <div class="btngroup">
+          <button id="btnFirst" class="icon-btn sm" title="先頭（Home）"><svg class="i"><use href="#i-first"/></svg></button>
+          <button id="btnPrev" class="icon-btn sm" title="1 コマ戻る（←）"><svg class="i"><use href="#i-prev"/></svg></button>
+          <button id="btnPlay" class="icon-btn play" title="再生・停止（Space）"><svg class="i"><use href="#i-play"/></svg></button>
+          <button id="btnNext" class="icon-btn sm" title="1 コマ進む（→）"><svg class="i"><use href="#i-next"/></svg></button>
+          <button id="btnLast" class="icon-btn sm" title="最後（End）"><svg class="i"><use href="#i-last"/></svg></button>
+        </div>
+        <input id="frameInput" type="number" step="1" title="フレーム">
+        <span id="frameInfo" class="muted mono"></span>
+        <span class="spacer"></span>
+        <div class="rangefield" title="範囲（I・O で今のフレームを開始・終了に。Esc で消す）">
+          <svg class="i"><use href="#i-range"/></svg>
+          <input id="rangeStart" type="number" step="1" placeholder="開始">
+          <input id="rangeEnd" type="number" step="1" placeholder="終了">
+          <button id="btnClearRange" class="icon-btn xs" title="範囲を消す（Esc）"><svg class="i"><use href="#i-x"/></svg></button>
+        </div>
+        <button id="btnPin" class="icon-btn sm" title="今のフレームをポーズにする（P）"><svg class="i"><use href="#i-pin"/></svg></button>
+        <label class="tog" title="ループ"><input type="checkbox" id="optLoop" checked><svg class="i"><use href="#i-loop"/></svg></label>
+        <select id="speed" title="再生の速さ">
+          <option value="0.25">¼×</option><option value="0.5">½×</option>
+          <option value="1" selected>1×</option><option value="2">2×</option>
+        </select>
+      </div>
+      <div id="tlMini" title="クリックかドラッグで移動（タイムラインを畳んでいるとき）"><div class="rng"></div><div class="head"></div></div>
+      <canvas id="tlCanvas"></canvas>
+    </div>
+  </section>
 
-    <div class="tab" id="tab-results">
+  <!-- 右: タブ -->
+  <section id="right" class="panel">
+    <div class="splitter v" data-split="right" title="ドラッグで幅を変える（ダブルクリックで元の幅。細くしきると畳みます）"></div>
+    <nav class="tabs">
+      <button data-tab="results" class="active" title="結果"><svg class="i"><use href="#i-list"/></svg><span>結果</span><span id="resultCount" class="badge"></span></button>
+      <button data-tab="tags" title="タグ"><svg class="i"><use href="#i-tag"/></svg><span>タグ</span></button>
+      <button data-tab="cols" title="コレクション（見つけたクリップをまとめる箱）"><svg class="i"><use href="#i-star"/></svg><span>箱</span><span id="colCount" class="badge"></span></button>
+      <button data-tab="info" title="情報"><svg class="i"><use href="#i-info"/></svg><span>情報</span></button>
+    </nav>
+
+    <div class="tab active" id="tab-results">
+      <div id="resultQuery" class="rhead hidden"></div>
+      <div id="chainBox" class="hidden" data-fold>
+          <div class="card-head"><button class="fold" title="畳む・開く"><svg class="i"><use href="#i-chev"/></svg></button><svg class="i"><use href="#i-link"/></svg><span>つなぎの列</span>
+            <span class="spacer"></span>
+            <button id="btnChainPlay" class="icon-btn xs" title="列の全体をつないで再生"><svg class="i"><use href="#i-play"/></svg></button>
+            <button id="btnChainNext" class="icon-btn xs" title="列の最後の続きを探す（［今のフレームでつなぐ］なら、列を再生して最後の区間の今のフレームから）"><svg class="i"><use href="#i-search"/></svg></button>
+            <button id="btnChainPop" class="icon-btn xs" title="最後のクリップを外す"><svg class="i"><use href="#i-erase"/></svg></button>
+            <button id="btnChainClear" class="icon-btn xs" title="列を消す"><svg class="i"><use href="#i-x"/></svg></button>
+          </div>
+          <ul id="chainList" class="steps"></ul>
+        </div>
       <div class="row tight resulttools">
         <div id="resultHead" class="resulthead muted grow"></div>
         <label class="tog" title="タイルで一覧（簡易プレビュー。マウスを乗せると動きます）（T）"><input type="checkbox" id="optTiles"><svg class="i"><use href="#i-grid"/></svg></label>
       </div>
       <ul id="resultList" class="list results"></ul>
+      <div id="tiles" class="tilegrid side hidden"></div>
     </div>
 
     <div class="tab" id="tab-tags">
@@ -467,21 +481,22 @@
     <div class="dlg-title">操作方法</div>
     <table class="keys">
       <tr><th>視点</th><td>左ドラッグ 回転 ・ 中ドラッグ 移動 ・ 右ドラッグ／ホイール ズーム ・ F 体に合わせる</td></tr>
-      <tr><th>棚</th><td>左は「どこを探すか」の棚です。すべてのクリップ・インデックス・骨格・タグ・箱を選ぶと、その中のクリップを［結果］に並べます。選んでいる棚をもう一度押すと外れます（すべてのクリップに戻る）。上の欄で名前で絞れます（Esc で消す）。検索の履歴（＋で保存）・分布マップ・重複を探すも左にあります。右は「何を探すか」の条件と結果です</td></tr>
-      <tr><th>画面</th><td>[ 左の棚 ・ ] 右のパネル ・ L タイムライン ・ \ すべてを表示・隠す（3D を広く）。タイムラインを畳むと、再生の操作と細い帯だけが残ります。パネルの縁・タイムラインの上の縁をドラッグで幅・高さ（ダブルクリックで元に。細くしきると畳みます）。畳んだ右のパネルは、タブのアイコンで開きます。カードの ⌄ で畳めます。幅と畳んだ状態は次に開いたときも残ります。結果のタイル・分布マップ・骨格の一覧・提案の確認は 1 つずつ重ねて出し、別のものを開くと前のものは閉じます。クリップや結果を開くと、重ねたものは閉じます。比較・つないだプレビューは右上の × でやめられます。インデックスの作成・自動タグなどの裏の処理は、上のバーに進み具合（済んだ数 / 全体）を出し、検索や読み込みで待つあいだは動く帯を出します。インデックスを開き直すと、前の結果・比較・つなぎの列・ポーズ・棚の選択・分布マップの選択は消えます（人形・描いた軌跡・数値の条件・重みは残ります）</td></tr>
+      <tr><th>棚</th><td>左は「どこを探すか」の棚です。すべてのクリップ・インデックス・骨格・タグ・箱を選ぶと、その中のクリップを［結果］に並べます。選んでいる棚をもう一度押すと外れます（すべてのクリップに戻る）。上の欄で名前で絞れます（Esc で消す）。検索の履歴（＋で保存）・分布マップ・重複を探すも左にあります。中央の上は「何を探すか」の検索バー、右は結果です</td></tr>
+      <tr><th>画面</th><td>[ 左の棚 ・ ] 右のパネル ・ L タイムライン ・ \ すべてを表示・隠す（3D を広く）。タイムラインを畳むと、再生の操作と細い帯だけが残ります。パネルの縁・タイムラインの上の縁をドラッグで幅・高さ（ダブルクリックで元に。細くしきると畳みます）。畳んだ右のパネルは、タブのアイコンで開きます。カードの ⌄ で畳めます。幅と畳んだ状態は次に開いたときも残ります。分布マップ・提案の確認は 1 つずつ重ねて出し、別のものを開くと前のものは閉じます。クリップや結果を開くと、重ねたものは閉じます。結果のタイルは右、骨格の一覧は左のパネルに出します。比較・つないだプレビューは右上の × でやめられます。インデックスの作成・自動タグなどの裏の処理は、上のバーに進み具合（済んだ数 / 全体）を出し、検索や読み込みで待つあいだは動く帯を出します。インデックスを開き直すと、前の結果・比較・つなぎの列・ポーズ・棚の選択・分布マップの選択は消えます（人形・描いた軌跡・数値の条件・重みは残ります）</td></tr>
       <tr><th>再生</th><td>Space 再生・停止 ・ ← → 1 コマ ・ Home／End 先頭・最後</td></tr>
       <tr><th>範囲</th><td>タイムラインの下の段をドラッグ（Shift+ドラッグでも）・ I／O 開始・終了 ・ Esc 消す</td></tr>
-      <tr><th>検索</th><td>Ctrl+Enter 検索 ・ P 今のフレームをポーズに ・ T 結果をタイルで</td></tr>
+      <tr><th>検索</th><td>Ctrl+Enter 検索 ・ Q 条件（詳細）を開く・閉じる ・ P 今のフレームをポーズに ・ T 結果をタイルで。中央の上の検索バーのタブで探し方を選びます（切り替えても入力は残ります）。鍵の印が起点（似た動き・接続の元）で、棚・一覧から開いたクリップが起点になり、検索の結果を開いても変わりません。変えるときは起点の ◎（今開いているもの）か、結果の行の ◎（ここから探す）</td></tr>
+      <tr><th>結果</th><td>見出しに、その結果を出した条件と時刻を出します。‹ › 前後の検索の結果 ・ ↺ その条件を検索バーに戻す ・ ▷ 起点を開く。検索バーの条件を変えると「条件が変わっています」と出ます（［更新］で検索し直すまで、結果はそのまま）</td></tr>
       <tr><th>人形</th><td>末端・関節をドラッグ ・ 白い球（ハブ）で全体 ・ Enter ポーズに足す ・ Ctrl+Z 戻す</td></tr>
       <tr><th>軌跡</th><td>［描く］で人形の前をドラッグ（描いた順が時間の順）。結果では描いた線＝紫、実際の通り道＝橙</td></tr>
       <tr><th>色</th><td><span class="sw" style="background:#4aa3ff"></span>左 <span class="sw" style="background:#ff5a5a"></span>右 <span class="sw" style="background:#ffd24a"></span>中央 <span class="sw" style="background:#fff"></span>ハブ ・ クエリ<span class="sw" style="background:#7fc0ff"></span> 結果<span class="sw" style="background:#ffb366"></span> ・ タグ 人<span class="sw" style="background:#49b36b"></span> 自動<span class="sw" style="background:#6f6f6f"></span> 提案<span class="sw" style="background:#9168cc"></span></td></tr>
-      <tr><th>接続</th><td>［検索］の［接続］で、開いているクリップの末尾（［前につなぐ］なら冒頭）に自然につながるクリップを探します。順位は姿勢・速さ（末端の動きの向き）・移動（進む速さ・旋回・加速）・接地の差の合計で、つなぎ目の補正をしない相性で決めます。［今のフレームでつなぐ］でタイムラインの今のフレームから、［候補の途中にも入る］で候補の途中の一番つながるフレームへつなぎます。末端は役割（脚・腕・頭、左右）で対応させるので、背骨や首の骨の数・末端の数が違う骨格どうしでも比べます。結果をクリックするとつないで再生し（つなぎ目までが青、後が橙。タイムラインの帯がブレンドの区間。骨格が違えばつなぎ目で切り替わります）、脚の数が違うなど末端が対応しないときは並べて再生します。［絞り込み］にタグを入れると、そのタグの区間の頭（［候補の途中にも入る］なら区間の中、［前につなぐ］なら区間の終わり）でつながる候補だけを探します。結果の ＋ で候補を「つなぎの列」に足すと、その続きをすぐ探します（何本でも続けられます）。列は［検索］タブで、全体の再生（▶）・続きを探す・最後を外す・消すができます。参考の FBX（ドロップ・Ctrl+O）は、［接続］を選んでいればつながる候補を探します。位置を合わせる基準は［基準］で選べます（接地している足: つなぎ目で着いている足を滑らせない／両足の中心／腰）。ブレンドと位置合わせはプレビューだけの補正で、元のクリップは変えません。</td></tr>
+      <tr><th>接続</th><td>検索バーの［接続］で、起点のクリップの末尾（［前につなぐ］なら冒頭）に自然につながるクリップを探します。順位は姿勢・速さ（末端の動きの向き）・移動（進む速さ・旋回・加速）・接地の差の合計で、つなぎ目の補正をしない相性で決めます。［今のフレームでつなぐ］でタイムラインの今のフレームから、［候補の途中にも入る］で候補の途中の一番つながるフレームへつなぎます。末端は役割（脚・腕・頭、左右）で対応させるので、背骨や首の骨の数・末端の数が違う骨格どうしでも比べます。結果をクリックするとつないで再生し（つなぎ目までが青、後が橙。タイムラインの帯がブレンドの区間。骨格が違えばつなぎ目で切り替わります）、脚の数が違うなど末端が対応しないときは並べて再生します。［絞り込み］にタグを入れると、そのタグの区間の頭（［候補の途中にも入る］なら区間の中、［前につなぐ］なら区間の終わり）でつながる候補だけを探します。結果の ＋ で候補を「つなぎの列」に足すと、その続きをすぐ探します（何本でも続けられます）。列は［結果］の上の「つなぎの列」で、全体の再生（▶）・続きを探す・最後を外す・消すができます。参考の FBX（ドロップ・Ctrl+O）は、［接続］を選んでいればつながる候補を探します。位置を合わせる基準は［基準］で選べます（接地している足: つなぎ目で着いている足を滑らせない／両足の中心／腰）。ブレンドと位置合わせはプレビューだけの補正で、元のクリップは変えません。</td></tr>
       <tr><th>箱</th><td>結果の ☆ か B キーで、クリップの区間をコレクション（箱）に入れます。インデックスのフォルダに保存するので、フォルダごと共有できます。</td></tr>
       <tr><th>続ける</th><td>結果の虫めがねで、その区間に似たものを続けて探します。左の棚の「検索の履歴」で前の検索をもう一度（＋で保存）。</td></tr>
       <tr><th>骨格</th><td>左の棚の［骨格］は、人型（脚 2 本・腕 2 本・頭・縦の胴）・準人型（尾・翼・追加の腕がある、比率が大きく違う、決めきれない）・非人型（脚が 0 本か 3 本以上、腕が無い、胴が水平など）の区分ごとにまとめてあります。骨の構造で判定し、ファイル名・フォルダ名の言葉（human・dog・werewolf など）も使います。構造と名前が食い違うときは準人型にします。指・顔・髪・スカートの骨のあるなしでは区分は変わりません。最初の姿勢が四つん這いでも、前の 2 本の先の骨が手・腕の名前（Hand・Arm・Wrist など）なら準人型にします。行にマウスを乗せると理由が出ます。直すときは、クリップを開いて［情報］の［区分］で選びます（その骨格のクリップすべてに効きます。［自動］で判定に戻ります）。</td></tr>
       <tr><th>整理</th><td>［タグ］の［提案をまとめて確認］で提案をタイルで並べて採用・却下します。左の［道具］の［重複を探す］で、ほぼ同じ動きのクリップの組を探します（棚と名前で絞っていればその中から）。</td></tr>
-      <tr><th>参考</th><td>FBX を画面にドロップするか Ctrl+O で選ぶと、その動き全体に似た区間を探します。［検索］で［接続］を選んでいれば、その FBX につながる候補を探します（インデックスには入れません）。次の参考の FBX を読むと、前のものは一覧から外れます。</td></tr>
-      <tr><th>一覧</th><td>［結果］の右上のタイルのアイコン（T）で、結果を小さなプレビューで並べます。マウスを乗せると一致した区間を繰り返し、線は手先・足先の通り道です。クリックで並べて再生します。</td></tr>
+      <tr><th>参考</th><td>FBX を画面にドロップするか Ctrl+O で選ぶと、その動き全体に似た区間を探します。検索バーで［接続］を選んでいれば、その FBX につながる候補を探します（インデックスには入れません）。次の参考の FBX を読むと、前のものは一覧から外れます。</td></tr>
+      <tr><th>一覧</th><td>［結果］の右上のタイルのアイコン（T）で、結果を右のパネルの中に小さなプレビューで並べます。マウスを乗せると一致した区間を繰り返し、線は手先・足先の通り道です。クリックすると、タイルを出したまま中央で並べて再生します。タイルにしていない一覧（結果・箱）でも、行にマウスを乗せると同じプレビューを横に出します。</td></tr>
       <tr><th>地図</th><td>左の［道具］の［分布マップ］（M）で、すべてのクリップを動きの特徴で平面に並べます。点にマウスを乗せると動きを再生、クリックで選択（Shift・Ctrl で追加）、何もないところをドラッグで囲んで選択、ダブルクリックで開きます。ホイールでズーム、右・中ドラッグで移動、F で全体。選ぶと左下に本数・タグの割合・代表（▼）・全体と比べた特徴が出て（× か Esc で選択を外す。何も選んでいなければ Esc で閉じる）、［似たもの］（G）で選んだ群に近いクリップを結果に並べます（平面ではなく特徴の要約で比べます）。選んでいる棚と名前の絞り込みに入らない点は薄く（右上の凡例の［絞り込みを外す］で戻す）、今の結果は輪で表示します。近い点ほど特徴が似ていますが、平面にすると情報が落ちるので、似ているかは検索と再生で確かめてください。軸の名前をクリックすると、その軸に効いている特徴と寄与率が出ます。［離れた点］で、ほかから離れたクリップ（珍しい動き、または読み込み・骨格の判定の失敗）を結果に並べ、「色: 離れ具合」で地図の上でも見られます。軸は一度作ると保存し、クリップを足しても点の位置は変わりません（↺ で作り直し）。</td></tr>
       <tr><th>複数</th><td>上のバーの重ねたアイコンで、インデックスを足してまとめて検索できます。結果の色付きの印が、どのインデックスのクリップかを表します。</td></tr>
       <tr><th>数字</th><td>結果のスコアは小さいほど似ています。物差しは検索の種類（似た動き・ポーズ・軌跡など）とクエリごとに違うので、同じ検索の結果どうしでだけ比べてください。タグの提案の一致度（%）は、ほかのクリップと比べてどれだけ近いかを表す相対的な値で、正しい確率ではありません。</td></tr>
