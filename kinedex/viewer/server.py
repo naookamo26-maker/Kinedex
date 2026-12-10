@@ -299,6 +299,19 @@ class App(object):
         """クリップ名 → (インデックスのラベル, 元の名前)。インデックスが 1 つなら (None, 名前)。"""
         return self.index.source_of(name) if self.multi else (None, name)
 
+    def _with_stats(self, res):
+        """結果の区間の数値（長さ・移動距離・移動の向きなど）を付ける。結果を並び替えるため"""
+        for r in res:
+            try:
+                c = self.get_clip(r["clip"])
+                fps = float(c.meta["fps"])
+                a = int(round(r["start_sec"] * fps))
+                b = max(int(round(r["end_sec"] * fps)) + 1, a + 2)
+                r["stats"] = qy.clip_stats(c.slice(a, b) if len(c) >= 2 else c)
+            except Exception:       # 短すぎる区間など。並び替えでは後ろに回す
+                r["stats"] = None
+        return res
+
     def _with_source(self, res):
         if self.multi:
             for r in res:
@@ -809,7 +822,7 @@ class App(object):
                                     exclude=p.get("exclude") or None,
                                     include=self._patterns(self._include_names(p)) or p.get("include") or None,
                                     per_clip=int(p.get("per_clip", 2)))
-        return {"results": self._with_source(res), "seconds": time.time() - t0, "query_frames": len(q)}
+        return {"results": self._with_source(self._with_stats(res)), "seconds": time.time() - t0, "query_frames": len(q)}
 
     def search_poses(self, p):
         idx = self._need_index()
@@ -825,7 +838,7 @@ class App(object):
                                   same_skeleton=self._same(p.get("skeleton")),
                                   velocity_weight=float(p.get("velocity_weight", 0.3)),
                                   include=self._patterns(self._include_names(p)))
-        return {"results": self._with_source(res), "seconds": time.time() - t0}
+        return {"results": self._with_source(self._with_stats(res)), "seconds": time.time() - t0}
 
     # ---- 人形 ------------------------------------------------------------
     @staticmethod
@@ -850,7 +863,7 @@ class App(object):
                                        top=int(p.get("top", 20)), weights=self._weights(p.get("weights")),
                                        mirror=bool(p.get("mirror", True)), same_skeleton=self._same(p.get("skeleton")),
                                        include=self._patterns(self._include_names(p)))
-        return {"results": self._with_source(res), "seconds": time.time() - t0}
+        return {"results": self._with_source(self._with_stats(res)), "seconds": time.time() - t0}
 
     def search_trajectory(self, p):
         idx = self._need_index()
@@ -863,7 +876,7 @@ class App(object):
                                        view=p.get("view", "front"), duration=(float(dur[0]), float(dur[1])),
                                        position=bool(p.get("position", True)), top=int(p.get("top", 20)),
                                        mirror=bool(p.get("mirror", True)), include=self._include_names(p))
-        return {"results": self._with_source(res), "seconds": time.time() - t0}
+        return {"results": self._with_source(self._with_stats(res)), "seconds": time.time() - t0}
 
     def search_transition(self, p):
         """接続候補: p["clip"] の後（direction=next）か前（prev）につながるクリップ。外部のクリップもクエリにできる。"""
@@ -888,7 +901,7 @@ class App(object):
             fr, fps = c.src_frames, float(c.meta["fps"])
             a, b = (r["frame"], len(fr) - 1) if p.get("direction", "next") == "next" else (0, r["frame"])
             r.update(start=float(fr[a]), end=float(fr[b]), start_sec=a / fps, end_sec=b / fps, score=r["cost"])
-        return {"results": self._with_source(res), "seconds": time.time() - t0,
+        return {"results": self._with_source(self._with_stats(res)), "seconds": time.time() - t0,
                 "parts": [{"key": k, "label": tr.PART_NAMES[k], "weight": tr.DEFAULT_WEIGHTS[k]} for k in tr.PARTS]}
 
     @staticmethod

@@ -615,6 +615,26 @@ def test_map(idx, root):
     check(time.time() - t0 < 10, "3000 本でも速く並べられる（%.2f 秒）" % (time.time() - t0))
 
 
+def test_stats_direction():
+    print("[移動の向き・向こう側の範囲の条件]")
+
+    class Fake:
+        def __init__(self, fwd, left):
+            self.F = np.zeros((61, ms.NF), np.float32)
+            self.F[:, 0], self.F[:, 1] = fwd, left
+            self.meta = {"fps": 30.0, "n_lower": 2}
+
+    d = {k: qy.clip_stats(Fake(*v))["direction"] for k, v in
+         {"前": (1, 0), "左": (0, 1), "右": (0, -1), "後ろ": (-1, 0), "その場": (0.01, 0)}.items()}
+    check(abs(d["前"]) < 1 and abs(d["左"] - 90) < 1 and abs(d["右"] + 90) < 1 and abs(abs(d["後ろ"]) - 180) < 1,
+          "前 0・左 +90・右 −90・後ろ ±180 度")
+    check(d["その場"] is None, "ほとんど動かないときは値なし")
+    back = {"direction": [135, -135]}
+    check(qy._match({"direction": 179.0}, back) and qy._match({"direction": -170.0}, back)
+          and not qy._match({"direction": 0.0}, back), "最小 > 最大は向こう側（後ろ）")
+    check(not qy._match({"direction": None}, {"direction": [-45, 45]}), "値なしは条件に合わない")
+
+
 def test_window_min():
     print("[区間の最小（複数ポーズの検索の DP）]")
     rng = np.random.default_rng(0)
@@ -811,6 +831,7 @@ def main():
         idx = ms.MotionIndex(os.path.join(root, "index"))
         test_storage(root, os.path.join(root, "index"))
         test_window_min()
+        test_stats_direction()
         test_search(idx)
         test_poses(idx)
         test_tags(idx)

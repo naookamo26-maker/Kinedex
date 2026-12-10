@@ -176,6 +176,9 @@ class ViewerApiTest(unittest.TestCase):
         r = self.api("search/similar", {"clip": "heroA/punch.fbx", "start": 20, "end": 60, "top": 10})
         names = [x["clip"] for x in r["results"]]
         self.assertIn("heroB/punch.fbx", names[:4])
+        st = r["results"][0]["stats"]                  # 並び替えのため、区間の数値が付く
+        self.assertEqual(set(st), set(qy.STAT_KEYS))
+        self.assertLess(abs(st["duration"] - (r["results"][0]["end_sec"] - r["results"][0]["start_sec"])), 0.1)
         r2 = self.api("search/similar", {"clip": "heroA/punch.fbx", "start": 20, "end": 60, "skeleton": "other",
                                          "weights": {"移動": 2.0}})
         self.assertTrue(all(not x["same_skeleton"] for x in r2["results"]))
