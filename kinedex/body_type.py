@@ -35,6 +35,9 @@ except ImportError:  # 同じフォルダに置いてスクリプトとして使
 HUMAN, SEMI, OTHER = "human", "semi", "other"
 TYPES = (HUMAN, SEMI, OTHER)
 LABELS = {HUMAN: "人型", SEMI: "準人型", OTHER: "非人型"}
+# 絞り込みで選ぶまとまり（区分そのものは分けたまま、人型には準人型を含めて選べるようにする）
+GROUPS = {"humanlike": (HUMAN, SEMI), HUMAN: (HUMAN,), SEMI: (SEMI,), OTHER: (OTHER,)}
+GROUP_LABELS = {"humanlike": "人型（準人型を含む）", HUMAN: "人型", SEMI: "準人型", OTHER: "非人型"}
 VERSION = 1                       # body_types.json の形式
 FILE_NAME = "body_types.json"
 
