@@ -414,7 +414,7 @@ body.dollview #tlMini { visibility: hidden; }
 [data-fold].folded > .card-head { margin-bottom: 0; }
 body.dollview .tl-controls > :not(.spacer) { visibility: hidden; }   /* 人形の編集中は再生の操作を使わない */
 
-/* 左の棚 */
+/* 左のライブラリ */
 .shelves { flex: 1; min-height: 0; overflow-y: auto; padding: 0 6px 8px; }
 .shelf-grp { margin-top: 8px; }
 .shelf-grp > .card-head { margin: 0 2px 2px; font-size: 11px; color: var(--text-faint); }

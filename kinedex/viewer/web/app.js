@@ -101,7 +101,7 @@ const S = {
   statCache: null,
   joined: null,           // つないだプレビュー {seam: つなぎ目（元の最後のフレーム）, blend: [開始, 終了]}
   base: null,             // 最後に 1 本だけで開いたクリップの名前（比較・つないだプレビューをやめたときに戻る先）
-  origin: null,           // 検索の起点 {clip, range, frame} / {chain: true}。結果を開いても変わらない（棚から開く・◎・ここから探すで変わる）
+  origin: null,           // 検索の起点 {clip, range, frame} / {chain: true}。結果を開いても変わらない（ライブラリから開く・◎・ここから探すで変わる）
   originLive: false,      // ビューポートに起点のクリップそのものを出している（範囲・今のフレームを起点に写す）
   nav: { list: [], pos: -1 },  // 操作の履歴（‹ › で行き来する）。結果の一覧を出す・結果を選ぶたびに足す {q, results, sel, shelf, at}
 };
@@ -649,7 +649,7 @@ function updateFrameUI() {
 // ---------------------------------------------------------------------------
 //  クリップを開く・比較
 // ---------------------------------------------------------------------------
-// opts.origin: 起点にするか（省略時は、検索の結果ではなく棚・一覧から開いたときだけ起点にする）
+// opts.origin: 起点にするか（省略時は、検索の結果ではなくライブラリ・一覧から開いたときだけ起点にする）
 // ビューポートに出すものを変える操作の番号。読み込みを待つあいだにほかの操作（別の結果・モードの切り替え・人形・
 // インデックスの開き直し）があったら、待っていた古い操作は何もせずにやめる（後から古いものが出て、画面に残らないように）
 let viewSeq = 0;
@@ -1151,7 +1151,7 @@ async function refreshState() {
   MP.data = null;                 // 開き直し・作成のあとは点を取り直す（軸は保存したものを使う）
   if (MP.open) await loadMap();
 }
-const SHELF = { kind: 'all', value: '' };          // 選んでいる棚
+const SHELF = { kind: 'all', value: '' };          // ライブラリで選んでいるもの
 function shelfHas(c, kind = SHELF.kind, value = SHELF.value) {
   if (kind === 'src') return c.source === value;
   if (kind === 'skel') return c.signature === value;
@@ -1257,7 +1257,7 @@ $('shelves').addEventListener('click', (e) => {
   const li = e.target.closest('.shelf-list li[data-kind]'); if (!li) return;
   const { kind, value } = li.dataset, listing = S.query?.mode === 'shelf' || S.query?.mode === 'collection';
   if (!$('skels').classList.contains('hidden')) showSkels(false);      // 骨格の一覧から棚を選ぶのと同じに、一覧を閉じる
-  // 選んでいる棚をもう一度押すと外す（結果がほかの検索に変わっていれば、その棚をもう一度並べる）
+  // ライブラリで選んでいるものをもう一度押すと外す（結果がほかの検索に変わっていれば、その棚をもう一度並べる）
   if (kind !== 'all' && SHELF.kind === kind && SHELF.value === value && listing) return setShelf('all');
   setShelf(kind, value);
 });
@@ -1303,7 +1303,7 @@ function weights() {
   return w;
 }
 // ---- 起点: 似た動き・接続の検索の元になるクリップと範囲。結果を開いても変わらない ----
-// 棚・一覧から開いたクリップは起点になる。検索の結果（比較・つないだプレビュー）を開いても起点は変わらず、
+// ライブラリ・一覧から開いたクリップは起点になる。検索の結果（比較・つないだプレビュー）を開いても起点は変わらず、
 // 変えるときは検索バーの ◎（今開いているもの）か、結果の「ここから探す」で明示する
 const isSearchQuery = (q) => !!q && !['shelf', 'filter', 'collection', 'map'].includes(q.mode);
 const sameRange = (a, b) => (!a && !b) || (!!a && !!b && a[0] === b[0] && a[1] === b[1]);
@@ -1371,7 +1371,7 @@ function renderQueryDesc() {
     html = `${icon('lock')}<span class="ql">起点</span><span class="q" title="${esc(o.clip)}">${esc(clipLabel(o.clip))}</span><span class="qs">${sub}</span>${pick}`;
   }
   el.innerHTML = html; el.classList.toggle('empty', empty);
-  el.title = md === 'similar' || md === 'transition' ? '検索の起点です。結果を開いても変わりません（棚から開いたクリップ・◎・結果の「ここから探す」で変わります）' : '';
+  el.title = md === 'similar' || md === 'transition' ? '検索の起点です。結果を開いても変わりません（ライブラリから開いたクリップ・◎・結果の「ここから探す」で変わります）' : '';
   // 条件の要約
   const chips = [];
   if (md === 'transition') { chips.push(transDir() === 'next' ? '後につなぐ' : '前につなぐ'); if ($('transAnywhere').checked) chips.push('途中にも入る'); }
@@ -1664,7 +1664,7 @@ for (const id of ['qdrawer', 'qbar']) {
 }
 
 // ---------------------------------------------------------------------------
-//  重複・ほぼ同じ動きのクリップ（棚と名前で絞っていれば、その中から探す）
+//  重複・ほぼ同じ動きのクリップ（ライブラリと名前で絞っていれば、その中から探す）
 // ---------------------------------------------------------------------------
 $('btnDupes').onclick = () => guard(async () => {
   const vis = (S.visibleClips || []).filter((c) => !c.external);
@@ -1919,12 +1919,12 @@ function renderResultsBody() {
   const q = S.query;
   if (!q) {
     $('resultHead').innerHTML = ''; $('resultHead').title = '';
-    $('resultList').innerHTML = '<li class="muted">左の棚を選ぶか、検索してください</li>';
+    $('resultList').innerHTML = '<li class="muted">左のライブラリで選ぶか、検索してください</li>';
     return;
   }
   if (q.mode === 'shelf') {
     $('resultHead').innerHTML = `${icon(q.icon || 'list')} ${esc(q.desc)} ・ ${q.total} 本` + (q.total > S.results.length ? `<span class="muted small">（先頭の ${S.results.length} 本。名前で絞ってください）</span>` : '');
-    $('resultHead').title = '左の棚の中のクリップです。名前の欄で絞れます。クリックで開きます';
+    $('resultHead').title = '左のライブラリで選んだクリップです。名前の欄で絞れます。クリックで開きます';
     $('resultList').innerHTML = S.results.map((r, i) => {
       const c = S.clipsByName.get(r.clip) || { user_tags: [], auto_tags: [] };
       const chips = [...(c.external ? ['<span class="chip ext">外部</span>'] : []), ...c.user_tags.map((t) => `<span class="chip user">${esc(t)}</span>`),
@@ -1932,7 +1932,7 @@ function renderResultsBody() {
       return `<li data-i="${i}" class="${i === S.selResult ? 'sel' : ''}">
       <div class="top"><span class="dot" style="background:${sigColor(c.signature)}"></span>${srcChip(r.source)}<span class="name" title="${esc(r.file || '')}">${esc(shortName(r))}</span><span class="rowacts">${resultActs()}</span></div>
       <div class="sub"><span>${(r.end_sec - r.start_sec).toFixed(1)}s</span>${chips.slice(0, 4).join('')}${chips.length > 4 ? `<span class="chip more">+${chips.length - 4}</span>` : ''}</div></li>`;
-    }).join('') || '<li class="muted">この棚にクリップはありません</li>';
+    }).join('') || '<li class="muted">ここにクリップはありません</li>';
     return;
   }
   if (q.mode === 'filter' || q.mode === 'collection' || q.mode === 'map') {
@@ -2373,8 +2373,8 @@ function drawMap() {
     : l.color ? `<div class="lg"><span class="dot" style="background:${l.color}"></span><span class="ellipsis">${esc(l.label)}</span>${l.n != null ? `<span class="n">${l.n}</span>` : ''}</div>`
       : `<div class="muted">${esc(l.label)}</div>`).join('') +
     (inRes.size ? `<div class="lg"><span class="dot" style="background:none;border:1.5px solid ${pal.r}"></span><span>今の結果</span></div>` : '') +
-    (filtered ? `<div class="lg"><span class="dot" style="background:${pal.dim}"></span><span>棚・名前の絞り込みの外</span></div>` +
-      `<div class="lg"><a data-act="unshelf" title="左の棚と名前の絞り込みを外して、すべての点を濃くする（棚の「すべてのクリップ」と同じ）">${icon('x')}絞り込みを外す</a></div>` : '');
+    (filtered ? `<div class="lg"><span class="dot" style="background:${pal.dim}"></span><span>ライブラリ・名前の絞り込みの外</span></div>` +
+      `<div class="lg"><a data-act="unshelf" title="左のライブラリと名前の絞り込みを外して、すべての点を濃くする（ライブラリの「すべてのクリップ」と同じ）">${icon('x')}絞り込みを外す</a></div>` : '');
 }
 $('mapLegend').addEventListener('click', (e) => { if (e.target.closest('[data-act=unshelf]')) clearShelf(); });
 // 点の選択を外す（Esc・× でも）
