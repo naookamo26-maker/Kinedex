@@ -30,6 +30,8 @@ STAT_DEFS = [
     ("speed_mean", "移動の速さ（平均）", "体格/秒", "ハブの水平の速さの平均"),
     ("speed_max", "移動の速さ（最大）", "体格/秒", "ハブの水平の速さの最大（0.3 秒でならす）"),
     ("distance", "移動距離", "体格", "ハブが水平に動いた道のり"),
+    ("direction", "移動の向き", "度", "体の向きに対して動いた向き。0 = 前、+90 = 左、−90 = 右、±180 = 後ろ。"
+                                    "ほとんど動かないときは値なし。最小が最大より大きいと、その外側（135〜−135 で後ろ）"),
     ("turn", "旋回（向きの変化）", "度", "向きの変化の合計。左回り = +、右回り = −"),
     ("turn_abs", "旋回（向きの変化の大きさ）", "度", "左右を問わない向きの変化の合計"),
     ("jump_height", "ジャンプの高さ", "体格", "ハブの高さの最大 − ふだんの高さ（中央値）"),
@@ -45,6 +47,17 @@ def _smooth(x, k):
         return x
     c = np.cumsum(np.concatenate([[0.0], np.pad(x, (k // 2, k - 1 - k // 2), mode="edge")]))
     return (c[k:] - c[:-k]) / k
+
+
+DIRECTION_MIN_DISTANCE = 0.5   # これより動かないクリップは、移動の向きを出さない（体格）
+
+
+def _direction(F, fps, distance):
+    """体の向きに対して動いた向き（度。0 = 前、+ = 左）。その場の動き・行ったり来たりは None"""
+    fwd, left = float(F[:, 0].sum() / fps), float(F[:, 1].sum() / fps)
+    if distance < DIRECTION_MIN_DISTANCE or math.hypot(fwd, left) < 0.5 * distance:
+        return None
+    return math.degrees(math.atan2(left, fwd))
 
 
 def clip_stats(clip):
@@ -68,6 +81,7 @@ def clip_stats(clip):
         "speed_mean": float(speed.mean()),
         "speed_max": float(sp.max()),
         "distance": float(speed.sum() / fps),
+        "direction": _direction(F, fps, float(speed.sum() / fps)),
         "turn": float(math.degrees(yaw.sum() / fps)),
         "turn_abs": float(math.degrees(np.abs(yaw).sum() / fps)),
         "jump_height": float(max(0.0, hub.max() - med)),
@@ -83,6 +97,12 @@ def _match(stats, conds):
             raise ValueError("不明な条件: %s（%s）" % (key, ", ".join(STAT_KEYS)))
         lo, hi = (rng or [None, None]) + [None] * (2 - len(rng or []))
         v = stats[key]
+        if v is None:                       # 値なし（その場の動きの向きなど）は、条件があれば外す
+            return False
+        if lo is not None and hi is not None and float(lo) > float(hi):    # 角度の向こう側（135〜−135 = 後ろ）
+            if float(hi) < v < float(lo):
+                return False
+            continue
         if lo is not None and v < float(lo):
             return False
         if hi is not None and v > float(hi):

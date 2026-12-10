@@ -11,7 +11,6 @@
   --map-1: #338ced; --map-2: #e76624; --map-3: #00a888; --map-4: #d28e05; --map-5: #e24d8b; --map-6: #0aac23; --map-7: #9887ef; --map-8: #eb6263;
   --body-human: #338ced; --body-semi: #d28e05; --body-other: #7a828c;   /* 骨格の区分（人型・準人型・非人型）*/
   --map-other: #6b737d; --map-dim: #3a4049; --map-seq-lo: #1b3f6e; --map-seq-hi: #9dc8f7;
-  --part-pose: #5b9bff; --part-velocity: #e5884a; --part-root: #4fc29a; --part-contact: #c58be8;
   --danger: #ff8a80; --ok: #5fd08f; --warn: #f0b356;
   --radius: 10px; --radius-sm: 6px;
   --shadow: 0 12px 32px rgba(0, 0, 0, .55), 0 2px 6px rgba(0, 0, 0, .4);
@@ -208,6 +207,7 @@ input[type=radio] { accent-color: var(--accent); }
 /* 数値の条件 */
 #statRows .st { display: grid; grid-template-columns: 1fr 50px 50px 22px; gap: 4px; align-items: center; margin: 4px 0; font-size: 12px; }
 #statRows .st input { width: 100%; height: 26px; padding: 2px 5px; }
+#statRows .st select { grid-column: span 2; width: 100%; height: 26px; padding: 0 5px; }
 #statRows .st .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #statRows .st .nm small { color: var(--text-faint); margin-left: 3px; }
 #filterTags { margin: 4px 0; }
@@ -219,6 +219,8 @@ details summary svg.i { width: 14px; height: 14px; }
 /* 結果 */
 .resulthead { font-size: 12px; padding: 0 2px 6px; }
 .resulttools { align-items: flex-start; }
+.resulttools .sortsel { width: auto; max-width: 160px; height: 26px; padding: 0 6px; font-size: 12px; }
+.results .sub .sortv, .tile .sub .sortv { color: var(--accent); }
 .rowacts { display: inline-flex; gap: 2px; opacity: 0; transition: opacity .12s; }
 .results li:hover .rowacts, .tile:hover .rowacts { opacity: 1; }
 #searchBox { margin-top: 10px; }
@@ -364,11 +366,6 @@ table.keys td { padding: 5px 0; }
 #mapHover canvas { aspect-ratio: 1 / 1; }
 
 /* 接続の候補: 項目ごとの内訳の帯 */
-.tbar { display: flex; height: 4px; margin-top: 3px; border-radius: 2px; overflow: hidden; background: var(--field); }
-.tbar .tp-pose { background: var(--part-pose); }
-.tbar .tp-velocity { background: var(--part-velocity); }
-.tbar .tp-root { background: var(--part-root); }
-.tbar .tp-contact { background: var(--part-contact); }
 
 /* つなぎの列 */
 #chainBox { margin-top: 8px; border-top: 1px solid var(--border); padding-top: 6px; }

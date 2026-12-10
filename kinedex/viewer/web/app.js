@@ -4,7 +4,7 @@ import * as THREE from './vendor/three.module.min.js';
 const $ = (id) => document.getElementById(id);
 const SIDE_COLOR = { L: 0x4aa3ff, R: 0xff5a5a, C: 0xffd24a };
 const ACTOR_COLOR = { single: 0xd8d8d8, q: 0x7fc0ff, r: 0xffb366 };
-const SCORE_TIP = 'スコア（小さいほど似ている。物差しは検索の種類とクエリごとに違うので、同じ検索の結果どうしでだけ比べられます）';
+const SCORE_TIP = '上ほど似ています。バーは、この結果の中で一番似ているものを満たんにした長さです（ほかの検索の結果とは比べられません）';
 
 // ---------------------------------------------------------------------------
 //  API
@@ -67,6 +67,8 @@ const icon = (n) => `<svg class="i"><use href="#i-${n}"/></svg>`;
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const fmtF = (f) => (Math.abs(f - Math.round(f)) < 1e-3 ? String(Math.round(f)) : f.toFixed(1));
 const fmtSec = (s) => s.toFixed(s < 10 ? 2 : 1) + ' 秒';
+const fmtFr = (a, b) => `${fmtF(a)}–${fmtF(b)} f`;          // フレームの区間
+const fmtClock = (t) => (t ? new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }) : '');
 function sigColor(sig) {
   let h = 0;
   for (const c of String(sig)) h = (h * 31 + c.charCodeAt(0)) >>> 0;
@@ -726,6 +728,7 @@ async function backToBase(opts = {}) {
 // （view: false なら戻さない。すぐ結果を開くとき）
 async function setResults(q, results, { view = true } = {}) {
   S.query = q; S.results = results; S.selResult = -1;
+  Object.assign(SORT, { key: '', desc: true });          // 新しい結果は検索の順から
   if (view && (S.compare || (S.joined && !S.cur?.chainView))) await backToBase();
   renderResults(); renderClipList(); renderTiles(); drawMap();
 }
@@ -1429,7 +1432,7 @@ function buildSearchSpec() {
   }
   if (md === 'filter') {
     const f = getFilter(true);
-    return { route: 'search/filter', body: { filter: f, sources: common.sources }, q: { mode: 'filter', desc: filterDesc(f) }, label: `条件: ${filterDesc(f)}` };
+    return { route: 'search/filter', body: { filter: f, sources: common.sources }, q: { mode: 'filter', desc: filterDesc(f), conds: f.conds || {} }, label: `条件: ${filterDesc(f)}` };
   }
   if (md === 'trajectory') {
     const pts = trajQueryPoints();
@@ -1534,8 +1537,9 @@ async function restoreUI(u) {
   $('statRows').innerHTML = '';
   for (const [k, [lo, hi]] of Object.entries(u.filter.conds || {})) {
     addStatRow(k);
-    const ins = $('statRows').querySelectorAll(`input[data-k="${k}"]`);
-    ins[0].value = lo ?? ''; ins[1].value = hi ?? '';
+    const ins = $('statRows').querySelectorAll(`input[data-k="${k}"]`), sl = $('statRows').querySelector(`select[data-k="${k}"]`);
+    if (sl) sl.value = `${lo},${hi}`;
+    else { ins[0].value = lo ?? ''; ins[1].value = hi ?? ''; }
   }
   document.activeElement?.blur?.();
   $('filterTags').value = (u.filter.tags || []).join(', ');
@@ -1559,24 +1563,24 @@ function renderResultQuery() {
   }
   const [ic, lb] = MODE_INFO[q.mode] || ['search', '検索'], u = q.ui, b = q.body || {};
   const i = S.rh.list.findIndex((h) => h.q === q), n = S.rh.list.length;
-  const tm = new Date(q.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
   let sub = '';
   if (q.mode === 'transition') sub = `${q.chain ? '列の最後の ' : ''}<span style="color:var(--q)">${esc(clipLabel(q.clip))}</span> ${q.frame != null ? `${fmtF(q.frame)} f` : q.direction === 'next' ? '末尾' : '冒頭'}`;
   else if (q.mode === 'trajectory') sub = `描いた軌跡（${esc(q.partLabel)}）`;
   else if (q.motion) sub = `人形のポーズ ${q.pins.length} 個`;
-  else if (q.mode === 'poses') sub = `<span style="color:var(--q)">${esc(clipLabel(q.clip))}</span> ポーズ ${q.pins.map(fmtF).join(' · ')}`;
+  else if (q.mode === 'poses') sub = `<span style="color:var(--q)">${esc(clipLabel(q.clip))}</span> ポーズ ${q.pins.map(fmtF).join(' · ')} f`;
   else if (q.mode === 'filter') sub = esc(q.desc);
-  else sub = `<span style="color:var(--q)">${esc(clipLabel(q.clip))}</span> ${fmtF(q.start)}–${fmtF(q.end)}`;
+  else sub = `<span style="color:var(--q)">${esc(clipLabel(q.clip))}</span> ${fmtFr(q.start, q.end)}`;
   const chips = [];
-  if (q.mode === 'transition') { chips.push(q.direction === 'next' ? '後につなぐ' : '前につなぐ'); chips.push(q.anywhere ? '途中にも入る' : '端だけ'); }
+  // 既定から変えた条件だけを出す（つなぐ向きは既定でも出す）。件数の上限は、結果が上限に届いたときだけ
+  if (q.mode === 'transition') { chips.push(q.direction === 'next' ? '後につなぐ' : '前につなぐ'); if (q.anywhere) chips.push('途中にも入る'); }
   if (b.skeleton) chips.push({ same: '同じ骨格', other: '違う骨格' }[b.skeleton] || b.skeleton);
-  if ((q.mode === 'similar' || q.mode === 'poses') && b.mirror) chips.push('左右反転も');
-  if (b.top) chips.push(`${b.top} 件まで`);
+  if ((q.mode === 'similar' || q.mode === 'poses') && b.mirror === false) chips.push('左右反転なし');
+  if (b.top && S.results.length >= b.top) chips.push(`${b.top} 件まで`);
   if (q.filtered) chips.push(`絞り込み: ${q.filtered}`);
   let stale = false;
   try { stale = !!u && specKey(buildSearchSpec()) !== q.key; } catch (e) { stale = false; }
   el.classList.remove('hidden');
-  el.innerHTML = `<div class="r1">${icon(ic)}<b>${lb}</b><span class="muted small" title="件数・検索した時刻${q.seconds != null ? `（検索にかかった時間 ${q.seconds.toFixed(2)} 秒）` : ''}">・ ${S.results.length} 件 ・ ${tm}</span><span class="spacer"></span>
+  el.innerHTML = `<div class="r1">${icon(ic)}<b>${lb}</b><span class="muted small" title="検索した時刻 ${fmtClock(q.at)}${q.seconds != null ? `（${q.seconds.toFixed(2)} 秒かかりました）` : ''}">・ ${S.results.length} 件</span><span class="spacer"></span>
     ${n ? `<span class="hist"><button class="icon-btn xs" data-rh="-1" title="前の検索の結果" ${i <= 0 ? 'disabled' : ''}>${icon('back')}</button>${i + 1} / ${n}<button class="icon-btn xs" data-rh="1" title="次の検索の結果" ${i >= n - 1 ? 'disabled' : ''}>${icon('fwd')}</button></span>` : ''}</div>
     <div class="r2"><span class="ql">${q.mode === 'filter' ? '条件' : '起点'}</span><span class="desc">${sub}</span>
       ${q.clip && !q.clip.startsWith('<') && !q.chain ? `<button class="icon-btn xs" data-rq="open" title="起点のクリップを開く">${icon('play')}</button>` : ''}
@@ -1815,6 +1819,7 @@ function renderResults() {
 function renderResultsBody() {
   $('resultCount').textContent = S.results.length || '';
   renderResultQuery();
+  renderSortUI();
   markTiles();
   const q = S.query;
   if (!q) {
@@ -1828,71 +1833,136 @@ function renderResultsBody() {
     $('resultList').innerHTML = S.results.map((r, i) => {
       const c = S.clipsByName.get(r.clip) || { user_tags: [], auto_tags: [] };
       const chips = [...(c.external ? ['<span class="chip ext">外部</span>'] : []), ...c.user_tags.map((t) => `<span class="chip user">${esc(t)}</span>`),
-        ...(c.suggested ? [`<span class="chip sug">提案 ${c.suggested}</span>`] : []), ...c.auto_tags.map((t) => `<span class="chip auto">${esc(t)}</span>`)];
+        ...(c.suggested ? [`<span class="chip sug" title="確かめていない提案のタグの数">提案タグ ${c.suggested}</span>`] : []), ...c.auto_tags.map((t) => `<span class="chip auto">${esc(t)}</span>`)];
       return `<li data-i="${i}" class="${i === S.selResult ? 'sel' : ''}">
-      <div class="top"><span class="dot" style="background:${sigColor(c.signature)}"></span>${srcChip(r.source)}<span class="name" title="${esc(r.file || '')}">${esc(shortName(r))}</span><span class="rowacts">${resultActs()}</span></div>
-      <div class="sub"><span>${(r.end_sec - r.start_sec).toFixed(1)}s</span>${chips.slice(0, 4).join('')}${chips.length > 4 ? `<span class="chip more">+${chips.length - 4}</span>` : ''}</div></li>`;
+      <div class="top">${srcChip(r.source)}<span class="name" title="${esc(r.file || '')}">${esc(shortName(r))}</span><span class="rowacts">${resultActs()}</span></div>
+      <div class="sub"><span>${fmtSec(r.end_sec - r.start_sec)}</span>${chips.slice(0, 4).join('')}${chips.length > 4 ? `<span class="chip more">+${chips.length - 4}</span>` : ''}</div></li>`;
     }).join('') || '<li class="muted">この棚にクリップはありません</li>';
     return;
   }
   if (q.mode === 'filter' || q.mode === 'collection' || q.mode === 'map') {
     const col = q.mode !== 'filter';
     $('resultHead').innerHTML = col ? `${icon(q.mode === 'map' ? 'scatter' : 'star')} ${esc(q.desc)} ・ ${S.results.length} 件` : `${icon('filter')} ${esc(q.desc)} ・ ${S.results.length} / ${q.total} 本`;
-    $('resultHead').title = q.outliers ? '近いクリップまでの距離が、全体の中央値の何倍かの大きい順です。離れていることは、珍しい動きのことも、読み込み・骨格の判定の失敗のこともあります。理由は、近いクリップと比べて特に違う特徴です' : q.group ? `特徴の要約（平面に落とす前）での、選んだクリップのうち近いほうの半分までの距離の平均。小さいほど近く、選んだ ${q.n} 本どうしの距離の平均は ${q.spread.toFixed(2)} です` : '';
-    const gtip = q.outliers ? '離れ具合（近いクリップまでの距離が、全体の中央値の何倍か）' : '選んだ群までの距離（小さいほど近い）。選んだクリップどうしの距離の平均と比べられます';
+    $('resultHead').title = q.outliers ? '近いクリップまでの距離が、全体の中央値の何倍かの大きい順です。離れていることは、珍しい動きのことも、読み込み・骨格の判定の失敗のこともあります。理由は、近いクリップと比べて特に違う特徴です' : q.group ? `選んだ ${q.n} 本の群に近い順です（特徴の要約で比べます。平面の上の近さとは少し違います）` : '';
+    const gtip = '離れ具合（近いクリップまでの距離が、ふつうのクリップの何倍か）';
     const why = (r) => (r.reasons ? `<div class="sub muted">${[...(r.hints || []).map((h) => `<span class="chip">${esc(h)}</span>`), `<span>${esc(r.reasons.map(traitText).join('・'))}</span>`].join('')}</div>` : '');
-    $('resultList').innerHTML = S.results.map((r, i) => `<li data-i="${i}" class="${i === S.selResult ? 'sel' : ''}">
+    $('resultList').innerHTML = resultOrder().map((i) => { const r = S.results[i]; return `<li data-i="${i}" class="${i === S.selResult ? 'sel' : ''}">
       <div class="top"><span class="rank">${i + 1}</span>${srcChip(r.source)}<span class="name" title="${esc(r.file || '')}">${esc(shortName(r))}</span><span class="rowacts">${resultActs()}</span></div>
-      <div class="sub ${col ? '' : 'stats'}">${col ? `<span>${fmtF(r.start)}–${fmtF(r.end)}</span><span>${(r.end_sec - r.start_sec).toFixed(2)}s</span>${r.score != null ? `<span title="${gtip}">${q.outliers ? '×' : ''}${r.score.toFixed(2)}</span>` : ''}` : statSummary(r.stats)}</div>${why(r)}</li>`).join('') || '<li class="muted">見つかりませんでした</li>';
+      <div class="sub ${col ? '' : 'stats'}">${sortNote(r)}${col ? `<span>${fmtFr(r.start, r.end)}</span><span>${fmtSec(r.end_sec - r.start_sec)}</span>${q.outliers && r.score != null ? `<span title="${gtip}">×${r.score.toFixed(1)}</span>` : ''}` : statSummary(r.stats, q.conds)}</div>${why(r)}</li>`; }).join('') || '<li class="muted">見つかりませんでした</li>';
     return;
   }
   if (q.mode === 'dupes') {
     $('resultHead').innerHTML = `${icon('copy')} 重複の候補 ${S.results.length} 組 ・ ${q.total} 本から`;
-    $('resultHead').title = '左のクリップ（青）と右のクリップ（橙）がほぼ同じ動きの組です。クリックで並べて再生します。スコアは小さいほど似ています。';
+    $('resultHead').title = '上のクリップ（青）と下のクリップ（橙）がほぼ同じ動きの組です。上ほど似ています。クリックで並べて再生します';
     $('resultList').innerHTML = S.results.map((r, i) => {
       const badges = [r.identical ? '<span class="chip" title="中身がまったく同じ">同一</span>' : '', r.mirrored ? '<span class="chip" title="左右反転で同じ">反転</span>' : '',
         r.same_skeleton ? '' : '<span class="chip" title="骨格の違うキャラクター">別骨格</span>'].join('');
       return `<li data-i="${i}" class="${i === S.selResult ? 'sel' : ''}">
         <div class="top"><span class="rank">${i + 1}</span>${srcChip(r.q.source)}<span class="name" style="color:var(--q)" title="${esc(r.q.file || '')}">${esc(shortName(r.q))}</span></div>
         <div class="top"><span class="rank">↔</span>${srcChip(r.source)}<span class="name" title="${esc(r.file || '')}">${esc(shortName(r))}</span>${badges}<span class="rowacts">${resultActs()}</span></div>
-        <div class="sub"><span>${(r.end_sec - r.start_sec).toFixed(2)}s</span><span title="${SCORE_TIP}">${r.score.toFixed(3)}</span></div></li>`;
+        <div class="sub"><span>${fmtSec(r.end_sec - r.start_sec)}</span></div></li>`;
     }).join('') || '<li class="muted">重複は見つかりませんでした</li>';
     return;
   }
   if (q.mode === 'transition') {
     $('resultHead').innerHTML = `${icon('link')} ${q.chain ? '列の最後の ' : ''}<span style="color:var(--q)">${esc(clipLabel(q.clip))}</span>${q.frame != null ? ` ${fmtF(q.frame)} f` : ''} の${q.direction === 'next' ? '後' : '前'}につながる候補${q.anywhere ? '（候補の途中も）' : ''}${q.tags?.length ? `（${q.tags.map(esc).join('・')} の区間${q.anywhere ? 'の中' : q.direction === 'next' ? 'の頭' : 'の終わり'}）` : ''}`;
     $('resultHead').innerHTML += filteredNote(q);
-    $('resultHead').title = '接続コストは小さいほどつながりやすい順です（確率ではなく、同じ検索の結果どうしでだけ比べられます）。帯は項目ごとの内訳（重みを掛けた値）。クリックでつないで再生します。';
+    $('resultHead').title = '上ほどつながりやすい候補です。バーは、この結果の中で一番つながりやすいものを満たんにした長さです。クリックでつないで再生します';
     const parts = S.state?.transition_parts || [];
-    const hi = Math.max(...S.results.map((r) => r.cost), 1e-9);
-    $('resultList').innerHTML = S.results.map((r, i) => {
+    const lo = Math.min(...S.results.map((r) => r.cost)), hi = Math.max(...S.results.map((r) => r.cost));
+    $('resultList').innerHTML = resultOrder().map((i) => {
+      const r = S.results[i], w = hi > lo ? 100 - 85 * (r.cost - lo) / (hi - lo) : 100;
       const badges = [r.self ? '<span class="chip" title="自分自身（ループ・同じクリップの別の所）">自分</span>' : '',
-        r.same_skeleton ? '' : r.matched ? '<span class="chip" title="骨格は違うが、末端（脚・腕・頭）の役割が対応する。末端の位置で比べ、つないで再生できます">似た骨格</span>'
-          : '<span class="chip" title="脚の数などが違う骨格。骨格をまたぐ特徴で比べ、並べて再生します">別骨格</span>'].join('');
-      const tip = parts.map((p) => `${p.label} ${r.parts[p.key].toFixed(2)}×${(r.weighted[p.key] / Math.max(r.parts[p.key], 1e-9)).toFixed(2)}`).join('\n');
-      const bar = parts.map((p) => `<div class="tp-${p.key}" style="width:${(100 * r.weighted[p.key] / hi).toFixed(1)}%"></div>`).join('');
+        r.same_skeleton ? '' : r.matched ? '<span class="chip" title="骨格は違うが、末端（脚・腕・頭）の役割が対応する。末端の位置で比べ、つないで再生できます">別骨格</span>'
+          : '<span class="chip" title="脚の数などが違う骨格。つなげないので、骨格をまたぐ特徴で比べ、並べて再生します">並べるだけ</span>'].join('');
       const worst = parts.reduce((a, p) => (r.weighted[p.key] > r.weighted[a.key] ? p : a), parts[0] || { key: '' });
       return `<li data-i="${i}" class="${i === S.selResult ? 'sel' : ''}">
         <div class="top"><span class="rank">${i + 1}</span>${srcChip(r.source)}<span class="name" title="${esc(r.file || '')}">${esc(shortName(r))}</span>${badges}<span class="rowacts">${q.direction === 'next' && r.matched ? `<button class="icon-btn xs" data-act="chain" title="つなぎの列に足して、続きを探す">${icon('plus')}</button>` : ''}${resultActs()}</span></div>
-        <div class="sub"><span title="${q.direction === 'next' ? '候補の入り口' : '候補の出口'}のフレーム（端の止まった余白は読み飛ばす）">${q.direction === 'next' ? '入り' : '出'} ${fmtF(r.src_frame)}</span><span title="接続コスト（小さいほどつながりやすい）">${r.cost.toFixed(2)}</span>${worst?.label ? `<span title="一番大きな差">差: ${esc(worst.label)}</span>` : ''}</div>
-        <div class="tbar" title="${esc(tip)}">${bar}</div></li>`;
+        <div class="sub">${sortNote(r)}<span title="${q.direction === 'next' ? '候補のこのフレームからつなぐ' : '候補のこのフレームまででつなぐ'}（端の止まった余白は読み飛ばす）">${fmtF(r.src_frame)} f ${q.direction === 'next' ? 'から' : 'まで'}</span>${worst?.label ? `<span title="つなぎ目で一番違う項目">一番違う: ${esc(worst.label)}</span>` : ''}</div>
+        <div class="bar"><div style="width:${w}%"></div></div></li>`;
     }).join('') || '<li class="muted">候補がありません</li>';
     return;
   }
   const qd = q.mode === 'trajectory' ? `描いた軌跡（${esc(q.partLabel)}）` : q.motion ? `人形のポーズ ${q.pins.length} 個`
     : `<span style="color:var(--q)">${esc(q.clip)}</span> ` + (q.mode === 'poses' ? `ポーズ ${q.pins.map(fmtF).join(', ')}` : `${fmtF(q.start)}〜${fmtF(q.end)}`);
   $('resultHead').innerHTML = qd + filteredNote(q);
-  $('resultHead').title = 'スコアは小さいほど似ています（同じ検索の結果どうしでだけ比べられます）。クリックで並べて再生、ダブルクリックでそのクリップだけを開きます。';
+  $('resultHead').title = SCORE_TIP + '。クリックで並べて再生、ダブルクリックでそのクリップだけを開きます';
   const sc = S.results.map((r) => r.score);
   const lo = Math.min(...sc), hi = Math.max(...sc);
-  $('resultList').innerHTML = S.results.map((r, i) => {
-    const w = hi > lo ? 100 - 85 * (r.score - lo) / (hi - lo) : 100;
+  $('resultList').innerHTML = resultOrder().map((i) => {
+    const r = S.results[i], w = hi > lo ? 100 - 85 * (r.score - lo) / (hi - lo) : 100;
     const badges = [r.mirrored ? '<span class="chip" title="左右反転で見つかった">反転</span>' : '', r.same_skeleton || q.mode === 'trajectory' ? '' : '<span class="chip" title="骨格の違うキャラクター">別骨格</span>'].join('');
     return `<li data-i="${i}" class="${i === S.selResult ? 'sel' : ''}">
       <div class="top"><span class="rank">${i + 1}</span>${srcChip(r.source)}<span class="name" title="${esc(r.file || '')}">${esc(shortName(r))}</span>${badges}<span class="rowacts">${resultActs()}</span></div>
-      <div class="sub"><span>${fmtF(r.start)}–${fmtF(r.end)}</span><span>${(r.end_sec - r.start_sec).toFixed(2)}s</span><span title="${SCORE_TIP}">${r.score.toFixed(3)}</span>${r.effector ? `<span>${esc(r.effector)}</span>` : ''}${r.pose_frames ? `<span title="ポーズのフレーム">${icon('pin')}${r.pose_frames.map(fmtF).join(' · ')}</span>` : ''}</div>
-      <div class="bar"><div style="width:${w}%"></div></div></li>`;
+      <div class="sub">${sortNote(r)}${r.pose_frames ? `<span title="それぞれのポーズが一致したフレーム">${icon('pin')}${r.pose_frames.map(fmtF).join(' · ')} f</span>` : `<span title="一致した区間">${fmtFr(r.start, r.end)}</span>`}${r.effector ? `<span title="軌跡が一致した骨（${esc(r.effector)}）">${esc(boneLabel(r.effector))}</span>` : ''}</div>
+      <div class="bar" title="${SCORE_TIP}"><div style="width:${w}%"></div></div></li>`;
   }).join('');
+}
+// ---- 結果の並べ方（結果の中の見方だけを変える。対象を減らすのは［絞り込み］） ----
+// 既定は検索の順（似ている順・つながりやすい順）。順位の数字は検索の順のまま
+const SORTS = [
+  { key: '', label: '似ている順' },
+  { key: 'skel', label: '骨格' },
+  { key: 'duration', label: '長さ', desc: true },
+  { key: 'distance', label: '移動距離', desc: true },
+  { key: 'direction', label: '移動の向き', desc: false },
+  { key: 'speed_mean', label: '移動の速さ', desc: true },
+  { key: 'turn_abs', label: '旋回の大きさ', desc: true },
+];
+const SORT = { key: '', desc: true };
+const canSort = () => S.query && S.query.mode !== 'dupes' && S.results.some((r) => r.stats);
+function skelLabelOf(sig) {
+  const g = skeletonGroups().find((x) => x.sig === sig);
+  return g ? `${BODY_LABEL[bodyTypeOf(sig)]}・${bodyType(g)}・骨 ${g.joints}` : '骨格不明';
+}
+function sortValue(r) {
+  if (SORT.key === 'skel') return S.clipsByName.get(r.clip)?.signature ?? '';
+  const v = r.stats?.[SORT.key];
+  if (SORT.key === 'direction') return v == null ? null : Math.abs(v);     // 前 → 横 → 後ろ。その場は最後
+  return v ?? null;
+}
+function resultOrder() {
+  const ix = S.results.map((r, i) => i);
+  if (!SORT.key || !canSort()) return ix;
+  if (SORT.key === 'skel') {          // 骨格ごとにまとめる。まとまりは、一番上に来る結果の順。中は検索の順
+    const first = new Map();
+    ix.forEach((i) => { const k = sortValue(S.results[i]); if (!first.has(k)) first.set(k, i); });
+    return ix.sort((a, b) => first.get(sortValue(S.results[a])) - first.get(sortValue(S.results[b])) || a - b);
+  }
+  const val = ix.map((i) => sortValue(S.results[i])), sg = SORT.desc ? -1 : 1;
+  return ix.sort((a, b) => (val[a] == null) - (val[b] == null) || (val[a] == null ? 0 : sg * (val[a] - val[b])) || a - b);
+}
+// 並べている値を行に出す（なぜその順なのかがわかるように）
+function sortNote(r) {
+  if (!SORT.key || !canSort()) return '';
+  const t = SORT.key === 'skel' ? skelLabelOf(S.clipsByName.get(r.clip)?.signature) : statText(SORT.key, r.stats?.[SORT.key]);
+  return `<span class="sortv">${SORT.key === 'skel' || SORT.key === 'direction' ? '' : `${esc(shortStat(SORT.key))} `}${esc(t)}</span>`;
+}
+function renderSortUI() {
+  const on = canSort(), sel = $('resultSort');
+  sel.classList.toggle('hidden', !on);
+  $('btnSortDir').classList.toggle('hidden', !on || !SORT.key || SORT.key === 'skel');
+  if (!on) return;
+  const first = S.query.mode === 'transition' ? 'つながりやすい順' : S.query.mode === 'filter' ? '名前の順' : '似ている順';
+  sel.innerHTML = SORTS.map((x) => `<option value="${x.key}">${x.key ? x.label : first}</option>`).join('');
+  sel.value = SORT.key;
+  const up = SORT.key === 'direction' ? '前から' : '小さい順', down = SORT.key === 'direction' ? '後ろから' : '大きい順';
+  $('btnSortDir').innerHTML = icon(SORT.desc ? 'down' : 'up');
+  $('btnSortDir').title = `${SORT.desc ? down : up}（押すと${SORT.desc ? up : down}）`;
+}
+function setSort(key, desc) {
+  const d = SORTS.find((x) => x.key === key) || SORTS[0];
+  Object.assign(SORT, { key: d.key, desc: desc ?? d.desc ?? true });
+  renderResults(); renderTiles();
+}
+$('resultSort').addEventListener('change', () => setSort($('resultSort').value));
+$('btnSortDir').onclick = () => setSort(SORT.key, !SORT.desc);
+// 骨の名前 → 「左手」のような部位の名前（わからなければそのまま）
+function boneLabel(n) {
+  const s = String(n).replace(/^.*[:|]/, '');
+  const side = /(^|[^a-z])l([^a-z]|$)|left/i.test(s) ? '左' : /(^|[^a-z])r([^a-z]|$)|right/i.test(s) ? '右' : '';
+  const part = /hand|wrist|finger|palm/i.test(s) ? '手' : /foot|toe|ankle/i.test(s) ? '足' : /head/i.test(s) ? '頭' : /tail/i.test(s) ? '尾' : '';
+  return part ? side + part : s;
 }
 // 絞り込み（タグ・数値の条件）を掛けて探したときは、結果の見出しにそれを出す（前の条件が知らずに効いていないように）
 const filteredNote = (q) => (q.filtered ? ` <span class="chip" title="［検索］の［絞り込み］の条件に合うクリップの中だけを探しました。外すには［絞り込み］をオフにするか、条件を消します">${icon('filter')}${esc(q.filtered)}</span>` : '');
@@ -1982,9 +2052,9 @@ function renderTiles() {
   tileState.obs?.disconnect(); tileState.list = []; tileState.hover = null;
   if (!on) return;
   const q = S.query, mir = $('optMirror').checked;
-  $('tiles').innerHTML = S.results.map((r, i) => `<div class="tile ${i === S.selResult ? 'sel' : ''}" data-i="${i}" title="${esc(r.clip)} ${fmtF(r.start)}–${fmtF(r.end)}">
+  $('tiles').innerHTML = resultOrder().map((i) => { const r = S.results[i]; return `<div class="tile ${i === S.selResult ? 'sel' : ''}" data-i="${i}" title="${esc(r.clip)} ${fmtFr(r.start, r.end)}">
     <canvas></canvas><div class="cap"><div class="top"><span class="rank">${i + 1}</span>${srcChip(r.source)}<span class="name">${q.mode === 'dupes' ? `${esc(shortName(r.q))} ↔ ` : ''}${esc(shortName(r))}</span><span class="rowacts">${resultActs()}</span></div>
-    <div class="sub"><span>${(r.end_sec - r.start_sec).toFixed(2)}s</span>${r.score != null ? `<span title="${SCORE_TIP}">${r.score.toFixed(3)}</span>` : ''}${r.mirrored ? '<span>反転</span>' : ''}${q.mode !== 'trajectory' && q.mode !== 'filter' && !r.same_skeleton ? '<span>別骨格</span>' : ''}</div></div></div>`).join('');
+    <div class="sub">${sortNote(r)}${r.mirrored ? '<span>反転</span>' : ''}${q.mode !== 'trajectory' && q.mode !== 'filter' && !r.same_skeleton ? '<span>別骨格</span>' : ''}</div></div></div>`; }).join('');
   tileState.obs = new IntersectionObserver((ents) => ents.forEach((en) => {
     if (!en.isIntersecting) return;
     tileState.obs.unobserve(en.target);
@@ -2056,7 +2126,7 @@ function showRowHover(li, r, sub) {
     if (RHV.tl === tl) el.querySelector('.sub').insertAdjacentHTML('beforeend', '<span>プレビューなし</span>');
   });
 }
-const rowSub = (r) => `<span>${fmtF(r.start)}–${fmtF(r.end)}</span><span>${(r.end_sec - r.start_sec).toFixed(2)}s</span>${r.score != null ? `<span>${r.score.toFixed(3)}</span>` : ''}${r.mirrored ? '<span>反転</span>' : ''}`;
+const rowSub = (r) => (r.mirrored ? '<span>反転</span>' : '');     // 名前のほかは行に出ているので繰り返さない
 $('resultList').addEventListener('mouseover', (e) => {
   const li = e.target.closest('li[data-i]'), r = li && S.results[+li.dataset.i];
   if (!r) return hideRowHover();
@@ -2579,7 +2649,7 @@ function renderInfo() {
     <tr><td>末端</td><td>${effs}</td></tr>
   </table>
   <h4>数値</h4>
-  <div class="statgrid">${(S.state?.stat_defs || []).map((d) => `<span title="${esc(d.help)}">${esc(d.label)}</span><span>${fmtStat(m.stats?.[d.key])} <small class="muted">${esc(d.unit)}</small></span>`).join('')}</div>
+  <div class="statgrid">${(S.state?.stat_defs || []).map((d) => `<span title="${esc(d.help)}">${esc(d.label)}</span><span>${d.key === 'direction' ? `${dirText(m.stats?.direction)}${m.stats?.direction != null ? ` <small class="muted">${m.stats.direction.toFixed(0)}°</small>` : ''}` : `${fmtStat(m.stats?.[d.key])} <small class="muted">${esc(d.unit)}</small>`}</span>`).join('')}</div>
   <details><summary>骨格の判定</summary><pre>${esc(m.describe)}</pre></details>`;
   $('infoBodyType')?.addEventListener('change', (e) => guard(() => setBodyType(c.signature, e.target.value || null)));
 }
@@ -2971,14 +3041,18 @@ function addStatRow(k) {
   if (!d) return;
   const row = document.createElement('div');
   row.className = 'st'; row.dataset.k = k; row.title = d.help;
-  row.innerHTML = `<span class="nm">${esc(d.label)}<small>${esc(d.unit)}</small></span>
-    <input type="number" step="any" data-k="${k}" data-i="0" placeholder="最小"><input type="number" step="any" data-k="${k}" data-i="1" placeholder="最大">
+  // 移動の向きは、角度ではなく前・左・右・後ろから選ぶ（後ろは 135〜−135 の向こう側）
+  row.innerHTML = `<span class="nm">${esc(d.label)}${k === 'direction' ? '' : `<small>${esc(d.unit)}</small>`}</span>
+    ${k === 'direction' ? `<select class="grow" data-k="${k}">${DIRS.map(([l, lo, hi]) => `<option value="${lo},${hi}">${l}</option>`).join('')}</select>`
+    : `<input type="number" step="any" data-k="${k}" data-i="0" placeholder="最小"><input type="number" step="any" data-k="${k}" data-i="1" placeholder="最大">`}
     <button class="icon-btn xs" data-rm title="外す">${icon('x')}</button>`;
   $('statRows').appendChild(row);
   row.querySelectorAll('input').forEach((i) => i.addEventListener('input', updateStatCount));
-  row.querySelector('input').focus();
+  row.querySelector('input, select').focus();
   renderStatRows();
 }
+const DIRS = [['前へ', -45, 45], ['左へ', 45, 135], ['右へ', -135, -45], ['後ろへ', 135, -135]];
+const dirRange = (lo, hi) => DIRS.find((d) => d[1] === lo && d[2] === hi)?.[0];
 function updateStatCount() {
   const n = $('statRows').querySelectorAll('.st').length + ($('filterTags').value.trim() ? 1 : 0);
   $('statCount').textContent = n || '';
@@ -2995,6 +3069,7 @@ function getFilter(force = false) {
     const c = conds[i.dataset.k] || (conds[i.dataset.k] = [null, null]);
     c[+i.dataset.i] = +i.value;
   });
+  $('statRows').querySelectorAll('select[data-k]').forEach((sl) => { conds[sl.dataset.k] = sl.value.split(',').map(Number); });
   const tags = $('filterTags').value.split(/[,、]+/).map((t) => t.trim()).filter(Boolean);
   const f = {};
   if (Object.keys(conds).length) f.conds = conds;
@@ -3007,14 +3082,27 @@ function filterDesc(f) {
   if (f.tags) parts.push('タグ ' + f.tags.join('・'));
   for (const [k, [lo, hi]] of Object.entries(f.conds || {})) {
     const d = defs.get(k);
-    parts.push(`${d?.label || k} ${lo ?? ''}〜${hi ?? ''} ${d?.unit || ''}`);
+    parts.push(k === 'direction' && dirRange(lo, hi) ? `${d?.label || k} ${dirRange(lo, hi)}` : `${d?.label || k} ${lo ?? ''}〜${hi ?? ''} ${d?.unit || ''}`);
   }
   return parts.join(' / ') || '条件なし（すべて）';
 }
-function statSummary(st) {
+// 絞り込みの結果の行: 長さと、条件に使った項目だけを単位付きで
+function statSummary(st, conds) {
   if (!st) return '';
-  return `${fmtSec(st.duration)} ・ 速さ ${fmtStat(st.speed_mean)} ・ 移動 ${fmtStat(st.distance)} ・ 旋回 ${fmtStat(st.turn)}° ・ ジャンプ ${fmtStat(st.jump_height)} ・ 空中 ${fmtStat(st.air_time)} 秒`;
+  const defs = new Map((S.state?.stat_defs || []).map((d) => [d.key, d]));
+  const keys = Object.keys(conds || {}).filter((k) => k !== 'duration' && defs.has(k));
+  return [`<span>${fmtSec(st.duration)}</span>`, ...keys.map((k) => `<span title="${esc(defs.get(k).help)}">${esc(shortStat(k))} ${statText(k, st[k])}</span>`)].join('');
 }
+const SHORT_STAT = { speed_mean: '速さ', speed_max: '最高速', distance: '移動', direction: '向き', turn: '旋回', turn_abs: '旋回', jump_height: 'ジャンプ', crouch_depth: 'しゃがみ', air_time: '空中', energy: '動き' };
+const shortStat = (k) => SHORT_STAT[k] || (S.state?.stat_defs || []).find((d) => d.key === k)?.label || k;
+// 数値を単位付きで（移動の向きは前・左・右・後ろの言葉で）
+function statText(k, v) {
+  if (k === 'direction') return dirText(v);
+  if (v == null) return '-';
+  const u = (S.state?.stat_defs || []).find((d) => d.key === k)?.unit || '';
+  return k === 'duration' ? fmtSec(v) : `${fmtStat(v)} ${u === '度' ? '°' : u}`;
+}
+const dirText = (v) => (v == null ? 'その場' : Math.abs(v) <= 45 ? '前へ' : Math.abs(v) >= 135 ? '後ろへ' : v > 0 ? '左へ' : '右へ');
 
 // ---------------------------------------------------------------------------
 //  人形
