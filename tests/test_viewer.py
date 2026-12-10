@@ -891,8 +891,12 @@ class ParallelBuildTest(unittest.TestCase):
             build()                                   # 指定しなければ保存したものを使う
             self.assertEqual(api(q)["ignore"], ["*toebase", "*headtop_end"])
             self.assertEqual({n: m["joints"] for n, m in httpd.app.index.clips.items()}, joints)
-            build(ignore=[])
+            build(include="Hips\nSpine*\n*Leg\n*UpLeg\n*Foot\n*Arm\n*ForeArm\n*Hand\nHead\nNeck\n*")   # * で、すべてを対象に
+            self.assertEqual(api(q)["include"][-1], "*")
+            self.assertEqual(api(q)["ignore"], ["*toebase", "*headtop_end"])
+            build(ignore=[], include="")
             self.assertEqual(api(q)["ignore"], [])
+            self.assertEqual(api(q)["include"], [])
             after = {n: m["joints"] for n, m in httpd.app.index.clips.items()}
             self.assertTrue(all(after[n] >= joints[n] for n in joints) and any(after[n] > joints[n] for n in joints))
         finally:

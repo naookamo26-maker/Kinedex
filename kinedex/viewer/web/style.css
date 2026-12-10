@@ -308,7 +308,7 @@ details summary svg.i { width: 14px; height: 14px; }
 .form-grid > label:not(.check) { color: var(--text-muted); font-size: 12px; white-space: nowrap; }
 .form-grid textarea { align-self: stretch; resize: vertical; min-height: 56px; font: 12px/1.5 var(--mono); color: inherit; background: var(--field); border: 1px solid var(--border); border-radius: 7px; padding: 5px 8px; }
 .form-grid textarea:focus { outline: none; border-color: var(--accent); box-shadow: var(--focus); }
-.form-grid label[for=bIgnore] { align-self: start; padding-top: 6px; }
+.form-grid label[for=bIgnore], .form-grid label[for=bInclude] { align-self: start; padding-top: 6px; }
 .form-grid .check { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; font-size: 12px; }
 .form-grid .check input { accent-color: var(--accent); margin: 0; }
 .dlg-title svg.i { vertical-align: -3px; color: var(--text-muted); }

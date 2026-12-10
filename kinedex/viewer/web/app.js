@@ -3205,7 +3205,7 @@ const pathJoin = (a, b) => (/[\\/]$/.test(a) ? a + b : a + (a.includes('\\') ? '
 const buildIndexDir = () => { const f = $('bFolder').value.trim(); return $('bIndex').value.trim() || (f ? pathJoin(f, '_motion_index') : ''); };
 async function openBuildDlg() {
   const st = S.state || {};
-  $('bFolder').value = ''; $('bIndex').value = st.index_dir || ''; $('bIgnore').value = ''; $('bForce').checked = false;
+  $('bFolder').value = ''; $('bIndex').value = st.index_dir || ''; $('bIgnore').value = ''; $('bInclude').value = ''; $('bForce').checked = false;
   $('bFolderList').innerHTML = (st.recent_folders || []).map((p) => `<option value="${esc(p)}">`).join('');
   $('buildDlg').classList.remove('hidden');
   await loadBuildSettings(true);
@@ -3216,6 +3216,10 @@ async function loadBuildSettings(fillFolder = false) {
   const idx = buildIndexDir();
   const r = await api('build/settings?' + qs({ index_dir: idx }));
   $('bIgnore').value = idx ? r.ignore.join('\n') : '';
+  $('bInclude').value = idx ? r.include.join('\n') : '';
+  $('bInclude').title = '使う骨の名前。ワイルドカード（* は何文字でも、? は 1 文字）で、1 行に 1 つずつ書きます。大文字・小文字は区別しません。' +
+    '空ならすべての骨を使い、書くとそれに合う骨だけを使います（そこから除外する骨を外します）。外した骨の子は、残った一番近い親につなぎます。' +
+    'インデックスに保存し、次の更新でも使います。変えるとすべてのファイルを読み直します。\n例（基本の骨だけ）: *hips* *spine* *neck* *head* *arm* *hand* *leg* *foot*';
   $('bIgnore').title = '計算から外す骨の名前。ワイルドカード（* は何文字でも、? は 1 文字）で、1 行に 1 つずつ書きます。大文字・小文字は区別しません。' +
     'インデックスに保存し、次の更新でも使います。変えるとすべてのファイルを読み直します。\nいつも外す骨: ' + r.default_ignore.join(' ');
   if (fillFolder && !$('bFolder').value) $('bFolder').value = r.source || S.state?.recent_folders?.[0] || '';
@@ -3228,7 +3232,7 @@ $('bCancel').onclick = () => $('buildDlg').classList.add('hidden');
 $('bOk').onclick = () => guard(async () => {
   const folder = $('bFolder').value.trim();
   if (!folder) throw new Error('FBX のフォルダを入れてください');
-  renderJob(await api('build', { folder, index_dir: buildIndexDir(), force: $('bForce').checked, ignore: $('bIgnore').value }));
+  renderJob(await api('build', { folder, index_dir: buildIndexDir(), force: $('bForce').checked, ignore: $('bIgnore').value, include: $('bInclude').value }));
   $('buildDlg').classList.add('hidden');
 });
 $('buildDlg').addEventListener('keydown', (e) => {

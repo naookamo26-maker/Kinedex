@@ -753,6 +753,18 @@ def test_ignore(root):
     idx = ms.build_index(d, ix, workers=1, extra_ignore="")
     check(idx.clips["walk.fbx"]["joints"] == n0 and "ignore_extra" not in idx.clips["walk.fbx"] and ms.index_ignore(ix) == [],
           "除外を空にすると、もとの骨で読み直す")
+    inc = ["hips", "spine*", "neck", "head", "*upleg", "*leg", "*foot", "*arm", "*forearm", "*hand"]
+    c = ms.clip_from_fbx(os.path.join(d, "walk.fbx"), include=inc)
+    import fnmatch
+    check(all(any(fnmatch.fnmatchcase(k.lower(), p) for p in inc) for k in c.body.keys) and len(c.body.keys) < n0
+          and len(c.body.effectors) >= 5, "対象にする骨に合う骨だけを使い、外した骨の子は親につなぐ（骨 %d → %d・末端 %d）"
+          % (n0, len(c.body.keys), len(c.body.effectors)))
+    idx = ms.build_index(d, ix, workers=1, include="\n".join(inc), extra_ignore="*Foot")
+    m = idx.clips["walk.fbx"]
+    check(m["joints"] == len(c.body.keys) - 2 and ms.index_bones(ix) == (inc, ["*foot"]),
+          "対象と除外を一緒に使い、インデックスに保存する（骨 %d）" % m["joints"])
+    idx = ms.build_index(d, ix, workers=1, include="", extra_ignore="")
+    check(idx.clips["walk.fbx"]["joints"] == n0 and ms.index_bones(ix) == ([], []), "対象を空にすると、すべての骨に戻す")
 
 
 def _spec_type(spec):

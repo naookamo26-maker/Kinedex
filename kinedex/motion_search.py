@@ -220,10 +220,16 @@ class Body(object):
     parent_of: {名前: 親 or None}   P0: {名前: ワールド位置}"""
 
     def __init__(self, parent_of, P0, up=(0, 1, 0), fwd_default=(0, 0, 1), ignore=DEFAULT_IGNORE,
-                 extent=EFFECTOR_EXTENT):
+                 extent=EFFECTOR_EXTENT, include=()):
+        # include: 使う骨の名前のパターン（空ならすべて）。合うものだけを残し、そこから ignore に合うものを外す。
+        # 外した骨の子は、残った一番近い祖先につなぐ
         ign = [p.lower() for p in (ignore or ())]
+        inc = [p.lower() for p in (include or ())]
         names = list(parent_of)
-        keep = [n for n in names if not any(fnmatch.fnmatchcase(n.lower(), p) for p in ign)]
+        keep = [n for n in names if (not inc or any(fnmatch.fnmatchcase(n.lower(), p) for p in inc))
+                and not any(fnmatch.fnmatchcase(n.lower(), p) for p in ign)]
+        if not keep:
+            raise ValueError("使う骨がありません（対象にする骨・除外する骨の指定を確かめてください）")
         ks = set(keep)
         par = {}
         for n in keep:
@@ -719,12 +725,12 @@ def pelvis_bone(body, lower):
     return top
 
 
-def extract_clip(sk, name, ignore=DEFAULT_IGNORE, extra_meta=None):
+def extract_clip(sk, name, ignore=DEFAULT_IGNORE, extra_meta=None, include=()):
     """fbx_reader.sample_skeleton の結果 → Clip"""
     names = sk["names"]
     P = sk["P"]
     P0 = {n: P[0, j] for j, n in enumerate(names)}
-    body = Body(sk["parent_of"], P0, up=sk["up"], fwd_default=sk["front"], ignore=ignore)
+    body = Body(sk["parent_of"], P0, up=sk["up"], fwd_default=sk["front"], ignore=ignore, include=include)
     order = [names.index(k) for k in body.keys]
     Pb = P[:, order]
     fe = compute_features(body, Pb, sk["fps"])
@@ -779,13 +785,13 @@ def usable_takes(scene, prefix=None):
     return out
 
 
-def clip_from_fbx(path, take=0, fps=SAMPLE_FPS, prefix=None, ignore=DEFAULT_IGNORE, name=None):
+def clip_from_fbx(path, take=0, fps=SAMPLE_FPS, prefix=None, ignore=DEFAULT_IGNORE, name=None, include=()):
     scene = fbx_reader.load_fbx(path)
     if take == 0:                       # 既定は、使えるテイクのうち最初のもの
         ok = usable_takes(scene, prefix)
         take = ok[0] if ok else 0
     sk = fbx_reader.sample_skeleton(scene, take, fps, prefix=prefix)
-    return extract_clip(sk, name or os.path.basename(path), ignore, {"file": os.path.abspath(path)})
+    return extract_clip(sk, name or os.path.basename(path), ignore, {"file": os.path.abspath(path)}, include)
 
 
 # =============================================================================
@@ -998,7 +1004,7 @@ class MotionIndex(object):
         self._loaded = False
         self._dirty = False
         self._legacy = False
-        self.build_settings = {}           # 作成の設定（{"ignore": 足した除外の骨のパターン}）。更新・作り直しでも同じものを使う
+        self.build_settings = {}           # 作成の設定（{"include": 使う骨, "ignore": 足した除外の骨のパターン}）。更新・作り直しでも同じものを使う
         if os.path.exists(self.manifest_path):
             with open(self.manifest_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -1165,7 +1171,7 @@ class MotionIndex(object):
         return "\n".join(lines)
 
 
-def _read_file(path, rel, prefix, fps, ignore, all_takes, mtime, size, extra=()):
+def _read_file(path, rel, prefix, fps, ignore, all_takes, mtime, size, extra=(), include=()):
     """1 つの FBX → (クリップのリスト, 警告のリスト)。インデックス作成で、別のプロセスでも動かす。
     クリップは別のプロセスから送りやすいように (名前, meta, F, detail, contacts, src_frames, preview) の組にする。"""
     scene = fbx_reader.load_fbx(path)
@@ -1181,7 +1187,9 @@ def _read_file(path, rel, prefix, fps, ignore, all_takes, mtime, size, extra=())
             meta = {"file": path, "mtime": mtime, "size": size}
             if extra:
                 meta["ignore_extra"] = list(extra)
-            c = extract_clip(sk, name, ignore, meta)
+            if include:
+                meta["include"] = list(include)
+            c = extract_clip(sk, name, ignore, meta, include)
             pv = make_preview(viewer_pose(sk, c))
         except Exception as e:  # 1テイクの失敗でファイル全体を止めない
             warns.append("テイク '%s' をスキップ (%s)" % (tname, e))
@@ -1208,10 +1216,16 @@ def parse_ignore(text):
 
 def index_ignore(index_dir):
     """インデックスに保存した、足した除外の骨のパターン（インデックスが無ければ []）"""
+    return index_bones(index_dir)[1]
+
+
+def index_bones(index_dir):
+    """インデックスに保存した (使う骨のパターン, 足した除外の骨のパターン)（インデックスが無ければ ([], [])）"""
     try:
-        return parse_ignore(MotionIndex(index_dir).build_settings.get("ignore"))
+        bs = MotionIndex(index_dir).build_settings
     except (ValueError, OSError):
-        return []
+        return [], []
+    return parse_ignore(bs.get("include")), parse_ignore(bs.get("ignore"))
 
 
 def _can_spawn():
@@ -1229,22 +1243,29 @@ def default_workers():
 
 
 def build_index(folder, index_dir, patterns=("*.fbx",), recursive=True, prefix=None, fps=SAMPLE_FPS,
-                force=False, ignore=DEFAULT_IGNORE, all_takes=True, prune=True, workers=None, extra_ignore=None):
+                force=False, ignore=DEFAULT_IGNORE, all_takes=True, prune=True, workers=None, extra_ignore=None,
+                include=None):
     """フォルダ以下の FBX からインデックスを作る（変更のないファイルは飛ばす）。
     extra_ignore: ignore に足す除外の骨の名前のパターン（文字列かリスト。parse_ignore）。インデックスに保存し、
     None なら前に保存したものを使う。前と変わったら、すべてのファイルを読み直す。
+    include: 使う骨の名前のパターン（空ならすべて。合うものだけを残し、そこから除外する）。extra_ignore と同じく保存する。
     workers: FBX を並べて読むプロセスの数（None = default_workers()、1 = 並べない）。ファイルは 1 本ずつ独立して読めるので、
     コアの数に近い分だけ速くなる（ネットワーク上のファイルは読み込みの速さで頭打ちになる）。"""
     idx = MotionIndex(index_dir, create=True)
     folder = os.path.abspath(folder)
     old_extra = parse_ignore(idx.build_settings.get("ignore"))
     extra = old_extra if extra_ignore is None else parse_ignore(extra_ignore)
-    if extra != old_extra and idx.clips:     # 読み直すのは、クリップごとに残した除外のパターンが違うもの（途中で止めても続きから）
-        _log("除外する骨が変わったので、すべて読み直します（%s）" % ("; ".join(extra) or "なし"))
-    if extra:
-        idx.build_settings["ignore"] = extra
-    else:
-        idx.build_settings.pop("ignore", None)
+    old_inc = parse_ignore(idx.build_settings.get("include"))
+    inc = old_inc if include is None else parse_ignore(include)
+    # 読み直すのは、クリップごとに残したパターンが違うもの（途中で止めても続きから）
+    if (extra != old_extra or inc != old_inc) and idx.clips:
+        _log("使う骨・除外する骨が変わったので、すべて読み直します（使う: %s / 除外: %s）"
+             % ("; ".join(inc) or "すべて", "; ".join(extra) or "なし"))
+    for key, val in (("ignore", extra), ("include", inc)):
+        if val:
+            idx.build_settings[key] = val
+        else:
+            idx.build_settings.pop(key, None)
     ignore = tuple(ignore or ()) + tuple(p for p in extra if p not in (ignore or ()))
     files = []
     for p in patterns:
@@ -1267,6 +1288,7 @@ def build_index(folder, index_dir, patterns=("*.fbx",), recursive=True, prefix=N
         if not force and prev and all(m.get("mtime") == st.st_mtime and m.get("size") == st.st_size
                                       and m.get("feature_version") == FEATURE_VERSION and n in has_preview
                                       and parse_ignore(m.get("ignore_extra")) == extra
+                                      and parse_ignore(m.get("include")) == inc
                                       for n, m in ((n, idx.clips[n]) for n in prev)):
             seen.update(prev)
             n_skip += 1
@@ -1276,7 +1298,7 @@ def build_index(folder, index_dir, patterns=("*.fbx",), recursive=True, prefix=N
 
     def args(t):
         i, path, rel, st, _prev = t
-        return (path, rel, prefix, fps, ignore, all_takes, st.st_mtime, st.st_size, extra)
+        return (path, rel, prefix, fps, ignore, all_takes, st.st_mtime, st.st_size, extra, inc)
 
     t_saved = [time.time()]
     n_done = [0]
@@ -2163,6 +2185,9 @@ def main(argv=None):
     p.add_argument("--prefix", default=None, help="骨の名前の prefix（省略可）")
     p.add_argument("--force", action="store_true", help="すべて作り直す")
     p.add_argument("--first-take-only", action="store_true")
+    p.add_argument("--include", default=None,
+                   help="使う骨の名前（ワイルドカード。; で区切って複数。例: \"*hips*;*spine*;*leg*;*arm*;*hand*;*foot*;*head*;*neck*\"）。"
+                        "合う骨だけを残す。インデックスに保存し、省略すると前のものを使う")
     p.add_argument("--ignore", default=None,
                    help="除外する骨の名前（ワイルドカード。; で区切って複数。例: \"*finger*;*_weapon*\"）。インデックスに保存し、省略すると前のものを使う")
     p.add_argument("--workers", type=int, default=None, help="FBX を並べて読むプロセスの数（既定: CPU のコア数、8 まで。1 で並べない）")
@@ -2199,7 +2224,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
 
     if a.cmd == "build":
-        build_index(a.folder, a.index, prefix=a.prefix, force=a.force, all_takes=not a.first_take_only, extra_ignore=a.ignore,
+        build_index(a.folder, a.index, prefix=a.prefix, force=a.force, all_takes=not a.first_take_only, extra_ignore=a.ignore, include=a.include,
                     workers=a.workers)
         return
     if a.cmd == "skeleton":
