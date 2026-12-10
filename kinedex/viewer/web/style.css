@@ -527,3 +527,4 @@ body.dollview .tl-controls > :not(.spacer) { visibility: hidden; }   /* 人形�
 #skels .skgrp .n { white-space: nowrap; }
 #skels .tile .cap .sub { flex-wrap: wrap; gap: 0 6px; }
 #skels .tile .cap .sub span { white-space: nowrap; }
+#tiles .tilemore { grid-column: 1 / -1; height: 1px; }

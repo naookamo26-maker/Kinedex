@@ -1993,24 +1993,37 @@ function drawTile(tl, t, size) {
   } else bones(tilePose(tl, t), 1, 2);
   ctx.globalAlpha = 1;
 }
+// 結果のタイルは、先頭から少しずつ足す（千件を一度に作ると、出すたび・棚を変えるたびに重い）。末尾の印が見えたら次を足す
+const TILE_CHUNK = 48;
 function renderTiles() {
   const on = $('optTiles').checked && S.results.length > 0 && !!S.query;
   $('tiles').classList.toggle('hidden', !on);
-  tileState.obs?.disconnect(); tileState.list = []; tileState.hover = null;
+  tileState.obs?.disconnect(); tileState.list = []; tileState.hover = null; tileState.n = 0;
   if (!on) return;
-  const q = S.query, mir = $('optMirror').checked;
-  $('tiles').innerHTML = S.results.map((r, i) => `<div class="tile ${i === S.selResult ? 'sel' : ''}" data-i="${i}" title="${esc(r.clip)} ${fmtF(r.start)}–${fmtF(r.end)}">
-    <canvas></canvas><div class="cap"><div class="top"><span class="rank">${i + 1}</span>${srcChip(r.source)}<span class="name">${q.mode === 'dupes' ? `${esc(shortName(r.q))} ↔ ` : ''}${esc(shortName(r))}</span><span class="rowacts">${resultActs()}</span></div>
-    <div class="sub"><span>${(r.end_sec - r.start_sec).toFixed(2)}s</span>${r.score != null ? `<span title="${SCORE_TIP}">${r.score.toFixed(3)}</span>` : ''}${r.mirrored ? '<span>反転</span>' : ''}${q.mode !== 'trajectory' && q.mode !== 'filter' && !r.same_skeleton ? '<span>別骨格</span>' : ''}</div></div></div>`).join('');
+  const mir = $('optMirror').checked;
+  $('tiles').innerHTML = '<div class="tilemore"></div>';
   tileState.obs = new IntersectionObserver((ents) => ents.forEach((en) => {
     if (!en.isIntersecting) return;
+    if (en.target.classList.contains('tilemore')) return addTiles(TILE_CHUNK);
     tileState.obs.unobserve(en.target);
     const i = +en.target.dataset.i, r = S.results[i];
     const tl = { el: en.target, cv: en.target.querySelector('canvas'), r, t0: r.start_sec, t1: Math.max(r.end_sec, r.start_sec + 1e-3), flip: r.mirrored && mir, pv: null };
     tileState.list[i] = tl;
     getPreview(r.clip).then((pv) => { tl.pv = pv; queueDraw(tl); }).catch(() => { tl.el.querySelector('.cap .sub').insertAdjacentHTML('beforeend', '<span>プレビューなし</span>'); });
-  }), { root: $('tab-results'), rootMargin: '200px 0px' });
-  $('tiles').querySelectorAll('.tile').forEach((el) => tileState.obs.observe(el));
+  }), { root: $('tab-results'), rootMargin: '300px 0px' });
+  addTiles(Math.max(TILE_CHUNK, S.selResult + 1));
+}
+function addTiles(k) {
+  const q = S.query, from = tileState.n, to = Math.min(S.results.length, from + k), more = $('tiles').querySelector('.tilemore');
+  if (from >= to) { more?.remove(); return; }
+  more.insertAdjacentHTML('beforebegin', S.results.slice(from, to).map((r, j) => { const i = from + j; return `<div class="tile ${i === S.selResult ? 'sel' : ''}" data-i="${i}" title="${esc(r.clip)} ${fmtF(r.start)}–${fmtF(r.end)}">
+    <canvas></canvas><div class="cap"><div class="top"><span class="rank">${i + 1}</span>${srcChip(r.source)}<span class="name">${q.mode === 'dupes' ? `${esc(shortName(r.q))} ↔ ` : ''}${esc(shortName(r))}</span><span class="rowacts">${resultActs()}</span></div>
+    <div class="sub"><span>${(r.end_sec - r.start_sec).toFixed(2)}s</span>${r.score != null ? `<span title="${SCORE_TIP}">${r.score.toFixed(3)}</span>` : ''}${r.mirrored ? '<span>反転</span>' : ''}${q.mode !== 'trajectory' && q.mode !== 'filter' && !r.same_skeleton ? '<span>別骨格</span>' : ''}</div></div></div>`; }).join(''));
+  tileState.n = to;
+  $('tiles').querySelectorAll('.tile:not([data-seen])').forEach((el) => { el.dataset.seen = ''; tileState.obs.observe(el); });
+  // 印は末尾に残し、見えたままなら次を足すよう観察し直す
+  tileState.obs.unobserve(more);
+  if (to < S.results.length) tileState.obs.observe(more); else more.remove();
 }
 $('tiles').addEventListener('mouseover', (e) => {
   const el = e.target.closest('.tile'); const tl = el && tileState.list[+el.dataset.i];
@@ -2035,6 +2048,7 @@ $('tiles').addEventListener('click', (e) => {
 $('optTiles').addEventListener('change', () => setTiles($('optTiles').checked));
 // 開いている結果のタイルに印を付ける（並べ直さない）
 function markTiles() {
+  if (!$('tiles').classList.contains('hidden') && S.selResult >= tileState.n) addTiles(S.selResult + 1 - tileState.n);
   $('tiles').querySelectorAll('.tile').forEach((el) => el.classList.toggle('sel', +el.dataset.i === S.selResult));
 }
 
