@@ -102,7 +102,7 @@
       <ul id="shelfTop" class="shelf-list"></ul>
       <div class="shelf-grp hidden" data-fold id="shelf-src"><div class="card-head"><button class="fold" title="畳む・開く"><svg class="i"><use href="#i-chev"/></svg></button><span>インデックス</span></div><ul class="shelf-list" data-kind="src"></ul></div>
       <div class="shelf-grp" data-fold id="shelf-skel"><div class="card-head"><button class="fold" title="畳む・開く"><svg class="i"><use href="#i-chev"/></svg></button><span>骨格</span><span class="spacer"></span>
-        <button id="btnSkels" class="icon-btn xs" title="骨格の種類をタイルで見る（クリックでその骨格の棚に）"><svg class="i"><use href="#i-grid"/></svg></button></div><ul class="shelf-list" data-kind="skel"></ul></div>
+        <button id="btnSkels" class="icon-btn xs" title="骨格の種類をタイルで見る（クリックでその骨格の棚に。選んでも閉じません）"><svg class="i"><use href="#i-grid"/></svg></button></div><ul class="shelf-list" data-kind="skel"></ul></div>
       <div class="shelf-grp" data-fold id="shelf-tag"><div class="card-head"><button class="fold" title="畳む・開く"><svg class="i"><use href="#i-chev"/></svg></button><span>タグ</span></div><ul class="shelf-list" data-kind="tag"></ul></div>
       <div class="shelf-grp" data-fold id="shelf-col"><div class="card-head"><button class="fold" title="畳む・開く"><svg class="i"><use href="#i-chev"/></svg></button><span>お気に入り</span></div><ul class="shelf-list" data-kind="col"></ul></div>
       <div class="shelf-grp" data-fold id="searchBox"><div class="card-head"><button class="fold" title="畳む・開く"><svg class="i"><use href="#i-chev"/></svg></button><span title="前の検索をもう一度（＋で名前を付けて保存）">検索の履歴</span><span id="searchCount" class="badge"></span></div>
@@ -311,7 +311,12 @@
         <div class="field hidden" id="srcRow" title="検索するインデックス"><span class="fl">対象</span>
           <select id="optSources" class="grow"><option value="">すべてのインデックス</option></select>
         </div>
-        <div class="field"><span class="fl">骨格</span>
+        <div class="field" id="bodyRow"><span class="fl">区分</span>
+          <select id="optBody" class="grow" title="候補を骨格の区分で絞る（人型は準人型を含めても、分けても選べます）">
+            <option value="">すべての区分</option><option value="humanlike">人型（準人型を含む）</option><option value="human">人型だけ</option><option value="semi">準人型だけ</option><option value="other">非人型</option>
+          </select>
+        </div>
+        <div class="field" id="skelRow"><span class="fl">骨格</span>
           <select id="optSkeleton" class="grow">
             <option value="">すべて</option><option value="same">同じ骨格</option><option value="other">違う骨格</option>
           </select>
@@ -493,7 +498,7 @@
       <tr><th>接続</th><td>検索バーの［接続］で、起点のクリップの末尾（［前につなぐ］なら冒頭）に自然につながるクリップを探します。順位は姿勢・速さ（末端の動きの向き）・移動（進む速さ・旋回・加速）・接地の差の合計で、つなぎ目の補正をしない相性で決めます。［今のフレームでつなぐ］でタイムラインの今のフレームから、［候補の途中にも入る］で候補の途中の一番つながるフレームへつなぎます。末端は役割（脚・腕・頭、左右）で対応させるので、背骨や首の骨の数・末端の数が違う骨格どうしでも比べます。結果をクリックするとつないで再生し（つなぎ目までが青、後が橙。タイムラインの帯がブレンドの区間。骨格が違えばつなぎ目で切り替わります）、脚の数が違うなど末端が対応しないときは並べて再生します。［絞り込み］にタグを入れると、そのタグの区間の頭（［候補の途中にも入る］なら区間の中、［前につなぐ］なら区間の終わり）でつながる候補だけを探します。結果の ＋ で候補を「つなぎの列」に足すと、その続きをすぐ探します（何本でも続けられます）。列は［結果］の上の「つなぎの列」で、全体の再生（▶）・続きを探す・最後を外す・消すができます。参考の FBX（ドロップ・Ctrl+O）は、［接続］を選んでいればつながる候補を探します。位置を合わせる基準は［基準］で選べます（接地している足: つなぎ目で着いている足を滑らせない／両足の中心／腰）。ブレンドと位置合わせはプレビューだけの補正で、元のクリップは変えません。</td></tr>
       <tr><th>お気に入り</th><td>結果の ☆ か B キーで、クリップの区間をお気に入りに入れます。［お気に入り］タブで名前を付けたリストに分けられます。インデックスのフォルダに保存するので、フォルダごと共有できます。</td></tr>
       <tr><th>続ける</th><td>結果の虫めがねで、その区間に似たものを続けて探します。左の棚の「検索の履歴」で前の検索をもう一度（＋で保存）。</td></tr>
-      <tr><th>骨格</th><td>左の棚の［骨格］は、人型（脚 2 本・腕 2 本・頭・縦の胴）・準人型（尾・翼・追加の腕がある、比率が大きく違う、決めきれない）・非人型（脚が 0 本か 3 本以上、腕が無い、胴が水平など）の区分ごとにまとめてあります。骨の構造で判定し、ファイル名・フォルダ名の言葉（human・dog・werewolf など）も使います。構造と名前が食い違うときは準人型にします。指・顔・髪・スカートの骨のあるなしでは区分は変わりません。最初の姿勢が四つん這いでも、前の 2 本の先の骨が手・腕の名前（Hand・Arm・Wrist など）なら準人型にします。行にマウスを乗せると理由が出ます。直すときは、クリップを開いて［情報］の［区分］で選びます（その骨格のクリップすべてに効きます。［自動］で判定に戻ります）。</td></tr>
+      <tr><th>骨格</th><td>左の棚の［骨格］は、人型（脚 2 本・腕 2 本・頭・縦の胴）・準人型（尾・翼・追加の腕がある、比率が大きく違う、決めきれない）・非人型（脚が 0 本か 3 本以上、腕が無い、胴が水平など）の区分ごとにまとめてあります。骨の構造で判定し、ファイル名・フォルダ名の言葉（human・dog・werewolf など）も使います。構造と名前が食い違うときは準人型にします。指・顔・髪・スカートの骨のあるなしでは区分は変わりません。最初の姿勢が四つん這いでも、前の 2 本の先の骨が手・腕の名前（Hand・Arm・Wrist など）なら準人型にします。人型と準人型は「人型（準人型を含む）」の下に入り、まとめても片方だけでも選べます。検索の［詳細］の［区分］でも、候補を同じように絞れます。骨格のアイコンの一覧（タイル）は、選んでも閉じずに続けて選べます（区分の見出しで区分を選びます）。行にマウスを乗せると理由が出ます。直すときは、クリップを開いて［情報］の［区分］で選びます（その骨格のクリップすべてに効きます。［自動］で判定に戻ります）。</td></tr>
       <tr><th>整理</th><td>［タグ］の［提案をまとめて確認］で提案をタイルで並べて採用・却下します。左の［道具］の［重複を探す］で、ほぼ同じ動きのクリップの組を探します（棚と名前で絞っていればその中から）。</td></tr>
       <tr><th>参考</th><td>FBX を画面にドロップするか Ctrl+O で選ぶと、その動き全体に似た区間を探します。検索バーで［接続］を選んでいれば、その FBX につながる候補を探します（インデックスには入れません）。次の参考の FBX を読むと、前のものは一覧から外れます。</td></tr>
       <tr><th>一覧</th><td>［結果］の右上のタイルのアイコン（T）で、結果を右のパネルの中に小さなプレビューで並べます。マウスを乗せると一致した区間を繰り返し、線は手先・足先の通り道です。クリックすると、タイルを出したまま中央で並べて再生します。タイルにしていない一覧（結果・お気に入り）でも、行にマウスを乗せると同じプレビューを横に出します。</td></tr>
