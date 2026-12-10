@@ -124,6 +124,7 @@ def check_exe(folder):
     3. exe で合成の FBX からインデックスを作り、複数のプロセスで読めるか（exe の子プロセスは exe 自身を
        起動するので、freeze_support が無いと子プロセスが落ちて 1 つずつ読みに切り替わる）
     """
+    import json
     import re
     import urllib.request
 
@@ -167,6 +168,10 @@ def check_exe(folder):
         if bad:
             sys.exit("exe で読めないものがあります: " + ", ".join(bad))
         print(f"   起動して画面と API が返ることを確認（{', '.join(paths)}）")
+        sf = home / ".kinedex_server.json"             # 起動中のサーバーの居場所（エージェントが探す）
+        if not sf.is_file() or json.loads(sf.read_text(encoding="utf-8")).get("port") != port:
+            sys.exit("exe が起動中のサーバーの居場所（~/.kinedex_server.json）を書き出していません")
+        print("   サーバーの居場所（~/.kinedex_server.json）を書き出すことを確認")
         check_exe_build(base, work)
     finally:
         proc.kill()
@@ -230,6 +235,10 @@ def check_exe_build(base, work):
     if not tr.get("results"):
         sys.exit("exe で接続候補を検索できませんでした: %s" % tr)
     gets.append("api/search/transition")
+    ag = api("agent/search/transition", {"clip": clip, "top": 2})  # AI エージェント向けの軽い API（docs/api.md）
+    if not ag.get("results") or not api("agent/clips").get("clips") or not api("agent/info").get("has_index"):
+        sys.exit("exe でエージェント向けの API が返りませんでした: %s" % ag)
+    gets += ["api/agent/info", "api/agent/clips", "api/agent/search/transition"]
     mg = api("map/group", {"names": [clip], "search": True, "top": 2})   # 分布マップで選んだ群に近いクリップ
     if not mg.get("results"):
         sys.exit("exe で分布マップの群の検索ができませんでした: %s" % mg)

@@ -20,7 +20,7 @@
 | `kinedex/viewer/server.py` | ビューアの裏側（127.0.0.1 だけで待ち受ける HTTP サーバー。JSON の API） |
 | `kinedex/viewer/app.py` | 専用ウィンドウ（PySide6 があるとき）かブラウザで開く |
 | `kinedex/viewer/web/` | 画面（`index.html`・`app.js`・`style.css`、three.js は `vendor/` に同梱） |
-| `docs/` | 検索のしくみと実験の記録（`motion_search.md`）、タグの案（`motion_tags.md`）、README の画像（`images/`） |
+| `docs/` | 検索のしくみと実験の記録（`motion_search.md`）、エージェント・スクリプト向けの HTTP API（`api.md`。API を変えたら合わせて直す）、タグの案（`motion_tags.md`）、README の画像（`images/`） |
 | `kinedex/viewer/icon/` | アイコン（元の絵は SVG。`kinedex.ico` は `packaging/make_icon.py` で作る） |
 | `build.py`・`packaging/` | Windows の exe を作る（PyInstaller。設定は `packaging/Kinedex.spec`、説明は `docs/packaging.md`） |
 | `tests/` | テスト（`synth.py` が合成のモーションと FBX を作る） |

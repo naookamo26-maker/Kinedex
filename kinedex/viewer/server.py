@@ -52,6 +52,8 @@ except ImportError:
     VIEWER_VERSION = "dev"
 EXTERNAL_PREFIX = "外部:"            # インデックスに入れずに開いた FBX のクリップ名の頭
 SETTINGS_PATH = os.path.join(os.path.expanduser("~"), ".kinedex_viewer.json")
+# 起動中のサーバーの URL・ポート（AI エージェントやスクリプトが探すため。docs/api.md）
+SERVER_FILE = os.path.join(os.path.expanduser("~"), ".kinedex_server.json")
 
 
 def _find_tags_md():
@@ -1137,6 +1139,127 @@ class App(object):
         return self.collections()
 
     # ---- フォルダの中を見る（パスの入力の手助け）---------------------------
+    # ---- AI エージェント・スクリプト向けの軽い API（/api/agent/…。説明は docs/api.md）------------
+    AGENT_TOP = 10
+
+    @staticmethod
+    def _round(v, n=4):
+        return round(float(v), n) if isinstance(v, (float, np.floating)) else v
+
+    def _agent_clip(self, c, types):
+        """state() の 1 本 → エージェント向けの要約（骨格の細かい数は省き、区分とタグの名前だけ）"""
+        bt_type = (types.get(c["signature"]) or {}).get("type", bt.SEMI) if c["signature"] else None
+        out = {"name": c["name"], "file": c["file"], "take": c["take"], "start": c["start"], "end": c["end"],
+               "fps": c["fps"], "duration": self._round(c["duration"], 3),
+               "body_type": bt_type, "tags": sorted(set(c["user_tags"]) | set(c["auto_tags"]))}
+        if c["external"]:
+            out["external"] = True
+        if c["source"]:
+            out["index"] = c["source"]
+        return out
+
+    def agent_info(self):
+        st = self.state()
+        j = st["job"]
+        used = sorted({t for c in st["clips"] for t in c["user_tags"] + c["auto_tags"]})
+        return {"app": "kinedex", "version": VIEWER_VERSION, "pid": os.getpid(),
+                "index_dir": st["index_dir"], "has_index": st["has_index"],
+                "workspace": {"path": st["workspace"]["path"], "name": st["workspace"]["name"],
+                              "indexes": [e.get("label") or e.get("path") for e in st["workspace"]["entries"] or []]}
+                if st["workspace"]["multi"] else None,
+                "clip_count": len(st["clips"]), "tags_in_use": used,
+                "body_types": dict(bt.GROUP_LABELS),
+                "transition_parts": {p["key"]: p["label"] for p in st["transition_parts"]},
+                "stat_keys": {d["key"]: "%s（%s）" % (d["label"], d["unit"]) if d["unit"] else d["label"]
+                              for d in st["stat_defs"]},
+                "job": {k: j.get(k) for k in ("running", "kind", "progress", "error")}}
+
+    def agent_clips(self, p):
+        """クリップの一覧（名前の一部・タグ・骨格の区分で絞り、limit・offset で区切る）"""
+        q = str(p.get("q") or "").lower()
+        tag = str(p.get("tag") or "")
+        want = bt.GROUPS.get(p.get("body_type") or "")
+        if p.get("body_type") and not want:
+            raise ValueError("body_type は %s のどれかです" % "・".join(bt.GROUPS))
+        limit = max(1, min(int(p.get("limit", 50)), 1000))
+        offset = max(0, int(p.get("offset", 0)))
+        types = self.body_types()
+        out = []
+        for c in self.state()["clips"]:
+            a = self._agent_clip(c, types)
+            if q and q not in a["name"].lower():
+                continue
+            if tag and tag not in a["tags"]:
+                continue
+            if want and a["body_type"] not in want:
+                continue
+            out.append(a)
+        return {"total": len(out), "offset": offset, "clips": out[offset:offset + limit]}
+
+    def agent_clip(self, name):
+        """1 本の詳細（タグの区間と、クリップ全体の数値）"""
+        c = next((c for c in self.state()["clips"] if c["name"] == name), None)
+        if c is None:
+            raise KeyError(name)
+        out = self._agent_clip(c, self.body_types())
+        out["joints"] = c["joints"]
+        tg = self.tags(name)
+        out["tag_spans"] = [{"tag": t["tag"], "start": t["start"], "end": t["end"], "source": src}
+                            for src in ("user", "auto") for t in tg[src]]
+        out["suggested"] = [{"tag": t["tag"], "start": t["start"], "end": t["end"],
+                             "confidence": self._round(t.get("confidence", 0), 3)} for t in tg["suggested"]]
+        out["stats"] = {k: self._round(v, 3) for k, v in qy.clip_stats(self.get_clip(name)).items()}
+        return out
+
+    AGENT_KEEP = ("clip", "file", "take", "start", "end", "start_sec", "end_sec", "score", "mirrored", "same_skeleton",
+                  "source", "local")
+    AGENT_KEEP_TRANSITION = ("cost", "parts", "src_frame", "query_src_frame")
+
+    def _agent_results(self, res, extra=(), stats=False):
+        out = []
+        for i, r in enumerate(res["results"]):
+            a = {"rank": i + 1}
+            for k in self.AGENT_KEEP + tuple(extra):
+                if k in r and r[k] is not None:
+                    v = r[k]
+                    a[k] = {kk: self._round(vv) for kk, vv in v.items()} if isinstance(v, dict) else self._round(v)
+            if "source" in a:                  # ワークスペースでは、どのインデックスの結果か
+                a["index"] = a.pop("source")
+            if stats and r.get("stats"):
+                a["stats"] = {k: self._round(v, 3) for k, v in r["stats"].items()}
+            out.append(a)
+        return {"count": len(out), "seconds": round(res.get("seconds", 0.0), 3), "results": out}
+
+    def agent_search(self, kind, p):
+        p = dict(p)
+        p.setdefault("top", self.AGENT_TOP)
+        stats = bool(p.pop("stats", False))
+        if kind == "similar":
+            return self._agent_results(self.search_similar(p), stats=stats)
+        if kind == "transition":
+            if p.get("direction", "next") not in ("next", "prev"):
+                raise ValueError("direction は next か prev です")
+            r = self._agent_results(self.search_transition(p), self.AGENT_KEEP_TRANSITION, stats)
+            for x in r["results"]:          # score は cost と同じなので重ねない
+                x.pop("score", None)
+            r["direction"] = p.get("direction", "next")
+            return r
+        if kind == "poses":
+            return self._agent_results(self.search_poses(p), stats=stats)
+        if kind == "filter":
+            res = self.filter(p)
+            top = int(p["top"])
+            out = []
+            for r in res["results"][:top]:
+                a = {"clip": r["clip"], "tags": r.get("tags") or []}
+                if r.get("source"):
+                    a["index"] = r["source"]
+                if r.get("stats"):
+                    a["stats"] = {k: self._round(v, 3) for k, v in r["stats"].items()}
+                out.append(a)
+            return {"total": len(res["results"]), "count": len(out), "results": out}
+        raise KeyError("agent/search/" + kind)
+
     @staticmethod
     def list_dir(path):
         path = os.path.abspath(os.path.expanduser(path or os.path.expanduser("~")))
@@ -1287,6 +1410,12 @@ class Handler(BaseHTTPRequestHandler):
                 r = a.collections()
             elif route == "prefs" and method == "GET":
                 r = a.get_pref(p.get("key"))
+            elif route == "agent/info":
+                r = a.agent_info()
+            elif route == "agent/clips":
+                r = a.agent_clips(p)
+            elif route == "agent/clip":
+                r = a.agent_clip(p["clip"])
             elif method != "POST":
                 return self._json({"error": "不明な API: %s" % route}, 404)
             elif route == "open":
@@ -1317,6 +1446,8 @@ class Handler(BaseHTTPRequestHandler):
                 r = a.load_external(p["path"], int(p.get("take", 0)), bool(p.get("reference")))
             elif route == "external/clear":
                 r = a.clear_external(bool(p.get("reference_only")))
+            elif route.startswith("agent/search/"):
+                r = a.agent_search(route[13:], p)
             elif route == "search/similar":
                 r = a.search_similar(p)
             elif route == "search/poses":
@@ -1387,6 +1518,33 @@ def make_server(index_dir=None, port=8765):
     return httpd
 
 
+def write_server_file(httpd, path=None):
+    """起動中のサーバーの URL・ポート・pid を書き出す（ポートは使用中なら次の番号に移るため、外から探せるように）。
+    終わるときに remove_server_file で消す。いくつも起動したときは、最後に起動したものが残る。"""
+    path = path or SERVER_FILE
+    port = httpd.server_address[1]
+    info = {"app": "kinedex", "version": VIEWER_VERSION, "url": "http://127.0.0.1:%d/" % port,
+            "api": "http://127.0.0.1:%d/api/" % port, "port": port, "pid": os.getpid(), "started_at": time.time()}
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(info, f, ensure_ascii=False, indent=1)
+    except OSError:
+        pass
+    return info
+
+
+def remove_server_file(path=None):
+    """自分が書いたものだけ消す（あとから起動したほかのサーバーのものは残す）"""
+    path = path or SERVER_FILE
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            if json.load(f).get("pid") != os.getpid():
+                return
+        os.remove(path)
+    except (OSError, ValueError):
+        pass
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="kinedex viewer", description="Kinedex のビューア（ブラウザで開く）")
     ap.add_argument("index", nargs="?", help="開くインデックスのフォルダかワークスペース（*.kinedex.json）。省略時は前回のもの")
@@ -1398,10 +1556,13 @@ def main(argv=None):
     print("Kinedex ビューア %s: %s （Ctrl+C で終了）" % (VIEWER_VERSION, url))
     if not a.no_browser:
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+    write_server_file(httpd)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        remove_server_file()
 
 
 if __name__ == "__main__":
