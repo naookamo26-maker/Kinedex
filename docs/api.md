@@ -20,7 +20,7 @@ python -m kinedex viewer D:/motion_index --no-browser      # exe なら Kinedex.
 起動中のサーバーは、ホームフォルダの `.kinedex_server.json` に居場所を書き出します（終わるときに消します）。
 
 ```json
-{"app": "kinedex", "version": "0.28.0", "url": "http://127.0.0.1:8765/", "api": "http://127.0.0.1:8765/api/",
+{"app": "kinedex", "version": "0.29.0", "url": "http://127.0.0.1:8765/", "api": "http://127.0.0.1:8765/api/",
  "port": 8765, "pid": 12345, "started_at": 1796944741.1}
 ```
 
@@ -56,7 +56,7 @@ curl -s http://127.0.0.1:8765/api/agent/info
 ```
 
 ```json
-{"app": "kinedex", "version": "0.28.0", "pid": 12345, "index_dir": "D:/motion_index", "has_index": true,
+{"app": "kinedex", "version": "0.29.0", "pid": 12345, "index_dir": "D:/motion_index", "has_index": true,
  "workspace": null, "clip_count": 812, "tags_in_use": ["ループ", "歩き", "走り"],
  "body_types": {"humanlike": "人型（準人型を含む）", "human": "人型", "semi": "準人型", "other": "非人型"},
  "transition_parts": {"pose": "姿勢", "velocity": "速さ", "root": "移動", "contact": "接地"},
@@ -156,7 +156,64 @@ curl -s -X POST http://127.0.0.1:8765/api/agent/search/filter -H "Content-Type: 
 {"total": 7, "count": 7, "results": [{"clip": "hero/run_jump.fbx", "tags": ["走り"], "stats": {"duration": 2.1, "...": 0}}]}
 ```
 
-## 5. そのほかの API（画面が使っているもの）
+## 5. 画面と連動する（`/api/agent/ui…`）
+
+ビューアの画面が開いていれば、エージェントは「画面で今見ているもの」を読み、画面にクリップを開かせたり、検索させて結果を出させたりできます。画面を開いていないときは、`agent/ui` は `{"connected": false}` を返し、画面への命令は 400（`画面が開いていません`）になります。
+
+### `GET agent/ui` ― 画面で今選んでいるもの
+
+```json
+{"connected": true, "pages": 1, "age_sec": 0.4,
+ "view": "clip", "clip": "hero/walk_01.fbx", "frame": 40, "range": [20, 60], "playing": false,
+ "origin": {"clip": "hero/walk_01.fbx", "range": [20, 60], "frame": 40},
+ "mode": "transition",
+ "query": {"mode": "transition", "clip": "hero/walk_01.fbx", "direction": "next", "frame": 40, "start": null, "end": null, "label": null, "total": null},
+ "results": [{"rank": 1, "clip": "hero/dash_start.fbx", "start": 0, "end": 45, "cost": 0.42, "src_frame": 0}],
+ "result_count": 12, "selected": 1}
+```
+
+| 項目 | 意味 |
+|---|---|
+| `view` | `clip`（1 本）・`compare`（結果と比較）・`joined`（つないだプレビュー）・`doll`（人形）・`empty` |
+| `clip`・`frame` | タイムラインの今のクリップと、元の FBX のフレーム番号。つないだプレビューでは、今のフレームが入っているクリップ |
+| `range` | タイムラインで選んでいる区間（無ければ null） |
+| `origin` | 検索の起点（検索バーに出ているクリップ・区間・つなぐフレーム） |
+| `mode` | 検索バーのモード（`similar`・`poses`・`trajectory`・`transition`・`filter`） |
+| `query`・`results`・`result_count`・`selected` | 結果の一覧の条件と、上から 50 件の要約、全体の件数、選んでいる結果の順位（1 から） |
+| `age_sec` | 画面がこの状態を知らせてからの秒数（画面は変わったときに知らせます。再生中は 1 秒ごと） |
+
+画面がいくつも開いているときは、いちばん新しく知らせてきた画面のものを返します。
+
+### `POST agent/ui/open` ― 画面にクリップを開かせる
+
+`{"clip", "frame"?, "start"?, "end"?}`。`frame` に合わせ、`start`・`end` を選んだ区間にします（両方指定）。開いたクリップは検索の起点になります。
+
+### `POST agent/ui/search/{similar|transition|poses|filter}` ― 検索して画面に出す
+
+引数は `agent/search/…` と同じです。サーバーで検索して要約を返し（`agent/search/…` と同じ形に `ui` を足したもの）、画面でも同じ条件で検索して結果の一覧に出します（画面の検索バー・［詳細］も、その条件に合わせます。指定の無い条件は既定に戻します）。画面は 1 位の結果を開きます。
+
+### `POST agent/ui/select` ― 画面で結果を選ぶ
+
+`{"rank": 2}` のように、画面の結果の一覧の順位（1 から）で選んで開きます。
+
+### 例: 「今のフレームから、突進する動きをつないで」
+
+`call` は「7. Python から使う」の関数です。
+
+```python
+u = call("agent/ui")                                   # 画面で今開いているクリップとフレーム
+r = call("agent/ui/search/transition", {
+    "clip": u["clip"], "frame": u["frame"], "direction": "next", "top": 10,
+    # 突進: 前へ速く移動するクリップに絞る（移動の向き -45〜45 度 = 前、速さは体格/秒）
+    "filter": {"conds": {"speed_mean": [1.5, None], "direction": [-45, 45]}},
+})
+print([(x["rank"], x["clip"], x["cost"]) for x in r["results"]])
+call("agent/ui/select", {"rank": 2})                   # 2 番目の候補をつないで見せる
+```
+
+「攻撃っぽいもの」のように名前や数値で決めにくいものは、`agent/clips?q=attack` やタグ（`agent/clips?tag=…`）で候補を探すか、見本のクリップを 1 本決めて `agent/ui/search/similar` で似た動きを集めてください。
+
+## 6. そのほかの API（画面が使っているもの）
 
 画面が使っている API も、そのまま呼べます。応答が大きいものがあるので、必要なときだけ使ってください。
 
@@ -172,9 +229,10 @@ curl -s -X POST http://127.0.0.1:8765/api/agent/search/filter -H "Content-Type: 
 | `POST load_fbx` `{"path"}` | インデックスに入れずに FBX を開く（検索の起点にできる。クリップ名は「外部:」で始まる） |
 | `POST search/trajectory`・`search/doll` | 軌跡・人形のポーズで探す（引数は `server.py` を参照） |
 | `GET state` | 画面の初期化用。全クリップと各種の定義（大きい） |
+| `GET ui/poll`・`POST ui/report`・`POST ui/bye` | 画面が命令を待つ・今の選択を知らせる・閉じたことを知らせる（画面だけが使います） |
 | `GET motion?clip=`・`GET preview?clip=` | 骨の動きの数値（とても大きい。エージェントには向きません） |
 
-## 6. Python から使う
+## 7. Python から使う
 
 標準ライブラリだけで呼べます。
 
@@ -197,7 +255,7 @@ for r in call("agent/search/transition", {"clip": walks[0]["name"], "top": 5})["
     print(r["rank"], r["clip"], r["cost"], r["src_frame"])
 ```
 
-## 7. 今はできないこと
+## 8. 今はできないこと
 
-- **画面の操作**: API で検索しても、開いている画面の表示は変わりません（画面は自分の操作のときだけサーバーに問い合わせます）。
 - **Maya への読み込み**: Kinedex は FBX を読むだけです。結果の `file`・`take`・`start`・`end` を、Maya 側のスクリプトに渡して読み込んでください。
+- **画面の細かい操作**: 画面に送れるのは、開く・検索する・結果を選ぶの 3 つです（再生・タグの編集・分布マップなどは送れません。タグは `tags/add` などで直接変えられます）。

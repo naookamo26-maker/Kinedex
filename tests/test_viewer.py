@@ -309,6 +309,58 @@ class ViewerApiTest(unittest.TestCase):
         server.remove_server_file(path)
         self.assertFalse(os.path.exists(path))
 
+    def test_agent_ui(self):
+        """画面との連動: 画面が知らせた選択をエージェントが読み、エージェントの命令を画面が受け取る"""
+        self.assertEqual(self.api("agent/ui"), {"connected": False, "pages": 0})
+        self.assertIn("error", self.api("agent/ui/open", {"clip": "heroA/walk.fbx"}, ok=False))   # 画面が無い
+        page = "testpage"
+        seq = self.api("ui/poll?page=%s&after=-1" % page)["seq"]           # 開いた直後は今の番号だけ
+        st = {"view": "clip", "clip": "heroA/walk.fbx", "frame": 40, "results": [], "selected": None}
+        self.api("ui/report", {"page": page, "state": st})
+        u = self.api("agent/ui")
+        self.assertTrue(u["connected"])
+        self.assertEqual((u["clip"], u["frame"], u["pages"]), ("heroA/walk.fbx", 40, 1))
+        self.assertIn("error", self.api("ui/report", {"page": page}, ok=False))
+
+        def poll(after, out):
+            out.append(self.api("ui/poll?page=%s&after=%d&wait=10" % (page, after)))
+
+        # 待っている画面に、開く命令が届く
+        got = []
+        th = threading.Thread(target=poll, args=(seq, got))
+        th.start()
+        time.sleep(0.2)
+        r = self.api("agent/ui/open", {"clip": "heroA/walk.fbx", "frame": 40})
+        self.assertTrue(r["sent"])
+        th.join(10)
+        self.assertEqual(got[0]["commands"], [{"type": "open", "clip": "heroA/walk.fbx", "frame": 40.0, "seq": r["seq"]}])
+        seq = got[0]["seq"]
+        self.assertEqual(self.call("/api/agent/ui/open", {"clip": "nothing.fbx"})[0], 400)
+        self.assertIn("error", self.api("agent/ui/open", {"clip": "heroA/walk.fbx", "start": 3}, ok=False))
+        # 検索: 要約を返し、同じ引数を画面に送る（stats は画面には送らない）
+        r = self.api("agent/ui/search/transition", {"clip": "heroA/walk.fbx", "frame": 40, "top": 3, "stats": True,
+                                                    "filter": {"conds": {"speed_mean": [0.1, None]}}})
+        self.assertTrue(r["results"] and r["ui"]["sent"])
+        self.assertIn("stats", r["results"][0])
+        got = self.api("ui/poll?page=%s&after=%d" % (page, seq))
+        c = got["commands"][-1]
+        self.assertEqual((c["type"], c["kind"]), ("search", "transition"))
+        self.assertEqual(c["params"], {"clip": "heroA/walk.fbx", "frame": 40, "top": 3,
+                                       "filter": {"conds": {"speed_mean": [0.1, None]}}})
+        seq = got["seq"]
+        self.assertIn("error", self.api("agent/ui/search/transition", {"clip": "heroA/walk.fbx", "direction": "up"}, ok=False))
+        self.assertEqual(self.api("ui/poll?page=%s&after=%d&wait=0" % (page, seq))["commands"], [])   # 誤りは送らない
+        self.assertEqual(self.call("/api/agent/ui/search/unknown", {})[0], 400)
+        # 結果を選ぶ
+        r = self.api("agent/ui/select", {"rank": 2})
+        self.assertEqual(self.api("ui/poll?page=%s&after=%d" % (page, seq))["commands"][-1]["rank"], 2)
+        self.assertIn("error", self.api("agent/ui/select", {"rank": 0}, ok=False))
+        # サーバーが起動し直したとき（画面の番号のほうが大きい）は、今の番号だけをすぐ返す
+        self.assertEqual(self.api("ui/poll?page=%s&after=9999" % page)["commands"], [])
+        # 画面を閉じると、つながっていない状態に戻る
+        self.api("ui/bye", {"page": page})
+        self.assertFalse(self.api("agent/ui")["connected"])
+
     def test_search_poses(self):
         r = self.api("search/poses", {"clip": "heroA/jump.fbx", "frames": [10, 30], "top": 5})
         self.assertTrue(r["results"])

@@ -3954,6 +3954,119 @@ document.querySelectorAll('[data-fold] .fold').forEach((b) => (b.onclick = (e) =
 }));
 
 // ---------------------------------------------------------------------------
+//  AI エージェントとの連動（docs/api.md）。今の選択をサーバーに知らせ、エージェントからの命令（開く・検索・選ぶ）を待つ
+// ---------------------------------------------------------------------------
+const UI_PAGE = Math.random().toString(36).slice(2, 12);
+const rnd = (v, n = 4) => (typeof v === 'number' ? +v.toFixed(n) : v ?? null);
+function uiSnapshot() {
+  let clip = null, frame = null;
+  if (S.cur && S.view !== 'doll') {
+    if (S.joined) { const sa = seqAt(S.t); if (sa) { clip = sa.clip; frame = rnd(sa.f, 2); } }
+    else { clip = S.cur.name; frame = rnd(curFrame(), 2); }
+  }
+  const q = S.query, o = S.origin;
+  const qd = q && { mode: q.mode, clip: q.clip?.startsWith?.('<') ? null : q.clip ?? null, start: rnd(q.start), end: rnd(q.end),
+    direction: q.direction ?? null, frame: rnd(q.frame), label: q.desc ?? null, total: q.total ?? null };
+  return {
+    view: S.view === 'doll' ? 'doll' : S.joined ? 'joined' : S.compare ? 'compare' : S.cur ? 'clip' : 'empty',
+    clip, frame, range: S.range ? S.range.map((x) => rnd(x)) : null, playing: S.playing,
+    origin: o && !o.chain ? { clip: o.clip, range: o.range ? o.range.map((x) => rnd(x)) : null, frame: rnd(o.frame) } : null,
+    mode: mode(),
+    query: qd,
+    results: S.results.slice(0, 50).map((r, i) => ({ rank: i + 1, clip: r.clip, start: rnd(r.start), end: rnd(r.end),
+      ...(r.cost != null ? { cost: rnd(r.cost) } : { score: rnd(r.score) }), ...(r.src_frame != null ? { src_frame: rnd(r.src_frame) } : {}) })),
+    result_count: S.results.length,
+    selected: S.selResult >= 0 ? S.selResult + 1 : null,
+  };
+}
+let uiLast = '', uiLastAt = 0;
+async function uiReport() {
+  let st;
+  try { st = JSON.stringify(uiSnapshot()); } catch (e) { return; }
+  const now = Date.now();
+  if (st === uiLast || (S.playing && now - uiLastAt < 1000)) return;    // 再生中は 1 秒に 1 回まで
+  uiLast = st; uiLastAt = now;
+  try {
+    await fetch('/api/ui/report', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: `{"page":${JSON.stringify(UI_PAGE)},"state":${st}}` });
+  } catch (e) { uiLast = ''; }
+}
+// エージェントの検索の引数を検索バーと［詳細］に写す（画面から検索したときと同じく、履歴・結果の一覧・比較に出し、
+// 写した条件で検索するので「条件が変わっています」にもならない）。指定の無いものは既定に戻す
+function applyAgentParams(kind, p) {
+  document.querySelector(`input[name=mode][value=${kind}]`).checked = true;
+  if (kind === 'transition') {
+    document.querySelector(`input[name=transDir][value=${p.direction === 'prev' ? 'prev' : 'next'}]`).checked = true;
+    $('transAtCur').checked = p.frame != null;
+    $('transAnywhere').checked = !!p.anywhere;
+  }
+  if (kind === 'similar' || kind === 'transition') {
+    setOrigin({ clip: p.clip, range: p.start != null && p.end != null ? [+p.start, +p.end] : null, frame: p.frame ?? null });
+    S.originLive = false;
+  }
+  if (kind === 'poses') {
+    document.querySelector('input[name=poseSrc][value=clip]').checked = true;
+    S.pins = (p.frames || []).map(Number); S.pinsClip = p.clip;
+    $('minGap').value = p.min_gap ?? 0; $('maxGap').value = p.max_gap ?? 2; $('velW').value = p.velocity_weight ?? 0.3;
+  }
+  $('optTop').value = p.top ?? 10;
+  $('optSkeleton').value = p.skeleton || '';
+  $('optBody').value = p.body_type || '';
+  $('optSearchMirror').checked = p.mirror ?? true;
+  if ($('optSources').querySelector(`option[value="${CSS.escape((p.sources || [])[0] || '')}"]`)) $('optSources').value = (p.sources || [])[0] || '';
+  $('weights').querySelectorAll('input').forEach((i) => { i.value = p.weights?.[i.dataset.g] ?? 1; i.nextElementSibling.textContent = (+i.value).toFixed(1); });
+  $('transWeights').querySelectorAll('input').forEach((i) => { i.value = p.weights?.[i.dataset.k] ?? i.dataset.d; i.nextElementSibling.textContent = (+i.value).toFixed(2); });
+  const f = p.filter || {};
+  $('useFilter').checked = !!(f.tags?.length || Object.keys(f.conds || {}).length);
+  if ($('useFilter').checked || kind === 'filter') {
+    $('statRows').innerHTML = '';
+    for (const [k, [lo, hi]] of Object.entries(f.conds || {})) {
+      addStatRow(k);
+      const ins = $('statRows').querySelectorAll(`input[data-k="${k}"]`), sl = $('statRows').querySelector(`select[data-k="${k}"]`);
+      if (sl) sl.value = `${lo},${hi}`;
+      else if (ins.length) { ins[0].value = lo ?? ''; ins[1].value = hi ?? ''; }
+    }
+    document.activeElement?.blur?.();
+    $('filterTags').value = (f.tags || []).join(', ');
+    renderStatRows();
+  }
+  renderPins();
+}
+async function uiCommand(c) {
+  if (!S.state?.has_index && c.type !== 'open') return;
+  if (c.type === 'open') {
+    setPlaying(false);
+    closeOverlays();
+    await openClip(c.clip, { origin: true, range: c.start != null ? [c.start, c.end] : null, frame: c.frame });
+    updateFrameUI();
+    toast(`エージェント: ${clipLabel(c.clip)} を開きました`, false, 2000);
+  } else if (c.type === 'search') {
+    applyAgentParams(c.kind, c.params || {});
+    await onModeChanged();
+    await execSearch(buildSearchSpec());
+    toast('エージェントが検索しました', false, 2000);
+  } else if (c.type === 'select') {
+    if (!S.results[c.rank - 1]) throw new Error(`エージェント: 結果 ${c.rank} がありません`);
+    showTab('results');
+    await openResult(c.rank - 1);
+  }
+}
+let uiSeq = -1;
+async function uiPollLoop() {
+  for (;;) {
+    try {
+      const res = await fetch('/api/ui/poll?' + qs({ page: UI_PAGE, after: uiSeq, wait: 25 }));
+      const js = await res.json();
+      if (!res.ok || js.error) throw new Error(js.error || res.statusText);
+      const fresh = uiSeq >= 0;
+      uiSeq = js.seq;
+      if (fresh) for (const c of js.commands) await guard(() => uiCommand(c));
+    } catch (e) {
+      await new Promise((r) => setTimeout(r, 3000));      // サーバーが止まっているあいだは間をあけて待ち直す
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 //  起動
 // ---------------------------------------------------------------------------
 updateCamera();
@@ -3969,6 +4082,9 @@ guard(async () => {
   loadSearches();
   loadCollections();
   if (!S.state.has_index) toast('［インデックスを開く…］か［作成・更新…］から始めてください', false, 6000);
+  setInterval(uiReport, 400);
+  uiPollLoop();
+  window.addEventListener('pagehide', () => navigator.sendBeacon('/api/ui/bye', JSON.stringify({ page: UI_PAGE })));
 });
 requestAnimationFrame(tick);
 window.__msv = { S, MP, SHELF, SCOPE, cam, scene, actors: () => actors, mapToScreen, api, openClip, openResult, runSearch, setRange, addPin, setShelf, showMap, openIndex, searchByReference, screenOf: (j) => { const rc = canvas.getBoundingClientRect(); const p = dollP(j).project(camera); return [rc.left + (p.x + 1) / 2 * rc.width, rc.top + (1 - p.y) / 2 * rc.height]; } };   // 動作確認用
