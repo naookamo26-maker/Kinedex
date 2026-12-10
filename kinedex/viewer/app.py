@@ -72,6 +72,14 @@ def main(argv=None):
     httpd = server.make_server(a.index, a.port)
     url = "http://127.0.0.1:%d/" % httpd.server_address[1]
     title = "Kinedex %s" % server.VIEWER_VERSION
+    server.write_server_file(httpd)          # エージェントやスクリプトがポートを探すため（docs/api.md）
+    try:
+        return _serve(httpd, a, url, title)
+    finally:
+        server.remove_server_file()
+
+
+def _serve(httpd, a, url, title):
     if not a.browser and not a.no_browser and _qt():
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         print("%s: %s" % (title, url))

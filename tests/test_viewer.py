@@ -232,6 +232,83 @@ class ViewerApiTest(unittest.TestCase):
         finally:
             self.api("tags/remove", {"clip": "heroA/punch.fbx", "tag": "kougeki", "start": 20.0})
 
+    def test_agent_api(self):
+        """AI エージェント・スクリプト向けの軽い API（docs/api.md）"""
+        info = self.api("agent/info")
+        self.assertEqual(info["app"], "kinedex")
+        self.assertTrue(info["has_index"])
+        self.assertGreaterEqual(info["clip_count"], 8)
+        self.assertIn("humanlike", info["body_types"])
+        self.assertIn("pose", info["transition_parts"])
+        self.assertIn("duration", info["stat_keys"])
+        # 一覧: 名前の一部・骨格の区分で絞り、limit・offset で区切る
+        cl = self.api("agent/clips?q=WALK")
+        self.assertEqual(sorted(c["name"] for c in cl["clips"]), ["heroA/walk.fbx", "heroB/walk.fbx", "quad/walk.fbx"])
+        self.assertEqual(set(cl["clips"][0]), {"name", "file", "take", "start", "end", "fps", "duration", "body_type", "tags"})
+        hum = self.api("agent/clips?body_type=humanlike")["clips"]
+        self.assertNotIn("quad/walk.fbx", [c["name"] for c in hum])
+        page = self.api("agent/clips?limit=3&offset=2")
+        self.assertEqual(len(page["clips"]), 3)
+        self.assertEqual(page["offset"], 2)
+        self.assertIn("error", self.api("agent/clips?body_type=robot", ok=False))
+        # 1 本の詳細: タグの区間と数値
+        self.api("tags/add", {"clip": "heroA/punch.fbx", "tag": "agent_t", "start": 10, "end": 30})
+        try:
+            c = self.api("agent/clip?clip=heroA/punch.fbx")
+            self.assertIn({"tag": "agent_t", "start": 10.0, "end": 30.0, "source": "user"}, c["tag_spans"])
+            self.assertIn("agent_t", c["tags"])
+            self.assertEqual(set(c["stats"]), set(qy.STAT_KEYS))
+            self.assertEqual(self.api("agent/clips?tag=agent_t")["total"], 1)
+            self.assertIn("agent_t", self.api("agent/info")["tags_in_use"])
+        finally:
+            self.api("tags/remove", {"clip": "heroA/punch.fbx", "tag": "agent_t", "start": 10.0})
+        self.assertEqual(self.call("/api/agent/clip?clip=nothing.fbx")[0], 400)
+        # 似た動き: 既定は 10 件、要る項目だけ（数値は stats: true のときだけ）
+        r = self.api("agent/search/similar", {"clip": "heroA/punch.fbx", "start": 20, "end": 60})
+        self.assertLessEqual(r["count"], 10)
+        x = r["results"][0]
+        self.assertEqual(x["rank"], 1)
+        self.assertIn("heroB/punch.fbx", [y["clip"] for y in r["results"][:4]])
+        self.assertTrue({"clip", "file", "start", "end", "score"} <= set(x))
+        self.assertNotIn("stats", x)
+        self.assertNotIn("prefilter", x)
+        r = self.api("agent/search/similar", {"clip": "heroA/punch.fbx", "top": 3, "stats": True})
+        self.assertEqual(r["count"], 3)
+        self.assertIn("stats", r["results"][0])
+        # 接続候補: コストと内訳、つなぐフレーム
+        r = self.api("agent/search/transition", {"clip": "heroA/walk.fbx", "direction": "prev", "top": 4})
+        self.assertEqual(r["direction"], "prev")
+        self.assertEqual(r["count"], 4)
+        x = r["results"][0]
+        self.assertTrue({"clip", "cost", "parts", "src_frame", "query_src_frame", "start", "end"} <= set(x))
+        self.assertNotIn("pairs", x)
+        self.assertNotIn("score", x)
+        self.assertIn("error", self.api("agent/search/transition", {"clip": "heroA/walk.fbx", "direction": "up"}, ok=False))
+        # 数値の条件・タグで絞る
+        r = self.api("agent/search/filter", {"filter": {"conds": {"duration": [1, None]}}, "top": 2})
+        self.assertEqual(r["count"], 2)
+        self.assertGreaterEqual(r["total"], 8)
+        self.assertIn("stats", r["results"][0])
+        self.assertEqual(self.call("/api/agent/search/unknown", {})[0], 400)
+
+    def test_server_file(self):
+        """起動中のサーバーの URL・ポートをファイルに書き、自分のものだけ消す"""
+        path = os.path.join(self.tmp, "server.json")
+        info = server.write_server_file(self.httpd, path)
+        with open(path, encoding="utf-8") as f:
+            js = json.load(f)
+        self.assertEqual(js["port"], self.port)
+        self.assertEqual(js["api"], "http://127.0.0.1:%d/api/" % self.port)
+        self.assertEqual(js["pid"], os.getpid())
+        self.assertEqual(info, js)
+        with open(path, "w", encoding="utf-8") as f:      # ほかのサーバーが書いたものは消さない
+            json.dump(dict(js, pid=-1), f)
+        server.remove_server_file(path)
+        self.assertTrue(os.path.exists(path))
+        server.write_server_file(self.httpd, path)
+        server.remove_server_file(path)
+        self.assertFalse(os.path.exists(path))
+
     def test_search_poses(self):
         r = self.api("search/poses", {"clip": "heroA/jump.fbx", "frames": [10, 30], "top": 5})
         self.assertTrue(r["results"])
@@ -667,6 +744,13 @@ class WorkspaceApiTest(unittest.TestCase):
         r = self.api("search/transition", {"clip": "charA/walk.fbx", "sources": ["charB"]})
         self.assertEqual({x["source"] for x in r["results"]}, {"charB"})
         self.assertTrue(all(x["source"] == "charB" for x in r["results"]))
+        # エージェント向けの API でも、どのインデックスのものかを返す
+        info = self.api("agent/info")
+        self.assertEqual(info["workspace"]["indexes"], ["charA", "charB"])
+        cl = self.api("agent/clips?q=charB/")["clips"]
+        self.assertTrue(cl and all(c["index"] == "charB" for c in cl))
+        r = self.api("agent/search/transition", {"clip": "charA/walk.fbx", "sources": ["charB"]})
+        self.assertTrue(r["results"] and all(x["index"] == "charB" and x["local"] for x in r["results"]))
         r = self.api("search/poses", {"clip": "charA/jump.fbx", "frames": [10, 30], "top": 5, "sources": ["charA"]})
         self.assertTrue(all(x["source"] == "charA" for x in r["results"]))
         r = self.api("search/filter", {"filter": {"conds": {"speed_mean": [0.3, None]}}, "sources": ["charB"]})
