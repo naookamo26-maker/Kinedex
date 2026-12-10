@@ -1243,6 +1243,7 @@ function setScope(src) {
 function shelfHas(c, kind = SHELF.kind, value = SHELF.value) {
   if (kind === 'src') return c.source === value;
   if (kind === 'skel') return c.signature === value;
+  if (kind === 'name') return inNameGroup(c, value);
   if (kind === 'body') return !c.external && inBodyGroup(bodyTypeOf(c.signature), value);
   if (kind === 'tag') return value === '__none' ? !c.user_tags.length : value === '__sug' ? c.suggested > 0 : c.user_tags.includes(value) || c.auto_tags.includes(value);
   return true;
@@ -1255,14 +1256,97 @@ function shelfLabel1(kind, value) {
   if (kind === 'src') return `インデックス ${value}`;
   if (kind === 'skel') { const g = skeletonGroups().find((x) => x.sig === value); return g ? `${bodyType(g)}・骨 ${g.joints}` : '骨格'; }
   if (kind === 'body') return BODY_GROUP_LABEL[value] || '骨格';
+  if (kind === 'name') return nameLabel(value);
   if (kind === 'tag') return value === '__none' ? '人のタグなし' : value === '__sug' ? '提案あり' : `タグ ${value}`;
   return 'すべてのクリップ';
 }
-const SHELF_ICON = { all: 'list', src: 'stack', skel: 'doll', body: 'doll', tag: 'tag', col: 'star' };
+const SHELF_ICON = { all: 'list', src: 'stack', name: 'folder', skel: 'doll', body: 'doll', tag: 'tag', col: 'star' };
 // 棚と名前の絞り込みに入るクリップ（分布マップの薄さ・重複の対象にも使う）
 function shelfClips() {
   const words = $('filterText').value.trim().toLowerCase().split(/\s+/).filter(Boolean);
   return scopeClips().filter((c) => shelfHas(c) && (!words.length || words.every((w) => c.name.toLowerCase().includes(w))));
+}
+// ---- ライブラリのツリー（インデックス・ファイル名の分類・骨格） ----
+// 開いている・畳んでいる枝（id → true/false。既定と違うものだけ残す。設定に保存）
+function treeOpen(id, def = false) { return LY.tree[id] ?? def; }
+function treeRow(kind, value, label, n, id, hasKids, depth, extra = '', tip = label, cls = '') {
+  const sel = cls === 'nosel' ? '' : cls || (SHELF.kind === kind && SHELF.value === value ? 'sel' : '');
+  const tw = hasKids ? `<button class="tw${treeOpen(id, id[0] !== 'n') ? ' open' : ''}" data-tw="${esc(id)}" data-def="${id[0] !== 'n' ? 1 : 0}" title="畳む・開く">${icon('chev')}</button>` : '<span class="tw"></span>';
+  return `<li data-kind="${kind}" data-value="${esc(value)}" class="${sel}" style="--depth:${depth}" title="${esc(tip)}">
+    ${tw}${extra}<span class="nm">${esc(label)}</span><span class="n">${n}</span></li>`;
+}
+// ファイル名で分けた分類: クリップの名前（インデックスのフォルダからの相対パス）を、フォルダとファイル名の
+// 区切り（_ - . 空白）で分ける。大文字・小文字は区別しない。2 本以上が入るまとまり（フォルダは 1 本でも）を枝にする。
+// 枝の値は「インデックスのラベル \u0001 区切ったキーを \u0002 でつないだもの」で、そこから始まるクリップが入る
+const NK_SEP = '\u0002';
+function nameKeys(c) {
+  if (c._nk) return c._nk;
+  const [file, take] = String(c.local ?? c.name).split('::');
+  const parts = file.split(/[\\/]/).filter(Boolean), base = (parts.pop() || '').replace(/\.fbx$/i, '');
+  const ks = [...parts.map((d) => ['d:' + d.toLowerCase(), d]), ...base.split(/[_\-.\s]+/).filter(Boolean).map((t) => ['t:' + t.toLowerCase(), t])];
+  if (take) ks.push(['k:' + take.toLowerCase(), take]);
+  c._nk = ks; c._nks = ks.map((k) => k[0]).join(NK_SEP);
+  return ks;
+}
+const NT = { clips: null, trees: new Map() };
+function nameTree(src) {
+  const clips = S.state?.clips || [];
+  if (NT.clips !== clips) { NT.clips = clips; NT.trees = new Map(); }
+  if (NT.trees.has(src)) return NT.trees.get(src);
+  const root = { k: '', label: '', n: 0, kids: new Map() };
+  for (const c of clips) {
+    if (c.external || (c.source || '') !== src) continue;
+    root.n++;
+    let node = root;
+    for (const [k, label] of nameKeys(c)) {
+      let ch = node.kids.get(k);
+      if (!ch) node.kids.set(k, (ch = { k: node.k ? node.k + NK_SEP + k : k, label, folder: k[0] === 'd', n: 0, kids: new Map() }));
+      ch.n++; node = ch;
+    }
+  }
+  const cmp = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+  const fix = (node, isRoot) => {
+    let kids = [...node.kids.values()].filter((x) => x.n >= 2 || (x.folder && x.n >= 1));
+    // 子が 1 つで、その子にすべてが入るなら 1 段にまとめる（フォルダどうしは「a/b」、名前どうしは「a_b」。名前の段はフォルダに入れる）
+    while (kids.length === 1 && kids[0].n === node.n) {
+      const ch = kids[0];
+      if (isRoot || (node.folder && !ch.folder)) { /* 段を飛ばす */ }
+      else { node.label += (ch.folder ? '/' : '_') + ch.label; node.k = ch.k; }
+      kids = [...ch.kids.values()].filter((x) => x.n >= 2 || (x.folder && x.n >= 1));
+    }
+    node.kids = kids.map((x) => fix(x, false)).sort((a, b) => (b.folder - a.folder) || cmp.compare(a.label, b.label));
+    return node;
+  };
+  const t = fix(root, true);
+  NT.trees.set(src, t);
+  return t;
+}
+function nameRows(nodes, depth, src) {
+  return nodes.map((x) => {
+    const id = 'n:' + src + '\u0001' + x.k, open = treeOpen(id);
+    return treeRow('name', src + '\u0001' + x.k, x.label, x.n, id, x.kids.length > 0, depth, icon(x.folder ? 'folder' : 'file'),
+      `${x.folder ? 'フォルダ' : 'ファイル名'}: ${x.label}`) + (open ? nameRows(x.kids, depth + 1, src) : '');
+  }).join('');
+}
+function inNameGroup(c, value) {
+  const i = value.indexOf('\u0001'), src = value.slice(0, i), k = value.slice(i + 1);
+  if (c.external || (c.source || '') !== src) return false;
+  nameKeys(c);
+  return !k || c._nks === k || c._nks.startsWith(k + NK_SEP);
+}
+function nameLabel(value) {
+  const i = value.indexOf('\u0001'), src = value.slice(0, i), k = value.slice(i + 1);
+  // 上の枝から名前をつなぐ（フォルダの後は /、ファイル名の区切りは _）
+  const find = (nodes, pre) => {
+    for (const x of nodes) {
+      const lab = pre ? pre + (x.folder || pre.endsWith('/') ? '' : '_') + x.label : x.label;
+      if (x.k === k) return lab;
+      const y = find(x.kids, x.folder ? lab + '/' : lab); if (y) return y;
+    }
+    return null;
+  };
+  const lab = find(nameTree(src).kids, '');
+  return lab ? (src && !SCOPE.src ? `${src}・` : '') + lab : 'ファイル名';
 }
 function renderClipList() {
   if (!S.state) return;
@@ -1274,20 +1358,32 @@ function renderClipList() {
     ${extra}<span class="nm">${esc(label)}</span><span class="n">${n}</span></li>`;
   const count = (kind, value) => clips.reduce((a, c) => a + (shelfHas(c, kind, value) ? 1 : 0), 0);   // 行の少ない棚だけに使う（タグは下でまとめて数える）
   $('shelfTop').innerHTML = row('all', '', SCOPE.src ? `${SCOPE.src} のすべて` : 'すべてのクリップ', clips.length, icon('list'));
-  // インデックス（複数のときだけ）
+  // インデックスと、その下のファイル名で分けた分類（ツリー。▸ で畳む）
   const ents = wsEntries().filter((e) => e.enabled !== false && e.label);
-  $('shelf-src').classList.toggle('hidden', !isMulti());
-  const srcN = new Map(); for (const c of all) srcN.set(c.source, (srcN.get(c.source) || 0) + 1);
-  $('shelf-src').querySelector('ul').innerHTML = isMulti() ? ents.map((e) => row('src', e.label, e.label, srcN.get(e.label) || 0, srcChip(e.label).replace(/>[^<]*</, '><'),
-    `${e.label}\n${e.path || ''}\nクリックでこのインデックスだけにする（骨格・タグ・結果・検索もこの中だけ）。もう一度で外す`, SCOPE.src === e.label ? 'sel' : '')).join('') : '';
-  // 骨格（1 種類だけなら出さない）。区分ごとにまとめ、その下に骨格を並べる。
+  const multi = isMulti();
+  $('shelf-src').classList.toggle('hidden', !ents.length || !all.length);
+  $('shelf-src').querySelector('ul').innerHTML = ents.map((e) => {
+    const src = multi ? e.label : '', tree = nameTree(src), id = 's:' + src;
+    const tip = `${e.label}\n${e.path || ''}${e.source ? `\nFBX: ${e.source}` : ''}\n` +
+      (multi ? 'クリックでこのインデックスだけにする（骨格・タグ・結果・検索もこの中だけ）。もう一度で外す' : 'クリックですべてのクリップ');
+    const head = treeRow(multi ? 'src' : 'all', src, e.label, tree.n, id, tree.kids.length > 0, 0,
+      multi ? srcChip(e.label).replace(/>[^<]*</, '><') : icon('stack'), tip, multi ? (SCOPE.src === e.label ? 'sel' : '') : 'nosel');
+    return head + (treeOpen(id, true) ? nameRows(tree.kids, 1, src) : '');
+  }).join('');
+  // 骨格（1 種類だけなら出さない）。区分ごとにまとめ、その下に骨格を並べる（ツリー。▸ で畳む）。
   // 人型と準人型は「人型（準人型を含む）」の下に入れ、まとめても分けても選べるようにする
   const G = skeletonGroups();
   $('shelf-skel').classList.toggle('hidden', G.length <= 1);
-  $('shelf-skel').querySelector('ul').innerHTML = bodySections(G).map(({ key, gs, n, depth }) =>
-    row('body', key, BODY_GROUP_LABEL[key], n, `<span class="btype ${key}"></span>`, BODY_GROUP_LABEL[key], depth ? 'sub' : '') +
-    (key === 'humanlike' ? '' : gs.map((g) => row('skel', g.sig, `${bodyType(g)}・骨 ${g.joints}`, g.clips.length,
-      `<span class="dot" style="background:${sigColor(g.sig)}"></span>`, bodyTip(g.sig, g.rep.name), depth ? 'sub2' : 'sub')).join(''))).join('');
+  let hideSub = false;
+  $('shelf-skel').querySelector('ul').innerHTML = bodySections(G).map(({ key, gs, n, depth }) => {
+    if (depth === 0) hideSub = false;
+    else if (hideSub) return '';
+    const id = 'b:' + key, open = treeOpen(id, true);
+    if (key === 'humanlike') { hideSub = !open; return treeRow('body', key, BODY_GROUP_LABEL[key], n, id, true, 0, `<span class="btype ${key}"></span>`); }
+    return treeRow('body', key, BODY_GROUP_LABEL[key], n, id, gs.length > 0, depth, `<span class="btype ${key}"></span>`) +
+      (open ? gs.map((g) => treeRow('skel', g.sig, `${bodyType(g)}・骨 ${g.joints}`, g.clips.length, '', false, depth + 1,
+        `<span class="dot" style="background:${sigColor(g.sig)}"></span>`, bodyTip(g.sig, g.rep.name))).join('') : '');
+  }).join('');
   // タグ（人のタグが先、自動のタグが後）
   const user = new Map(), auto = new Map(), tagN = new Map();
   let none = 0, sug = 0;
@@ -1339,9 +1435,18 @@ function clearShelf() { $('filterText').value = ''; SCOPE.src = ''; $('optSource
 // 詳細の［対象］で選んだインデックスも、左のライブラリの絞り込みと同じにする
 $('optSources').addEventListener('change', () => setScope($('optSources').value));
 $('shelves').addEventListener('click', (e) => {
+  const tw = e.target.closest('.tw[data-tw]');
+  if (tw) {                                    // 枝を畳む・開く（選ばない）
+    const id = tw.dataset.tw, def = tw.dataset.def === '1', open = !treeOpen(id, def);
+    if (open === def) delete LY.tree[id]; else LY.tree[id] = open;
+    renderClipList(); saveLayout();
+    return;
+  }
   const li = e.target.closest('.shelf-list li[data-kind]'); if (!li) return;
   const { kind, value } = li.dataset, listing = S.query?.mode === 'shelf' || S.query?.mode === 'collection';
   if (kind === 'src') return setScope(SCOPE.src === value ? '' : value);     // インデックスはほかの選択（骨格・タグ）を絞る
+  // ほかのインデックスに絞っているときに、別のインデックスの分類を選んだら、絞り込みを外す
+  if (kind === 'name' && SCOPE.src && SCOPE.src !== value.split('\u0001')[0]) { SCOPE.src = ''; $('optSources').value = ''; renderQueryDesc(); }
   // 選んでいる棚をもう一度押すと外す（結果がほかの検索に変わっていれば、その棚をもう一度並べる）
   if (kind !== 'all' && SHELF.kind === kind && SHELF.value === value && listing) return setShelf('all');
   setShelf(kind, value);
@@ -2978,7 +3083,6 @@ async function browse(path) {
   $('dlgList').innerHTML = items.join('') || '<li class="muted">（空）</li>';
   $('dlgMsg').textContent = r.is_index ? '✓ インデックスのフォルダです' : '';
   $('dlgOk').disabled = D.mode === 'add' && !r.is_index;
-  if (D.mode === 'build') $('bFolder').value = r.path;
 }
 const sep = () => (D.path.includes('\\') ? '\\' : '/');
 function join(a, b) { return /[\\/]$/.test(a) ? a + b : a + sep() + b; }
@@ -2994,22 +3098,21 @@ function commonDir(paths) {
 function openDialog(mode) {
   D.mode = mode;
   const st = S.state || {};
-  const titles = { ref: '参考の FBX で似た動きを探す', index: 'インデックス・ワークスペースを開く', build: 'インデックスを作る・更新する', fbx: 'FBX を開く', add: 'インデックスを足す', wssave: 'ワークスペースを保存' };
+  const titles = { ref: '参考の FBX で似た動きを探す', index: 'インデックス・ワークスペースを開く', fbx: 'FBX を開く', add: 'インデックスを足す', wssave: 'ワークスペースを保存',
+    pickFolder: 'FBX のフォルダを選ぶ', pickIndex: 'インデックスの保存先を選ぶ' };
   $('dlgTitle').textContent = titles[mode];
-  $('dlgExtra').innerHTML = mode === 'build' ? `
-    <div class="field" title="下の一覧で選ぶ（サブフォルダも読みます）"><span class="fl">FBX のフォルダ</span><input id="bFolder" class="grow"></div>
-    <div class="field"><span class="fl">保存先</span><input id="bIndex" class="grow" value="${esc(st.index_dir || '')}" placeholder="（空なら FBX のフォルダの中）"></div>
-    <label class="switch" title="変更のないファイルも作り直す"><input type="checkbox" id="bForce">すべて作り直す</label>`
-    : mode === 'wssave' ? `<div class="field" title="下の一覧で保存するフォルダを選ぶ"><span class="fl">名前</span><input id="wsName" class="grow" value="${esc(st.workspace?.name || '')}" placeholder="例: project_a"><span class="unit">.kinedex.json</span></div>` : '';
+  $('dlgOk').textContent = isPick() ? 'フォルダーの選択' : 'OK';
+  $('dlgExtra').innerHTML = mode === 'wssave' ? `<div class="field" title="下の一覧で保存するフォルダを選ぶ"><span class="fl">名前</span><input id="wsName" class="grow" value="${esc(st.workspace?.name || '')}" placeholder="例: project_a"><span class="unit">.kinedex.json</span></div>` : '';
   $('dlgOk').disabled = false;
-  const recent = mode === 'build' ? st.recent_folders : mode === 'index' ? [...(st.recent_workspaces || []), ...(st.recent_indexes || [])].slice(0, 12)
+  const recent = mode === 'pickFolder' ? st.recent_folders : mode === 'pickIndex' ? st.recent_indexes : mode === 'index' ? [...(st.recent_workspaces || []), ...(st.recent_indexes || [])].slice(0, 12)
     : mode === 'wssave' ? (st.recent_workspaces || []).map((p) => p.replace(/[\\/][^\\/]*$/, '')) : st.recent_indexes;
   $('dlgRecent').innerHTML = (recent || []).map((p) => `<span class="chip" data-p="${esc(p)}" title="${esc(p)}">${esc(p)}</span>`).join('');
   $('dlg').classList.remove('hidden');
-  const start = mode === 'build' ? (recent?.[0] || '') : mode === 'index' || mode === 'add' ? (st.index_dir || st.recent_indexes?.[0] || '')
+  const start = isPick() ? ($(mode === 'pickFolder' ? 'bFolder' : 'bIndex').value.trim() || recent?.[0] || '') : mode === 'index' || mode === 'add' ? (st.index_dir || st.recent_indexes?.[0] || '')
     : mode === 'wssave' ? (st.workspace?.path ? st.workspace.path.replace(/[\\/][^\\/]*$/, '') : commonDir(wsEntries().map((e) => e.path)) || recent?.[0] || '') : (st.recent_folders?.[0] || '');
   guard(() => browse(start));
 }
+const isPick = () => D.mode === 'pickFolder' || D.mode === 'pickIndex';
 $('dlgList').addEventListener('click', (e) => {
   const li = e.target.closest('li'); if (!li) return;
   if (li.dataset.dir) guard(() => browse(/^[A-Z]:\\$/.test(li.dataset.dir) ? li.dataset.dir : join(D.path, li.dataset.dir)));
@@ -3074,9 +3177,10 @@ $('dlgOk').onclick = () => guard(async () => {
     await api('workspace/save', { path: join(D.path, name) });
     await refreshState();
     toast(`保存しました: ${S.state.workspace.path}`);
-  } else if (D.mode === 'build') {
-    const folder = $('bFolder').value.trim(), idx = $('bIndex').value.trim() || join(folder, '_motion_index');
-    renderJob(await api('build', { folder, index_dir: idx, force: $('bForce').checked }));
+  } else if (isPick()) {
+    const f = $(D.mode === 'pickFolder' ? 'bFolder' : 'bIndex');
+    f.value = D.path;
+    f.dispatchEvent(new Event('change'));
   } else if (D.mode === 'ref') {
     if (!D.sel) throw new Error('FBX を選んでください');
     $('dlg').classList.add('hidden');
@@ -3093,6 +3197,44 @@ $('dlgOk').onclick = () => guard(async () => {
 $('btnOpenIndex').onclick = () => openDialog('index');
 $('indexPath').onclick = () => (S.state?.has_index || wsEntries().length ? showWsDlg() : openDialog('index'));
 $('btnWorkspace').onclick = () => showWsDlg();
+
+// ---------------------------------------------------------------------------
+//  インデックスを作る・更新する画面
+// ---------------------------------------------------------------------------
+const pathJoin = (a, b) => (/[\\/]$/.test(a) ? a + b : a + (a.includes('\\') ? '\\' : '/') + b);
+const buildIndexDir = () => { const f = $('bFolder').value.trim(); return $('bIndex').value.trim() || (f ? pathJoin(f, '_motion_index') : ''); };
+async function openBuildDlg() {
+  const st = S.state || {};
+  $('bFolder').value = ''; $('bIndex').value = st.index_dir || ''; $('bIgnore').value = ''; $('bForce').checked = false;
+  $('bFolderList').innerHTML = (st.recent_folders || []).map((p) => `<option value="${esc(p)}">`).join('');
+  $('buildDlg').classList.remove('hidden');
+  await loadBuildSettings(true);
+  $('bFolder').focus();
+}
+// 保存先のインデックスに残した設定（元の FBX のフォルダ・足した除外の骨）を入れる
+async function loadBuildSettings(fillFolder = false) {
+  const idx = buildIndexDir();
+  const r = await api('build/settings?' + qs({ index_dir: idx }));
+  $('bIgnore').value = idx ? r.ignore.join('; ') : '';
+  $('bIgnore').title = '計算から外す骨の名前。ワイルドカード（* は何文字でも、? は 1 文字）で、; か改行で区切って複数書けます。大文字・小文字は区別しません。' +
+    'インデックスに保存し、次の更新でも使います。変えるとすべてのファイルを読み直します。\nいつも外す骨: ' + r.default_ignore.join(' ');
+  if (fillFolder && !$('bFolder').value) $('bFolder').value = r.source || S.state?.recent_folders?.[0] || '';
+}
+$('bIndex').addEventListener('change', () => guard(() => loadBuildSettings()));
+$('bFolder').addEventListener('change', () => { if (!$('bIndex').value.trim()) guard(() => loadBuildSettings()); });
+$('bFolderBrowse').onclick = () => openDialog('pickFolder');
+$('bIndexBrowse').onclick = () => openDialog('pickIndex');
+$('bCancel').onclick = () => $('buildDlg').classList.add('hidden');
+$('bOk').onclick = () => guard(async () => {
+  const folder = $('bFolder').value.trim();
+  if (!folder) throw new Error('FBX のフォルダを入れてください');
+  renderJob(await api('build', { folder, index_dir: buildIndexDir(), force: $('bForce').checked, ignore: $('bIgnore').value }));
+  $('buildDlg').classList.add('hidden');
+});
+$('buildDlg').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && e.target.tagName === 'INPUT' && e.target.type !== 'checkbox') { e.preventDefault(); $('bOk').click(); }
+  if (e.key === 'Escape') { e.stopPropagation(); $('bCancel').click(); }
+});
 
 // ---------------------------------------------------------------------------
 //  ワークスペース（開いているインデックスの一覧）
@@ -3132,7 +3274,7 @@ $('wsAdd').onclick = () => openDialog('add');
 $('wsOpen').onclick = () => openDialog('index');
 $('wsSave').onclick = () => openDialog('wssave');
 $('wsClose').onclick = () => $('wsDlg').classList.add('hidden');
-$('btnBuild').onclick = () => openDialog('build');
+$('btnBuild').onclick = () => guard(openBuildDlg);
 $('btnOpenFbx').onclick = () => openDialog('fbx');
 $('btnRefFbx').onclick = () => openDialog('ref');
 
@@ -3230,6 +3372,7 @@ window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (!$('help').classList.contains('hidden')) $('help').classList.add('hidden');
     else if (!$('dlg').classList.contains('hidden')) $('dlg').classList.add('hidden');
+    else if (!$('buildDlg').classList.contains('hidden')) $('buildDlg').classList.add('hidden');
     else if (!$('wsDlg').classList.contains('hidden')) $('wsDlg').classList.add('hidden');
     else if (MP.open && MP.axis >= 0) showMapAxis(-1);
     else if (MP.open && MP.sel.size) clearMapSel();
@@ -3700,7 +3843,7 @@ function addTrajOverlay(actor, r) {
 //  パネルの幅・畳む（ホームフォルダの設定に残す）
 // ---------------------------------------------------------------------------
 const LY_DEF = { left: { w: 260, min: 180, max: 520 }, right: { w: 320, min: 260, max: 620 }, timeline: { h: 92, min: 44, max: 320 } };
-const LY = { left: { w: 260, collapsed: false }, right: { w: 320, collapsed: false }, timeline: { h: 92, collapsed: false }, folded: {} };
+const LY = { left: { w: 260, collapsed: false }, right: { w: 320, collapsed: false }, timeline: { h: 92, collapsed: false }, folded: {}, tree: {} };
 const RAIL = 40;
 function applyLayout() {
   const lw = LY.left.collapsed ? RAIL : LY.left.w, rw = LY.right.collapsed ? RAIL : LY.right.w;
@@ -3737,6 +3880,8 @@ async function loadLayout() {
     LY.timeline.h = clamp(v.timeline?.h, LY_DEF.timeline, 'h');
     LY.timeline.collapsed = !!v.timeline?.collapsed;
     LY.folded = v.folded && typeof v.folded === 'object' ? v.folded : {};
+    LY.tree = v.tree && typeof v.tree === 'object' ? v.tree : {};
+    renderClipList();
     applyLayout();
   } catch { /* 設定が読めなければ初めの配置のまま */ }
 }

@@ -191,7 +191,7 @@ def check_exe_build(base, work):
         req = urllib.request.Request(base + "api/" + route, data=data, headers={"Content-Type": "application/json"})
         return json.loads(urllib.request.urlopen(req, timeout=30).read().decode("utf-8"))
 
-    api("build", {"folder": str(anims), "index_dir": str(work / "index")})
+    api("build", {"folder": str(anims), "index_dir": str(work / "index"), "ignore": "*HeadTop_End"})
     for _ in range(240):                            # 最大 2 分待つ
         job = api("job")
         if not job["running"]:
@@ -237,6 +237,10 @@ def check_exe_build(base, work):
     if not api("map/outliers?top=2").get("results"):              # 外れ値の候補
         sys.exit("exe で分布マップの外れ値の候補を出せませんでした")
     gets.append("api/map/outliers")
+    bs = api("build/settings?index_dir=" + urllib.parse.quote(str(work / "index")))   # 作成の画面の初期値（足した除外の骨）
+    if bs.get("ignore") != ["*headtop_end"]:
+        sys.exit("exe で作成の設定（除外する骨）を読めませんでした: %s" % bs)
+    gets.append("api/build/settings")
     api("dupes", {})
     for _ in range(120):
         job = api("job")

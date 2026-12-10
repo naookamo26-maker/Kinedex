@@ -848,6 +848,59 @@ class ParallelBuildTest(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_build_ignore(self):
+        """0.27.0: インデックスの作成で除外する骨を足し、インデックスに保存して次の作成の初期値にする"""
+        tmp = tempfile.mkdtemp(prefix="kinedex_ignore_")
+        httpd = None
+        try:
+            server.SETTINGS_PATH = os.path.join(tmp, "settings.json")
+            anims = make_data(tmp)
+            ix = os.path.join(tmp, "index")
+            httpd = server.make_server(None, 0)
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            port = httpd.server_address[1]
+
+            def api(route, body=None):
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+                hdr = {"Host": "127.0.0.1:%d" % port, "Content-Type": "application/json"}
+                c.request("GET" if body is None else "POST", "/api/" + route, None if body is None else json.dumps(body), hdr)
+                r = c.getresponse()
+                js = json.loads(r.read().decode("utf-8"))
+                c.close()
+                self.assertEqual(r.status, 200, js)
+                return js
+
+            def build(**kw):
+                api("build", dict(folder=anims, index_dir=ix, **kw))
+                for _ in range(1200):
+                    if not httpd.app.job["running"]:
+                        break
+                    time.sleep(0.05)
+                self.assertIsNone(httpd.app.job["error"], httpd.app.job["log"])
+
+            q = "build/settings?index_dir=" + urllib.parse.quote(ix)
+            st = api(q)
+            self.assertFalse(st["is_index"])
+            self.assertIn("*twist*", st["default_ignore"])
+            build(ignore="*ToeBase; *HeadTop_End")
+            st = api(q)
+            self.assertTrue(st["is_index"])
+            self.assertEqual(st["ignore"], ["*toebase", "*headtop_end"])
+            self.assertEqual(os.path.normcase(st["source"]), os.path.normcase(os.path.abspath(anims)))
+            joints = {n: m["joints"] for n, m in httpd.app.index.clips.items()}
+            build()                                   # 指定しなければ保存したものを使う
+            self.assertEqual(api(q)["ignore"], ["*toebase", "*headtop_end"])
+            self.assertEqual({n: m["joints"] for n, m in httpd.app.index.clips.items()}, joints)
+            build(ignore=[])
+            self.assertEqual(api(q)["ignore"], [])
+            after = {n: m["joints"] for n, m in httpd.app.index.clips.items()}
+            self.assertTrue(all(after[n] >= joints[n] for n in joints) and any(after[n] > joints[n] for n in joints))
+        finally:
+            if httpd is not None:
+                httpd.shutdown()
+                httpd.server_close()
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_parallel_build_from_viewer(self):
         """0.9.0: ビューア（スレッドのあるプロセス）の裏の処理から、複数のプロセス（spawn）で読む"""
         tmp = tempfile.mkdtemp(prefix="kinedex_par_viewer_")
