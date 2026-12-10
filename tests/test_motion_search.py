@@ -727,6 +727,46 @@ def test_rebuild_failure(root):
     check(not np.array_equal(idx.get("a/walk.fbx").F, before), "読めるファイルに直すと新しい中身に置き換わる")
 
 
+def test_ignore(root):
+    print("[除外する骨]")
+    check(ms.parse_ignore("*Finger*; *_weapon* ,\n *finger*  ik_?") == ["*finger*", "*_weapon*", "ik_?"],
+          "; , 改行・空白で区切り、小文字にして重複を外す")
+    check(ms.parse_ignore(["A*", "", "a*"]) == ["a*"] and ms.parse_ignore(None) == [], "リストも読む")
+    d = os.path.join(root, "ign")
+    os.makedirs(d)
+    synth.write_ascii_fbx(os.path.join(d, "walk.fbx"), synth.biped_motion("walk", synth.BIPED_A))
+    ix = os.path.join(root, "ign_index")
+    n0 = ms.build_index(d, ix, workers=1).clips["walk.fbx"]["joints"]
+    idx = ms.build_index(d, ix, workers=1, extra_ignore="*ToeBase; *HANDINDEX2")
+    m = idx.clips["walk.fbx"]
+    check(m["joints"] == n0 - 4 and m["ignore_extra"] == ["*toebase", "*handindex2"],
+          "ワイルドカードで足した骨を外して読み直す（骨 %d → %d）" % (n0, m["joints"]))
+    check(ms.index_ignore(ix) == ["*toebase", "*handindex2"], "足した除外をインデックスに保存する")
+    got = []
+    ms._progress_sink = lambda i, n: got.append((i, n))
+    try:
+        idx = ms.build_index(d, ix, workers=1)
+    finally:
+        ms._progress_sink = None
+    check(got == [(0, 0)] and idx.clips["walk.fbx"]["joints"] == n0 - 4,
+          "指定しないで更新すると、保存した除外のまま変更なしで飛ばす（%s）" % got)
+    idx = ms.build_index(d, ix, workers=1, extra_ignore="")
+    check(idx.clips["walk.fbx"]["joints"] == n0 and "ignore_extra" not in idx.clips["walk.fbx"] and ms.index_ignore(ix) == [],
+          "除外を空にすると、もとの骨で読み直す")
+    inc = ["hips", "spine*", "neck", "head", "*upleg", "*leg", "*foot", "*arm", "*forearm", "*hand"]
+    c = ms.clip_from_fbx(os.path.join(d, "walk.fbx"), include=inc)
+    import fnmatch
+    check(all(any(fnmatch.fnmatchcase(k.lower(), p) for p in inc) for k in c.body.keys) and len(c.body.keys) < n0
+          and len(c.body.effectors) >= 5, "対象にする骨に合う骨だけを使い、外した骨の子は親につなぐ（骨 %d → %d・末端 %d）"
+          % (n0, len(c.body.keys), len(c.body.effectors)))
+    idx = ms.build_index(d, ix, workers=1, include="\n".join(inc), extra_ignore="*Foot")
+    m = idx.clips["walk.fbx"]
+    check(m["joints"] == len(c.body.keys) - 2 and ms.index_bones(ix) == (inc, ["*foot"]),
+          "対象と除外を一緒に使い、インデックスに保存する（骨 %d）" % m["joints"])
+    idx = ms.build_index(d, ix, workers=1, include="", extra_ignore="")
+    check(idx.clips["walk.fbx"]["joints"] == n0 and ms.index_bones(ix) == ([], []), "対象を空にすると、すべての骨に戻す")
+
+
 def _spec_type(spec):
     r = bt.classify_skeleton({n: p for n, p, _ in spec}, {n: np.array(x, float) for n, _, x in spec})
     return r["type"], r
@@ -821,6 +861,7 @@ def main():
         test_flight()
         test_binary(root)
         test_rebuild_failure(root)
+        test_ignore(root)
         data = make_data(root)
         print("[インデックス作成]")
         idx = ms.build_index(data, os.path.join(root, "index"))

@@ -433,7 +433,9 @@ class App(object):
         threading.Thread(target=run, daemon=True).start()
         return self.job_state()
 
-    def build(self, folder, index_dir, force=False, prefix=None):
+    def build(self, folder, index_dir, force=False, prefix=None, ignore=None, include=None):
+        """ignore: 足す除外の骨の名前のパターン、include: 使う骨の名前のパターン（文字列かリスト。空ならすべて）。
+        None なら、そのインデックスに保存したものを使う"""
         folder = os.path.abspath(os.path.expanduser(folder))
         index_dir = os.path.abspath(os.path.expanduser(index_dir))
         if not os.path.isdir(folder):
@@ -441,7 +443,7 @@ class App(object):
         self._remember("recent_folders", folder)
 
         def fn():
-            ms.build_index(folder, index_dir, prefix=prefix or None, force=force)
+            ms.build_index(folder, index_dir, prefix=prefix or None, force=force, extra_ignore=ignore, include=include)
             self._after_build(index_dir)
 
         return self.start_job("インデックス作成", fn)
@@ -586,12 +588,42 @@ class App(object):
             out["results"] = [{"clip": names[i], "score": float(s[i])} for i in order]
         return out
 
+    @staticmethod
+    def build_settings(index_dir):
+        """インデックスを作る画面の初期値: そのフォルダのインデックスの、元の FBX のフォルダ・使う骨・足した除外の骨"""
+        index_dir = os.path.abspath(os.path.expanduser(index_dir or ""))
+        out = {"index_dir": index_dir, "is_index": False, "source": None, "ignore": [], "include": [],
+               "default_ignore": list(ms.DEFAULT_IGNORE)}
+        if os.path.exists(os.path.join(index_dir, "index.json")):
+            try:
+                idx = ms.MotionIndex(index_dir)
+            except (ValueError, OSError):
+                return out
+            out.update(is_index=True, source=wsp.source_folder(idx),
+                       ignore=ms.parse_ignore(idx.build_settings.get("ignore")),
+                       include=ms.parse_ignore(idx.build_settings.get("include")))
+        return out
+
+    def _bone_filter(self):
+        """開いているインデックスの (使う骨, 足した除外の骨)（参考の FBX などを同じ骨で読むため。複数なら合わせたもの。
+        使う骨を指定していないインデックスがあれば、使う骨はすべて）"""
+        inc, ign, all_bones = [], [], False
+        for e in self.ws.entries:
+            if not e.get("enabled", True):
+                continue
+            i, g = ms.index_bones(e["path"])
+            all_bones = all_bones or not i
+            inc += [x for x in i if x not in inc]
+            ign += [x for x in g if x not in ign]
+        return ([] if all_bones else inc), ign
+
     # ---- 外部の FBX ------------------------------------------------------
     def load_external(self, path, take=0, reference=False):
         """インデックスの外の FBX を読む。reference: 参考の FBX（ドロップ・Ctrl+O）。前の参考の FBX は一覧から外す
         （探すたびに一覧に溜まらないように）"""
         path = os.path.abspath(os.path.expanduser(path))
-        clip = ms.clip_from_fbx(path, take=take)
+        inc, ign = self._bone_filter()
+        clip = ms.clip_from_fbx(path, take=take, ignore=ms.DEFAULT_IGNORE + tuple(ign), include=inc)
         base = EXTERNAL_PREFIX + os.path.basename(path) + ("" if not take else "::%s" % clip.meta.get("take"))
         clip.meta["take_index"] = take
         clip.meta["reference"] = bool(reference)
@@ -1239,6 +1271,8 @@ class Handler(BaseHTTPRequestHandler):
                 r = a.tags(p["clip"])
             elif route == "find_tag":
                 r = a.find_tag(p["tag"])
+            elif route == "build/settings" and method == "GET":
+                r = a.build_settings(p.get("index_dir"))
             elif route == "ls":
                 r = a.list_dir(p.get("path"))
             elif route == "suggestions":
@@ -1278,7 +1312,7 @@ class Handler(BaseHTTPRequestHandler):
             elif route == "workspace/rebuild":
                 r = a.ws_rebuild(p["path"])
             elif route == "build":
-                r = a.build(p["folder"], p["index_dir"], bool(p.get("force")), p.get("prefix"))
+                r = a.build(p["folder"], p["index_dir"], bool(p.get("force")), p.get("prefix"), p.get("ignore"), p.get("include"))
             elif route == "load_fbx":
                 r = a.load_external(p["path"], int(p.get("take", 0)), bool(p.get("reference")))
             elif route == "external/clear":
