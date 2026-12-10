@@ -522,12 +522,28 @@ class App(object):
         xy = np.round(res["xy"], 4)
         names = res["names"]
         out = {"names": names, "x": xy[:, 0].tolist(), "y": xy[:, 1].tolist(),
-               "explained": [float(v) for v in axes.explained], "loadings": axes.loadings(3),
+               "explained": [float(v) for v in axes.explained], "loadings": axes.loadings(6), "method": "PCA",
                "fit_clips": axes.n_clips, "clips": len(names), "saved": path is not None,
                "refit": bool(why), "refit_reason": why, "seconds": time.time() - t0}
         if self.multi:
             out["sources"] = [self.index.source_of(n)[0] for n in names]
         return out
+
+    def map_outliers(self, top=30):
+        """ほかから離れたクリップ（外れ値の候補）。離れ具合（近い数本までの距離 ÷ 全体の中央値）の大きい順に、
+        近いクリップと特に違う特徴を添える。離れ具合は軸と一緒にキャッシュする"""
+        axes, res, _ = self._map_res()
+        with self.lock:
+            iso = res.get("isolation")
+        if iso is None:
+            iso = mm.isolation(res["X"])
+            with self.lock:
+                res["isolation"] = iso
+        names = res["names"]
+        order = np.argsort(-iso, kind="stable")[:max(0, int(top))]
+        return {"results": [{"clip": names[i], "score": float(iso[i]), "reasons": mm.outlier_reasons(res["X"], i)}
+                            for i in order],
+                "isolation": np.round(iso, 3).tolist(), "k": mm.OUTLIER_K}
 
     def map_group(self, p):
         """分布マップで選んだクリップ群の要約（代表・特徴）と、群に近いクリップ（search が真のとき）。
@@ -1181,6 +1197,8 @@ class Handler(BaseHTTPRequestHandler):
                 r = a.suggestions(p.get("tag") or None)
             elif route == "dupes" and method == "GET":
                 r = a.dupes()
+            elif route == "map/outliers" and method == "GET":
+                r = a.map_outliers(int(p.get("top", 30)))
             elif route == "map" and method == "GET":
                 r = a.motion_map()
             elif route == "collections" and method == "GET":

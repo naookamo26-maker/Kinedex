@@ -593,6 +593,15 @@ def test_map(idx, root):
         check(False, "空の群はエラー")
     except ValueError:
         check(True, "空の群はエラー")
+    # 外れ値の候補: ほかから離れたクリップ
+    iso = mm.isolation(X)
+    check(iso.shape == (len(clips),) and abs(np.median(iso) - 1) < 1e-9, "離れ具合は全体の中央値で 1 になる")
+    check(np.allclose(iso, mm.isolation(X, block=3)), "区切って計算しても同じ")
+    Xo = np.vstack([X, X[0] + 25.0])
+    io = mm.isolation(Xo)
+    check(int(np.argmax(io)) == len(X) and io[-1] > 3, "ほかから遠い点が一番離れている（%.1f 倍）" % io[-1])
+    rs = mm.outlier_reasons(Xo, len(X))
+    check(len(rs) == 2 and all(r["z"] > 0 for r in rs), "離れている理由の特徴を返す（%s）" % ", ".join(r["name"] for r in rs))
     t0 = time.time()
     big = [ms.Clip("c%d" % i, {}, np.random.RandomState(i).randn(60, ms.NF).astype(np.float32), np.zeros((60, 3)),
                    np.zeros((60, 1), bool), np.arange(60.0)) for i in range(3000)]
