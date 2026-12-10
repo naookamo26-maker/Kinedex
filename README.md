@@ -189,7 +189,7 @@ res = mm.build_map(idx, path="D:/motion_index/map.json")                 # res["
 
 ## バージョン
 
-いまのバージョンは **0.21.0** です。確認は `python -m kinedex --version` か、ビューアのウィンドウのタイトルです。
+いまのバージョンは **0.24.0** です。確認は `python -m kinedex --version` か、ビューアのウィンドウのタイトルです。
 
 | 版 | 変わったこと | 前の版のインデックス |
 |---|---|---|
