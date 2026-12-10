@@ -227,6 +227,10 @@ def check_exe_build(base, work):
     if not tr.get("results"):
         sys.exit("exe で接続候補を検索できませんでした: %s" % tr)
     gets.append("api/search/transition")
+    mg = api("map/group", {"names": [clip], "search": True, "top": 2})   # 分布マップで選んだ群に近いクリップ
+    if not mg.get("results"):
+        sys.exit("exe で分布マップの群の検索ができませんでした: %s" % mg)
+    gets.append("api/map/group")
     api("dupes", {})
     for _ in range(120):
         job = api("job")

@@ -573,6 +573,26 @@ def test_map(idx, root):
     r1 = mm.build_map(idx, path=os.path.join(root, "map2.json"))
     r2 = mm.build_map(idx, path=os.path.join(root, "map2.json"))
     check(r1["refit"] and not r2["refit"] and np.allclose(r1["xy"], r2["xy"]), "2 回目は保存した軸を使う")
+    # 選んだ群: 代表・特徴・群に近いクリップ（平面ではなく、そろえた要約の空間で比べる）
+    X = axes.normalized(clips)
+    check(np.allclose(axes.project(clips, X), xy), "そろえた要約を渡しても同じ点になる")
+    walks = [names.index("heroA/walk.fbx"), names.index("heroB/walk.fbx")]
+    prof = mm.group_profile(X, walks)
+    check(prof["representative"] in walks and prof["spread"] > 0, "代表は選んだクリップの 1 本（%s）" % names[prof["representative"]])
+    check(prof["traits"] and all(abs(t["z"]) >= 0.5 for t in prof["traits"]), "全体とずれている特徴を返す（%s）"
+          % ", ".join("%s %+.1f" % (t["name"], t["z"]) for t in prof["traits"]))
+    sc = mm.group_scores(X, walks)
+    sc[walks] = np.inf
+    check(names[int(np.argmin(sc))] == "heroA/walk_fast.fbx", "歩き 2 本に一番近いのは速い歩き（%s）" % names[int(np.argmin(sc))])
+    one = mm.group_scores(X, [names.index("heroA/jump.fbx")])
+    one[names.index("heroA/jump.fbx")] = np.inf
+    check(names[int(np.argmin(one))] == "heroB/jump.fbx", "1 本だけ選んでも探せる（ジャンプ → %s）" % names[int(np.argmin(one))])
+    check(mm.group_profile(X, [3])["spread"] == 0.0, "1 本の群はばらつき 0")
+    try:
+        mm.group_profile(X, [])
+        check(False, "空の群はエラー")
+    except ValueError:
+        check(True, "空の群はエラー")
     t0 = time.time()
     big = [ms.Clip("c%d" % i, {}, np.random.RandomState(i).randn(60, ms.NF).astype(np.float32), np.zeros((60, 3)),
                    np.zeros((60, 1), bool), np.arange(60.0)) for i in range(3000)]

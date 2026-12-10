@@ -493,31 +493,62 @@ class App(object):
             return os.path.splitext(self.ws.path)[0] + ".map.json"
         return None
 
-    def motion_map(self, refit=False):
-        """全クリップの分布マップの点。軸は保存したものを使い、無いとき・refit のときだけ作り直す"""
+    def _map_res(self, refit=False):
+        """分布マップの軸と点（キャッシュ）。軸は保存したものを使い、無いとき・refit のときだけ作り直す。
+        戻り値: (軸, build_map の結果, 作り直した理由: None・"new"（初めて）・"outdated"（保存した軸が古い版）・"user")"""
         idx = self._need_index()
-        t0 = time.time()
         with self.lock:
             path = self._map_path()
             c = self.map_cache
-            made = False
+            why = None
             if c is None or c[0] is not idx or refit:
                 axes = None if refit else (self.map_axes or (mm.MapAxes.load(path) if path else None))
+                existed = bool(path and os.path.exists(path))
                 res = mm.build_map(idx, axes=axes, refit=refit or axes is None, path=path)
+                if res["refit"]:
+                    why = "user" if refit else ("outdated" if existed else "new")
                 self.map_axes = res["axes"]
                 self.map_cache = c = (idx, res["axes"], res)
-                made = res["refit"]
             axes, res = c[1], c[2]
             if path and not os.path.exists(path):     # ワークスペースを保存したあとなど: 今の軸をそのまま保存する
                 axes.save(path)
+        return axes, res, why
+
+    def motion_map(self, refit=False):
+        """全クリップの分布マップの点"""
+        t0 = time.time()
+        axes, res, why = self._map_res(refit)
+        path = self._map_path()
         xy = np.round(res["xy"], 4)
         names = res["names"]
         out = {"names": names, "x": xy[:, 0].tolist(), "y": xy[:, 1].tolist(),
                "explained": [float(v) for v in axes.explained], "loadings": axes.loadings(3),
                "fit_clips": axes.n_clips, "clips": len(names), "saved": path is not None,
-               "refit": bool(made), "seconds": time.time() - t0}
+               "refit": bool(why), "refit_reason": why, "seconds": time.time() - t0}
         if self.multi:
             out["sources"] = [self.index.source_of(n)[0] for n in names]
+        return out
+
+    def map_group(self, p):
+        """分布マップで選んだクリップ群の要約（代表・特徴）と、群に近いクリップ（search が真のとき）。
+        比べるのは 2 次元の点ではなく、平面に落とす前のそろえた要約"""
+        res = self._map_res()[1]
+        names, X = res["names"], res["X"]
+        pos = {n: i for i, n in enumerate(names)}
+        mem = sorted(set(pos[n] for n in p.get("names") or [] if n in pos))
+        prof = mm.group_profile(X, mem)
+        out = {"n": len(mem), "representative": names[prof["representative"]], "spread": prof["spread"],
+               "traits": prof["traits"]}
+        if p.get("search"):
+            s = mm.group_scores(X, mem)
+            s[mem] = np.inf
+            allow = self._include_names(p)
+            if allow is not None:
+                keep = np.zeros(len(names), bool)
+                keep[[pos[n] for n in allow if n in pos]] = True
+                s[~keep] = np.inf
+            order = [i for i in np.argsort(s, kind="stable")[:int(p.get("top", 30))] if np.isfinite(s[i])]
+            out["results"] = [{"clip": names[i], "score": float(s[i])} for i in order]
         return out
 
     # ---- 外部の FBX ------------------------------------------------------
@@ -1208,6 +1239,8 @@ class Handler(BaseHTTPRequestHandler):
                 r = a.run_dupes(p)
             elif route == "map/refit":
                 r = a.motion_map(refit=True)
+            elif route == "map/group":
+                r = a.map_group(p)
             elif route == "tags/bulk":
                 r = a.tags_bulk(p.get("ops") or [])
             elif route.startswith("tags/"):

@@ -292,7 +292,33 @@ class ViewerApiTest(unittest.TestCase):
         self.assertFalse(again["refit"])
         r = self.api("map/refit", {})
         self.assertTrue(r["refit"])
+        self.assertEqual(r["refit_reason"], "user")
         self.assertEqual(r["fit_clips"], 8)
+        # 選んだ群の要約と、群に近いクリップ
+        g = self.api("map/group", {"names": ["heroA/walk.fbx", "heroB/walk.fbx", "ext:nothing"]})
+        self.assertEqual(g["n"], 2, "マップに無い名前は数えない")
+        self.assertIn(g["representative"], ["heroA/walk.fbx", "heroB/walk.fbx"])
+        self.assertNotIn("results", g)
+        g = self.api("map/group", {"names": ["heroA/walk.fbx", "heroB/walk.fbx"], "search": True, "top": 3})
+        self.assertEqual(len(g["results"]), 3)
+        self.assertNotIn("heroA/walk.fbx", [x["clip"] for x in g["results"]], "選んだクリップは結果に入れない")
+        sc = [x["score"] for x in g["results"]]
+        self.assertEqual(sc, sorted(sc))
+        self.api("map/group", {"names": []}, ok=False)
+
+    def test_map_outdated(self):
+        """特徴量の版が変わって保存した軸が使えないときは、作り直したことを返す"""
+        self.api("map")
+        path = os.path.join(self.index, "map.json")
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        d["feature_version"] = -1
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+        self.api("open", {"index_dir": self.index})
+        m = self.api("map")
+        self.assertEqual(m["refit_reason"], "outdated")
+        self.assertIsNone(self.api("map")["refit_reason"])
 
     def test_suggestions_bulk(self):
         self.api("tags/add", {"clip": "heroA/nothing.fbx", "tag": "walk", "start": 0, "end": 120}, ok=False)
