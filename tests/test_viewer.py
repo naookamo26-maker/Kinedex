@@ -127,6 +127,29 @@ class ViewerApiTest(unittest.TestCase):
         self.assertIn("error", self.api("body_type", {"signature": sig, "type": "robot"}, ok=False))
         self.assertIn("error", self.api("body_type", {"signature": "nope", "type": "human"}, ok=False))
 
+    def test_body_type_search(self):
+        """検索・条件の一覧を骨格の区分で絞る。humanlike は人型と準人型をまとめて選ぶ"""
+        s = self.api("state")
+        sig = {c["name"]: c["signature"] for c in s["clips"]}
+        semi = sig["heroB/walk.fbx"]
+        try:
+            self.api("body_type", {"signature": semi, "type": "semi"})
+            names = lambda r: {x["clip"] for x in r["results"]}
+            heroA = {n for n in sig if n.startswith("heroA/")}
+            heroB = {n for n in sig if n.startswith("heroB/")}
+            self.assertEqual(names(self.api("search/filter", {"filter": {}, "body_type": "human"})), heroA)
+            self.assertEqual(names(self.api("search/filter", {"filter": {}, "body_type": "semi"})), heroB)
+            self.assertEqual(names(self.api("search/filter", {"filter": {}, "body_type": "humanlike"})), heroA | heroB)
+            self.assertEqual(names(self.api("search/filter", {"filter": {}, "body_type": "other"})), {"quad/walk.fbx"})
+            self.assertEqual(len(self.api("search/filter", {"filter": {}, "body_type": ""})["results"]), 8)
+            q = {"clip": "heroA/punch.fbx", "start": 20, "end": 60, "top": 20}
+            self.assertTrue(names(self.api("search/similar", dict(q, body_type="semi"))) <= heroB)
+            self.assertTrue(names(self.api("search/similar", dict(q, body_type="humanlike"))) <= heroA | heroB)
+            r = self.api("search/transition", {"clip": "heroA/walk.fbx", "body_type": "other"})
+            self.assertTrue(r["results"] and names(r) <= {"quad/walk.fbx"})
+        finally:
+            self.api("body_type", {"signature": semi, "type": None})
+
     def test_motion(self):
         m = self.api("motion?clip=heroA/walk.fbx")
         J, T = len(m["joints"]), m["frames"]
