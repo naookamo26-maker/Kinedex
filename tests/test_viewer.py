@@ -184,8 +184,11 @@ class ViewerApiTest(unittest.TestCase):
         x = r["results"][0]
         self.assertEqual(x["query_src_frame"], 30.0)
         self.assertTrue(x["matched"] and x["pairs"])
+        self.assertFalse(any(y["self"] for y in r["results"]))      # 同じアニメーションは出さない
+        r = self.api("search/transition", {"clip": "heroA/walk.fbx", "frame": 30, "anywhere": True, "top": 10,
+                                           "include_self": True})
         mine = [y for y in r["results"] if y["self"]]
-        self.assertTrue(all(abs(y["frame"] - 30) >= 30 for y in mine))
+        self.assertTrue(mine and all(abs(y["frame"] - 30) >= 30 for y in mine))
         mo = self.api("motion?clip=heroA/walk.fbx")
         self.assertIn("leg_chain", mo)
         # 違う骨格をつなぐブレンド用: 骨盤の骨と、骨盤から末端までの道のり

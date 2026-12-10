@@ -868,7 +868,8 @@ class App(object):
             res = tr.search_transitions(idx, clip, direction=p.get("direction", "next"), top=int(p.get("top", 20)),
                                         weights=w or None, same_skeleton=self._same(p.get("skeleton")),
                                         names=names, frame=frame, anywhere=bool(p.get("anywhere")),
-                                        per_clip=int(p.get("per_clip", 1)), spans=spans)
+                                        per_clip=int(p.get("per_clip", 1)), spans=spans,
+                                        exclude_self=not p.get("include_self"))   # 同じアニメーションは出さない
         for r in res:          # ほかの検索の結果と同じ形（区間・スコア）も付ける（コレクション・似た動きへ渡すため）
             c = idx.get(r["clip"])
             fr, fps = c.src_frames, float(c.meta["fps"])
