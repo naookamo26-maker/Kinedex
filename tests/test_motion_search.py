@@ -683,7 +683,14 @@ def test_rebuild_failure(root):
             f.write(b"Kaydara FBX Binary  \x00\x1a\x00" + b"\xe8\x1c\x00\x00" + b"\x00" * 40)
         os.utime(p, (time.time() + 5, time.time() + 5))
     for workers in (1, 2):
-        ms.build_index(d, ix, workers=workers)
+        got = []
+        ms._progress_sink = lambda i, n: got.append((i, n))
+        try:
+            ms.build_index(d, ix, workers=workers)
+        finally:
+            ms._progress_sink = None
+        check(got and got[0] == (0, 2) and got[-1] == (2, 2) and [x for x, _ in got] == sorted(x for x, _ in got),
+              "作成の進み具合を、読む本数のうち済んだ数で返す（%d プロセス: %s）" % (workers, got))
         idx = ms.MotionIndex(ix)
         check("a/walk.fbx" in idx.clips and "a/run.fbx" in idx.clips and np.array_equal(idx.get("a/walk.fbx").F, before),
               "読めなくなったファイルの前のクリップは残す（%d プロセス）" % workers)

@@ -70,7 +70,8 @@
   <button id="indexPath" class="pathchip" title="インデックスを開く">インデックスを開く</button>
   <button id="btnWorkspace" class="icon-btn" title="ワークスペース: 複数のインデックスをまとめて検索する"><svg class="i"><use href="#i-stack"/></svg></button>
   <span class="spacer"></span>
-  <span id="jobStatus" class="job hidden"></span>
+  <span id="busy" class="busy hidden" title="処理の途中です"><span class="prog ind"><span class="fill"></span></span><span class="txt"></span></span>
+  <span id="jobStatus" class="job hidden"><span class="prog"><span class="fill"></span></span><span class="txt"></span></span>
   <button id="btnBuild" class="icon-btn" title="FBX のフォルダからインデックスを作る・更新する"><svg class="i"><use href="#i-build"/></svg></button>
   <button id="btnRefFbx" class="icon-btn" title="参考の FBX で似た動きを探す（Ctrl+O。画面に FBX をドロップしても同じ）"><svg class="i"><use href="#i-filesearch"/></svg></button>
   <button id="btnOpenFbx" class="icon-btn" title="FBX を開く（インデックスには入れない）"><svg class="i"><use href="#i-file"/></svg></button>
@@ -125,7 +126,7 @@
         <span class="vsep cmp"></span>
         <label class="tog cmp" title="比較: 開始位置と向きをそろえて並べる"><input type="checkbox" id="optAlign" checked><svg class="i"><use href="#i-align"/></svg></label>
         <label class="tog cmp" title="比較: 左右反転で見つかった結果を反転して表示"><input type="checkbox" id="optMirror" checked><svg class="i"><use href="#i-mirror"/></svg></label>
-        <button id="btnEndCompare" class="icon-btn sm hidden" title="比較をやめる"><svg class="i"><use href="#i-x"/></svg></button>
+        <button id="btnEndCompare" class="icon-btn sm hidden" title="比較・つないだプレビューをやめて、クリップだけを表示する"><svg class="i"><use href="#i-x"/></svg></button>
       </div>
       <div id="tiles" class="tilegrid hidden"></div>
       <div id="skels" class="tilegrid hidden"></div>
@@ -155,7 +156,7 @@
           <button id="mapToResults" class="btn" title="選んだクリップを結果に送る（タイルで並べて見比べられます）" disabled><svg class="i"><use href="#i-list"/></svg>結果へ</button>
           <button id="mapToCol" class="btn" title="選んだクリップを、今のコレクション（箱）に足す" disabled><svg class="i"><use href="#i-star"/></svg>箱へ</button>
           <button id="mapRefit" class="icon-btn" title="軸を作り直す（今のクリップで並べ直します。点の位置が変わります）"><svg class="i"><use href="#i-reset"/></svg></button>
-          <button id="mapClose" class="icon-btn" title="閉じる（Esc・M）"><svg class="i"><use href="#i-x"/></svg></button>
+          <button id="mapClose" class="icon-btn" title="閉じる（M。Esc は選択を外し、何も選んでいなければ閉じます）"><svg class="i"><use href="#i-x"/></svg></button>
         </div>
         <div id="mapBody">
           <canvas id="mapCanvas"></canvas>
@@ -165,7 +166,7 @@
           <div id="mapLegend"></div>
           <div id="mapSel" class="hidden">
             <div class="head"><span id="mapSelCount"></span><span class="spacer"></span>
-              <button id="mapGroupSearch" class="btn" title="選んだクリップ群に近いクリップを探す（G。平面ではなく、元の特徴の要約で比べます。結果は右に並び、マップでは輪で表示します）"><svg class="i"><use href="#i-search"/></svg>似たもの</button></div>
+              <button id="mapGroupSearch" class="btn" title="選んだクリップ群に近いクリップを探す（G。平面ではなく、元の特徴の要約で比べます。結果は右に並び、マップでは輪で表示します）"><svg class="i"><use href="#i-search"/></svg>似たもの</button><button id="mapSelClear" class="icon-btn xs" title="選択を外す（Esc）"><svg class="i"><use href="#i-x"/></svg></button></div>
             <div id="mapSelTags"></div>
             <div id="mapSelRep" title="選んだ中で、特徴の要約が群の平均に一番近いクリップ（クリックで開く）"></div>
             <div id="mapSelTraits" class="muted" title="全体と比べて、選んだ群の平均がずれている特徴（全体の標準偏差を 1 としたずれ）"></div>
@@ -466,8 +467,8 @@
     <div class="dlg-title">操作方法</div>
     <table class="keys">
       <tr><th>視点</th><td>左ドラッグ 回転 ・ 中ドラッグ 移動 ・ 右ドラッグ／ホイール ズーム ・ F 体に合わせる</td></tr>
-      <tr><th>棚</th><td>左は「どこを探すか」の棚です。すべてのクリップ・インデックス・骨格・タグ・箱を選ぶと、その中のクリップを［結果］に並べます。上の欄で名前で絞れます（Esc で消す）。検索の履歴（＋で保存）・分布マップ・重複を探すも左にあります。右は「何を探すか」の条件と結果です</td></tr>
-      <tr><th>画面</th><td>[ 左の棚 ・ ] 右のパネル ・ L タイムライン ・ \ すべてを表示・隠す（3D を広く）。タイムラインを畳むと、再生の操作と細い帯だけが残ります。パネルの縁・タイムラインの上の縁をドラッグで幅・高さ（ダブルクリックで元に。細くしきると畳みます）。畳んだ右のパネルは、タブのアイコンで開きます。カードの ⌄ で畳めます。幅と畳んだ状態は次に開いたときも残ります</td></tr>
+      <tr><th>棚</th><td>左は「どこを探すか」の棚です。すべてのクリップ・インデックス・骨格・タグ・箱を選ぶと、その中のクリップを［結果］に並べます。選んでいる棚をもう一度押すと外れます（すべてのクリップに戻る）。上の欄で名前で絞れます（Esc で消す）。検索の履歴（＋で保存）・分布マップ・重複を探すも左にあります。右は「何を探すか」の条件と結果です</td></tr>
+      <tr><th>画面</th><td>[ 左の棚 ・ ] 右のパネル ・ L タイムライン ・ \ すべてを表示・隠す（3D を広く）。タイムラインを畳むと、再生の操作と細い帯だけが残ります。パネルの縁・タイムラインの上の縁をドラッグで幅・高さ（ダブルクリックで元に。細くしきると畳みます）。畳んだ右のパネルは、タブのアイコンで開きます。カードの ⌄ で畳めます。幅と畳んだ状態は次に開いたときも残ります。結果のタイル・分布マップ・骨格の一覧・提案の確認は 1 つずつ重ねて出し、別のものを開くと前のものは閉じます。クリップや結果を開くと、重ねたものは閉じます。比較・つないだプレビューは右上の × でやめられます。インデックスの作成・自動タグなどの裏の処理は、上のバーに進み具合（済んだ数 / 全体）を出し、検索や読み込みで待つあいだは動く帯を出します。インデックスを開き直すと、前の結果・比較・つなぎの列・ポーズ・棚の選択・分布マップの選択は消えます（人形・描いた軌跡・数値の条件・重みは残ります）</td></tr>
       <tr><th>再生</th><td>Space 再生・停止 ・ ← → 1 コマ ・ Home／End 先頭・最後</td></tr>
       <tr><th>範囲</th><td>タイムラインの下の段をドラッグ（Shift+ドラッグでも）・ I／O 開始・終了 ・ Esc 消す</td></tr>
       <tr><th>検索</th><td>Ctrl+Enter 検索 ・ P 今のフレームをポーズに ・ T 結果をタイルで</td></tr>
@@ -479,9 +480,9 @@
       <tr><th>続ける</th><td>結果の虫めがねで、その区間に似たものを続けて探します。左の棚の「検索の履歴」で前の検索をもう一度（＋で保存）。</td></tr>
       <tr><th>骨格</th><td>左の棚の［骨格］は、人型（脚 2 本・腕 2 本・頭・縦の胴）・準人型（尾・翼・追加の腕がある、比率が大きく違う、決めきれない）・非人型（脚が 0 本か 3 本以上、腕が無い、胴が水平など）の区分ごとにまとめてあります。骨の構造で判定し、ファイル名・フォルダ名の言葉（human・dog・werewolf など）も使います。構造と名前が食い違うときは準人型にします。指・顔・髪・スカートの骨のあるなしでは区分は変わりません。最初の姿勢が四つん這いでも、前の 2 本の先の骨が手・腕の名前（Hand・Arm・Wrist など）なら準人型にします。行にマウスを乗せると理由が出ます。直すときは、クリップを開いて［情報］の［区分］で選びます（その骨格のクリップすべてに効きます。［自動］で判定に戻ります）。</td></tr>
       <tr><th>整理</th><td>［タグ］の［提案をまとめて確認］で提案をタイルで並べて採用・却下します。左の［道具］の［重複を探す］で、ほぼ同じ動きのクリップの組を探します（棚と名前で絞っていればその中から）。</td></tr>
-      <tr><th>参考</th><td>FBX を画面にドロップするか Ctrl+O で選ぶと、その動き全体に似た区間を探します。［検索］で［接続］を選んでいれば、その FBX につながる候補を探します（インデックスには入れません）。</td></tr>
+      <tr><th>参考</th><td>FBX を画面にドロップするか Ctrl+O で選ぶと、その動き全体に似た区間を探します。［検索］で［接続］を選んでいれば、その FBX につながる候補を探します（インデックスには入れません）。次の参考の FBX を読むと、前のものは一覧から外れます。</td></tr>
       <tr><th>一覧</th><td>［結果］の右上のタイルのアイコン（T）で、結果を小さなプレビューで並べます。マウスを乗せると一致した区間を繰り返し、線は手先・足先の通り道です。クリックで並べて再生します。</td></tr>
-      <tr><th>地図</th><td>左の［道具］の［分布マップ］（M）で、すべてのクリップを動きの特徴で平面に並べます。点にマウスを乗せると動きを再生、クリックで選択（Shift・Ctrl で追加）、何もないところをドラッグで囲んで選択、ダブルクリックで開きます。ホイールでズーム、右・中ドラッグで移動、F で全体。選ぶと左下に本数・タグの割合・代表（▼）・全体と比べた特徴が出て、［似たもの］（G）で選んだ群に近いクリップを結果に並べます（平面ではなく特徴の要約で比べます）。選んでいる棚と名前の絞り込みに入らない点は薄く、今の結果は輪で表示します。近い点ほど特徴が似ていますが、平面にすると情報が落ちるので、似ているかは検索と再生で確かめてください。軸の名前をクリックすると、その軸に効いている特徴と寄与率が出ます。［離れた点］で、ほかから離れたクリップ（珍しい動き、または読み込み・骨格の判定の失敗）を結果に並べ、「色: 離れ具合」で地図の上でも見られます。軸は一度作ると保存し、クリップを足しても点の位置は変わりません（↺ で作り直し）。</td></tr>
+      <tr><th>地図</th><td>左の［道具］の［分布マップ］（M）で、すべてのクリップを動きの特徴で平面に並べます。点にマウスを乗せると動きを再生、クリックで選択（Shift・Ctrl で追加）、何もないところをドラッグで囲んで選択、ダブルクリックで開きます。ホイールでズーム、右・中ドラッグで移動、F で全体。選ぶと左下に本数・タグの割合・代表（▼）・全体と比べた特徴が出て（× か Esc で選択を外す。何も選んでいなければ Esc で閉じる）、［似たもの］（G）で選んだ群に近いクリップを結果に並べます（平面ではなく特徴の要約で比べます）。選んでいる棚と名前の絞り込みに入らない点は薄く（右上の凡例の［絞り込みを外す］で戻す）、今の結果は輪で表示します。近い点ほど特徴が似ていますが、平面にすると情報が落ちるので、似ているかは検索と再生で確かめてください。軸の名前をクリックすると、その軸に効いている特徴と寄与率が出ます。［離れた点］で、ほかから離れたクリップ（珍しい動き、または読み込み・骨格の判定の失敗）を結果に並べ、「色: 離れ具合」で地図の上でも見られます。軸は一度作ると保存し、クリップを足しても点の位置は変わりません（↺ で作り直し）。</td></tr>
       <tr><th>複数</th><td>上のバーの重ねたアイコンで、インデックスを足してまとめて検索できます。結果の色付きの印が、どのインデックスのクリップかを表します。</td></tr>
       <tr><th>数字</th><td>結果のスコアは小さいほど似ています。物差しは検索の種類（似た動き・ポーズ・軌跡など）とクエリごとに違うので、同じ検索の結果どうしでだけ比べてください。タグの提案の一致度（%）は、ほかのクリップと比べてどれだけ近いかを表す相対的な値で、正しい確率ではありません。</td></tr>
       <tr><th>単位</th><td>大きさは体格（ハブから末端までの骨の道のり）でそろえています。人も四足も同じ物差しです。</td></tr>

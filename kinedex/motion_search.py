@@ -141,12 +141,21 @@ POSTURE_DIMS = [4, 9, 17, 19]
 UPPER_POSITION_DIMS = [12, 13, 14, 17]
 
 _log_sink = None
+_progress_sink = None          # 進み具合を受け取る関数 f(済んだ数, 全体の数)（ビューアの裏の処理のプログレスバー）
 
 
 def _log(msg):
     if _log_sink is not None:
         _log_sink.append(msg)
     print("[motion_search] " + msg)
+
+
+def _progress(i, n):
+    if _progress_sink is not None:
+        try:
+            _progress_sink(int(i), int(n))
+        except Exception:  # 進み具合の表示の失敗で処理を止めない
+            pass
 
 
 def _unit(v):
@@ -1229,10 +1238,14 @@ def build_index(folder, index_dir, patterns=("*.fbx",), recursive=True, prefix=N
         return (path, rel, prefix, fps, ignore, all_takes, st.st_mtime, st.st_size)
 
     t_saved = [time.time()]
+    n_done = [0]
+    _progress(0, len(todo))
 
     def done(t, res, err):
         nonlocal n_new, n_fail
         i, path, rel, st, prev = t
+        n_done[0] += 1
+        _progress(n_done[0], len(todo))
         head = "(%d/%d) %s" % (i + 1, len(files), rel)
         if err is not None:
             n_fail += 1
@@ -2007,10 +2020,13 @@ def save_tag_section(index, src, value):
 
 def tag_index_auto(index, rules=None):
     auto = {}
-    for c in index.all():                    # 重い計算はロックの外で行う
+    clips = list(index.all())
+    for k, c in enumerate(clips):            # 重い計算はロックの外で行う
+        _progress(k, len(clips))
         tags = auto_tags(c, rules)
         if tags:
             auto[c.name] = tags
+    _progress(len(clips), len(clips))
     return save_tag_section(index, "auto", auto)
 
 
@@ -2027,7 +2043,8 @@ def suggest_tags(index, min_confidence=0.7, max_per_example=None):
         return save_tag_section(index, "suggested", {})
     n_clips = len(index.clips)
     hits = {}                                # (tag, clip) → [[start, end, conf, n]]
-    for cn, t in examples:
+    for k, (cn, t) in enumerate(examples):
+        _progress(k, len(examples))
         c = index.get(cn)
         a, b = c.frame_to_index(t["start"]), c.frame_to_index(t["end"]) + 1
         if b - a < 6:
@@ -2062,6 +2079,7 @@ def suggest_tags(index, min_confidence=0.7, max_per_example=None):
                     break
             else:
                 lst.append([r["start"], r["end"], conf, 1])
+    _progress(len(examples), len(examples))
     n_sug = 0
     sug = {}
     for (tag, cn), lst in sorted(hits.items()):

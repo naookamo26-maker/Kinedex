@@ -223,6 +223,9 @@ def check_exe_build(base, work):
     if "name" not in up:
         sys.exit("exe でドロップした FBX を開けませんでした: %s" % up)
     gets.append("api/upload_fbx")
+    if api("external/clear", {"reference_only": True}).get("removed") != 1:   # ドロップした参考の FBX を一覧から外す
+        sys.exit("exe でドロップした FBX を一覧から外せませんでした")
+    gets.append("api/external/clear")
     tr = api("search/transition", {"clip": clip, "top": 3})       # 接続候補（transition.py が exe に入っているか）
     if not tr.get("results"):
         sys.exit("exe で接続候補を検索できませんでした: %s" % tr)
@@ -240,7 +243,7 @@ def check_exe_build(base, work):
         if not job["running"]:
             break
         time.sleep(0.5)
-    if job["error"] or api("dupes").get("results") is None:
+    if job["error"] or api("dupes").get("results") is None or not job.get("progress"):   # 進み具合（プログレスバー）も返る
         sys.exit("exe で重複の検出ができませんでした:\n" + "\n".join(job["log"]))
     print(f"   インデックスを使う API も返ることを確認（{', '.join(p.split('?')[0] for p in gets)}, api/dupes）")
 

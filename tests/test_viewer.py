@@ -387,6 +387,31 @@ class ViewerApiTest(unittest.TestCase):
         self.assertEqual(post("a.fbx", data, origin="http://localhost:%d" % self.port)[0], 200)
         self.assertEqual(post("a.fbx", data, origin="https://127.0.0.1:%d" % self.port)[0], 403)  # スキームが違う
 
+    def test_reference_replaces(self):
+        """0.19.0: 参考の FBX（ドロップ・Ctrl+O）は、次の参考の FBX を読むと一覧から外れる（探すたびに溜まらない）。
+        ［FBX を開く］で開いたものは残る。external/clear で外せる"""
+        self.api("external/clear", {})
+        ext = lambda: sorted(c["name"] for c in self.api("state")["clips"] if c["external"])
+        opened = self.api("load_fbx", {"path": os.path.join(self.anims, "heroA", "idle.fbx")})["name"]
+        a = self.api("load_fbx", {"path": os.path.join(self.anims, "heroA", "run.fbx"), "reference": True})["name"]
+        self.assertEqual(ext(), sorted([opened, a]))
+        b = self.api("load_fbx", {"path": os.path.join(self.anims, "heroB", "punch.fbx"), "reference": True})["name"]
+        self.assertEqual(ext(), sorted([opened, b]))
+        self.assertIn("error", self.api("motion?clip=" + urllib.parse.quote(a), ok=False))
+        self.assertEqual(self.api("external/clear", {"reference_only": True})["removed"], 1)
+        self.assertEqual(ext(), [opened])
+        self.api("external/clear", {})
+        self.assertEqual(ext(), [])
+
+    def test_job_progress(self):
+        """0.19.0: 裏の処理は進み具合（済んだ数・全体の数）を返す（画面のプログレスバー）"""
+        j = self.api("tags/auto", {})
+        self.assertIn("progress", j)
+        j = self.wait_job()
+        self.assertIsNone(j["error"])
+        n = len([c for c in self.api("state")["clips"] if not c["external"]])
+        self.assertEqual(j["progress"], [n, n])
+
     def test_external_same_name(self):
         """0.9.0: 別のフォルダの同じ名前の FBX（A/x.fbx と B/x.fbx）を開いても、互いに上書きしない"""
         a = self.api("load_fbx", {"path": os.path.join(self.anims, "heroA", "walk.fbx")})
