@@ -3215,8 +3215,8 @@ async function openBuildDlg() {
 async function loadBuildSettings(fillFolder = false) {
   const idx = buildIndexDir();
   const r = await api('build/settings?' + qs({ index_dir: idx }));
-  $('bIgnore').value = idx ? r.ignore.join('; ') : '';
-  $('bIgnore').title = '計算から外す骨の名前。ワイルドカード（* は何文字でも、? は 1 文字）で、; か改行で区切って複数書けます。大文字・小文字は区別しません。' +
+  $('bIgnore').value = idx ? r.ignore.join('\n') : '';
+  $('bIgnore').title = '計算から外す骨の名前。ワイルドカード（* は何文字でも、? は 1 文字）で、1 行に 1 つずつ書きます。大文字・小文字は区別しません。' +
     'インデックスに保存し、次の更新でも使います。変えるとすべてのファイルを読み直します。\nいつも外す骨: ' + r.default_ignore.join(' ');
   if (fillFolder && !$('bFolder').value) $('bFolder').value = r.source || S.state?.recent_folders?.[0] || '';
 }
