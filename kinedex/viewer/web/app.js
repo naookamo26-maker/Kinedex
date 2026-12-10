@@ -101,9 +101,9 @@ const S = {
   statCache: null,
   joined: null,           // つないだプレビュー {seam: つなぎ目（元の最後のフレーム）, blend: [開始, 終了]}
   base: null,             // 最後に 1 本だけで開いたクリップの名前（比較・つないだプレビューをやめたときに戻る先）
-  origin: null,           // 検索の起点 {clip, range, frame} / {chain: true}。結果を開いても変わらない（棚から開く・◎・ここから探すで変わる）
+  origin: null,           // 検索の起点 {clip, range, frame} / {chain: true}。結果を開いても変わらない（ライブラリから開く・◎・ここから探すで変わる）
   originLive: false,      // ビューポートに起点のクリップそのものを出している（範囲・今のフレームを起点に写す）
-  rh: { list: [], pos: -1 },   // この画面で出した検索の結果（‹ › で行き来する）{q, results, spec, ui, at}
+  nav: { list: [], pos: -1 },  // 操作の履歴（‹ › で行き来する）。結果の一覧を出す・結果を選ぶたびに足す {q, results, sel, shelf, at}
 };
 
 function decodeMotion(m) {
@@ -483,7 +483,32 @@ function step(d) { setPlaying(false); setT(Math.round(S.t) + d); }
 // ---------------------------------------------------------------------------
 const tl = $('tlCanvas');
 const TL = { pad: 12, ruler: 20, laneH: 13, lanes: 4, bottom: 18 };
-let tagHits = [];
+let tagHits = [], seqHits = [];
+// 接続のプレビューで、タイムラインにシーケンサのように並べるクリップの帯（無ければ null）。
+// [{clip, side: 'q'|'r', a, b, s0, s1, k}]: a・b はタイムラインのフレーム、s0・s1 はその間に使う元のクリップのフレーム
+function seqBlocks() {
+  if (S.joined) {
+    const n = S.joined.layers.length;
+    return S.joined.layers.map((L, k) => ({ clip: L.orig.name, side: (n - 1 - k) % 2 ? 'q' : 'r', k, a: L.start, b: L.end,
+      s0: L.orig.src[L.from], s1: L.orig.src[Math.min(L.orig.T - 1, L.from + L.end - L.start)] }));
+  }
+  // 末端が対応しない候補（並べて再生）: 起点はタイムライン全体で並べて動く（つなぐ点に合わせて写したフレーム。端で止まる）、
+  // 候補はつなぐ点から（prev ならつなぐ点まで）
+  const r = S.compare?.qm && S.query?.mode === 'transition' ? S.results[S.selResult] : null;
+  if (!r) return null;
+  const qm = S.compare.qm, m = S.cur, f0 = m.src[0], f1 = m.src[m.T - 1], nxt = S.query.direction === 'next';
+  const toQ = (f) => Math.max(qm.src[0], Math.min(qm.src[qm.T - 1], mapToQuery(f)));
+  const qb = { clip: qm.name, side: 'q', a: f0, b: f1, s0: toQ(f0), s1: toQ(f1) };
+  const rb = { clip: m.name, side: 'r', a: nxt ? r.src_frame : f0, b: nxt ? f1 : r.src_frame };
+  Object.assign(rb, { s0: rb.a, s1: rb.b });
+  return nxt ? [{ ...qb, k: 0 }, { ...rb, k: 1 }] : [{ ...rb, k: 0 }, { ...qb, k: 1 }];
+}
+// タイムラインのフレーム t で見えている帯と、その元のクリップのフレーム
+function seqAt(t) {
+  const L = S.joined?.layers.find((x) => t < x.end + 0.5) || S.joined?.layers.at(-1);
+  return L ? { clip: L.orig.name, f: L.orig.src[Math.max(0, Math.min(L.orig.T - 1, L.from + Math.round(t) - L.start))] } : null;
+}
+const cssVar = (k) => getComputedStyle(document.documentElement).getPropertyValue(k).trim();
 function tlX(f) {
   const m = S.cur, W = tl.clientWidth;
   const f0 = m.src[0], f1 = m.src[m.T - 1];
@@ -549,14 +574,36 @@ function drawTimeline() {
     g.fillText(fmtF(f), x, 10);
   }
   g.strokeStyle = '#444'; g.beginPath(); g.moveTo(0, TL.ruler + 0.5); g.lineTo(W, TL.ruler + 0.5); g.stroke();
+  // 接続のプレビュー: クリップごとの帯を 2 段に交互に並べる（シーケンサのように。色はビューポートの青と橙）
+  tagHits = []; seqHits = [];
+  const seq = seqBlocks();
+  if (seq) {
+    const top = TL.ruler + 3, th = Math.max(10, Math.min(24, (yB - top - 4) / 2));
+    const col = { q: cssVar('--q') || '#6fb5ff', r: cssVar('--r') || '#ffa851' };
+    g.font = '11px sans-serif'; g.textAlign = 'left';
+    for (const s of seq) {
+      const xa = tlX(s.a), xb = Math.max(tlX(s.b), xa + 3), y = top + (s.k % 2) * (th + 2);
+      const live = S.joined ? seqAt(S.t)?.clip === s.clip && S.t >= s.a - 0.5 && S.t <= s.b + 0.5 : true;
+      g.fillStyle = col[s.side]; g.globalAlpha = live ? 0.55 : 0.3;
+      g.fillRect(xa, y, xb - xa, th);
+      g.globalAlpha = 1; g.strokeStyle = col[s.side]; g.strokeRect(xa + 0.5, y + 0.5, xb - xa - 1, th - 1);
+      g.save(); g.beginPath(); g.rect(xa + 1, y, xb - xa - 2, th); g.clip();
+      g.fillStyle = '#fff';
+      const label = `${s.k + 1}. ${clipLabel(s.clip)}`, rng = s.s0 === s.s1 ? `${fmtF(s.s0)} で止まる` : `${fmtF(s.s0)}–${fmtF(s.s1)}`;
+      g.fillText(label, xa + 4, y + th / 2 + 4);
+      const lw = g.measureText(label).width;
+      if (xb - xa > lw + g.measureText(rng).width + 16) { g.fillStyle = 'rgba(255,255,255,0.7)'; g.textAlign = 'right'; g.fillText(rng, xb - 4, y + th / 2 + 4); g.textAlign = 'left'; }
+      g.restore();
+      seqHits.push({ x0: xa, x1: xb, y0: y, y1: y + th, s });
+    }
+  }
   // タグの帯
-  tagHits = [];
   const rows = [];
   const all = [...S.tags.user.map((t) => ({ ...t, src: 'user' })), ...S.tags.suggested.map((t) => ({ ...t, src: 'suggested' })),
     ...S.tags.auto.map((t) => ({ ...t, src: 'auto' }))];
   const colors = { user: '#49b36b', auto: '#6f6f6f', suggested: '#9168cc' };
   g.textAlign = 'left'; g.font = '10px sans-serif';
-  for (const t of all) {
+  for (const t of seq ? [] : all) {
     const xa = tlX(t.start), xb = Math.max(tlX(t.end), xa + 3);
     const label = t.tag + (t.src === 'suggested' ? '?' : '');
     const need = xa + Math.max(xb - xa, g.measureText(label).width + 6);
@@ -619,6 +666,17 @@ window.addEventListener('mousemove', (e) => {
   }
 });
 window.addEventListener('mouseup', () => { if (tlDrag?.mode === 'range') onRangeChanged(true); tlDrag = null; });
+// 接続の帯: マウスを乗せると元のクリップと区間を出し、ダブルクリックでそのクリップをその区間で開く
+const seqHit = (e) => { const rc = tl.getBoundingClientRect(), x = e.clientX - rc.left, y = e.clientY - rc.top;
+  return seqHits.find((h) => x >= h.x0 && x <= h.x1 && y >= h.y0 && y <= h.y1)?.s; };
+tl.addEventListener('mousemove', (e) => {
+  const s = !tlDrag && seqHit(e);
+  tl.title = s ? `${s.k + 1}. ${s.clip}\n元のフレーム ${fmtF(s.s0)}–${fmtF(s.s1)}\nダブルクリックでこのクリップを開く` : '';
+});
+tl.addEventListener('dblclick', (e) => {
+  const s = seqHit(e);
+  if (s) guard(() => openClip(s.clip, { keepResult: true, origin: false, range: [Math.min(s.s0, s.s1), Math.max(s.s0, s.s1)] }));
+});
 function snap(f) {
   const m = S.cur;
   return m.src[Math.round(srcToIdx(m, f))];
@@ -650,14 +708,15 @@ function updateFrameUI() {
     S.origin.frame = f;
     if (mode() === 'transition' && $('transAtCur').checked) renderQueryDesc();
   }
-  $('frameInfo').textContent = `${Math.round(S.t) + 1}/${S.cur.T}  ${(S.t / S.cur.fps).toFixed(2)}s`;
+  const sa = S.joined ? seqAt(S.t) : null;
+  $('frameInfo').textContent = `${Math.round(S.t) + 1}/${S.cur.T}  ${(S.t / S.cur.fps).toFixed(2)}s` + (sa ? `  ${clipLabel(sa.clip)} ${fmtF(sa.f)}` : '');
   drawTimeline();
 }
 
 // ---------------------------------------------------------------------------
 //  クリップを開く・比較
 // ---------------------------------------------------------------------------
-// opts.origin: 起点にするか（省略時は、検索の結果ではなく棚・一覧から開いたときだけ起点にする）
+// opts.origin: 起点にするか（省略時は、検索の結果ではなくライブラリ・一覧から開いたときだけ起点にする）
 // ビューポートに出すものを変える操作の番号。読み込みを待つあいだにほかの操作（別の結果・モードの切り替え・人形・
 // インデックスの開き直し）があったら、待っていた古い操作は何もせずにやめる（後から古いものが出て、画面に残らないように）
 let viewSeq = 0;
@@ -732,12 +791,19 @@ async function backToBase(opts = {}) {
 }
 // 結果を入れ替える。前の結果の比較・つないだプレビューが残っていれば、クリップだけの表示に戻す
 // （view: false なら戻さない。すぐ結果を開くとき）
-async function setResults(q, results, { view = true } = {}) {
+// （nav: false なら操作の履歴に足さない。履歴から戻すとき）
+async function setResults(q, results, { view = true, nav = true } = {}) {
   S.query = q; S.results = results; S.selResult = -1;
+  if (nav) navPush(q, results);
   if (view && (S.compare || (S.joined && !S.cur?.chainView))) await backToBase();
-  renderResults(); renderClipList(); renderTiles(); drawMap();
+  renderResults(); renderClipList(); renderTiles(); drawMap(); renderHistPanel();
 }
-async function openResult(i) {
+// 結果を開く（選ぶ）。選び直しは操作の履歴に足す（nav: false なら足さない）。play: false なら開いても再生を始めない（検索した直後）
+async function openResult(i, { play = true, nav = true } = {}) {
+  await openResultView(i, { play });
+  if (nav && S.selResult === i) navSel(i);
+}
+async function openResultView(i, { play = true } = {}) {
   const r = S.results[i], q = S.query;
   if (!r || !q) return;
   if (q.mode === 'dupes') Object.assign(q, { clip: r.q.clip, start: r.q.start, end: r.q.end });   // 組ごとに a をクエリにする
@@ -746,7 +812,7 @@ async function openResult(i) {
     await openClip(r.clip, { keepResult: true, range: q.mode === 'collection' ? [r.start, r.end] : undefined });
     return;
   }
-  if (q.mode === 'transition') return openTransition(i);
+  if (q.mode === 'transition') return openTransition(i, { play });
   const traj = q.mode === 'trajectory', t = viewTicket();
   let rm, qm;
   try { [rm, qm] = await viewLoad(t, Promise.all([getMotion(r.clip), traj ? null : q.motion || getMotion(q.clip)])); } catch (e) { if (e === VIEW_STALE) return; throw e; }
@@ -778,14 +844,14 @@ async function openResult(i) {
   layoutActors(); frameOnOpen();
   onRangeChanged(true);
   renderClipList(); renderResults(); renderPins();
-  setPlaying(true);
+  setPlaying(play);
   await loadTags();
   renderInfo();
 }
 
 // 接続の候補を開く: 末端の役割が対応すればつないだ動きを作って再生（骨格が違えばつなぎ目で骨格が切り替わる）、
 // 対応しなければ（脚の数が違うなど）並べて再生。列の続きを探した結果なら、列の全体に候補をつないで再生する
-async function openTransition(i) {
+async function openTransition(i, { play = true } = {}) {
   const r = S.results[i], q = S.query, t = viewTicket();
   let qm, rm, chain;
   try {
@@ -824,7 +890,7 @@ async function openTransition(i) {
   layoutActors(); frameOnOpen();
   onRangeChanged(true);
   renderClipList(); renderResults(); renderPins();
-  setPlaying(true);
+  setPlaying(play);
   await loadTags();
   renderInfo();
 }
@@ -1021,7 +1087,8 @@ function buildChain(segs, { blend = 0.2, align = true, anchor = 'planted' } = {}
   const common = { joined: true, file: '', take: '', stats: null, describe: '', T, frames: T, src, src_frames: src, src_fps: fps, fps };
   const name = '接続: ' + sg.map((s) => clipLabel(s.m.name)).join(' → ');
   for (const L of layers) L.m = { ...L.motion.M, ...common, name, pos: L.motion.pos, fwd: L.motion.fwd, contacts: L.motion.con };
-  return { layers: layers.map(({ m, start, end, same }) => ({ m, start, end, same })), T, bands, seams: layers.slice(1).map((L) => L.start - 1) };
+  // orig・from: 元のクリップと、区間の最初のサンプル番号（タイムラインに元のクリップのフレームを出すため）
+  return { layers: layers.map(({ m, start, end, same, from }, k) => ({ m, start, end, same, from, orig: sg[k].m })), T, bands, seams: layers.slice(1).map((L) => L.start - 1) };
 }
 // 位置を合わせる基準の末端 [A の番号の列, B の番号の列]（null なら腰）。planted: A のフレーム ta で接地している足と、
 // それに対応する B の足（無ければ両足の中心）
@@ -1154,17 +1221,17 @@ async function refreshState() {
   MP.data = null;                 // 開き直し・作成のあとは点を取り直す（軸は保存したものを使う）
   if (MP.open) await loadMap();
 }
-const SHELF = { kind: 'all', value: '' };          // 選んでいる棚
-// 絞っているインデックス（ワークスペースで複数のとき）。棚の数・骨格・タグ・結果・分布マップ・検索の対象をその中だけにする
+const SHELF = { kind: 'all', value: '' };          // ライブラリで選んでいるもの
+// 絞っているインデックス（ワークスペースで複数のとき）。ライブラリの数・骨格・タグ・結果・分布マップ・検索の対象をその中だけにする
 const SCOPE = { src: '' };
 const inScope = (c) => !SCOPE.src || c.source === SCOPE.src;
 const scopeClips = () => (S.state?.clips || []).filter(inScope);
-// インデックスで絞る（もう一度同じものを選ぶか '' で外す）。今の棚がその中で空になるなら、すべてのクリップに戻す
+// インデックスで絞る（もう一度同じものを選ぶか '' で外す）。今選んでいるものがその中で空になるなら、すべてのクリップに戻す
 function setScope(src) {
   SCOPE.src = src && isMulti() ? src : '';
   $('optSources').value = SCOPE.src;
   renderQueryDesc();
-  if (SHELF.kind !== 'all' && SHELF.kind !== 'col' && !scopeClips().some((c) => shelfHas(c))) Object.assign(SHELF, { kind: 'all', value: '' });
+  if (SHELF.kind !== 'all' && !scopeClips().some((c) => shelfHas(c))) Object.assign(SHELF, { kind: 'all', value: '' });
   if (!$('skels').classList.contains('hidden')) showSkels(true);
   if (MP.open) drawMap();
   return guard(showShelf);
@@ -1177,7 +1244,7 @@ function shelfHas(c, kind = SHELF.kind, value = SHELF.value) {
   return true;
 }
 function shelfLabel(kind = SHELF.kind, value = SHELF.value) {
-  if (SCOPE.src && kind !== 'col' && kind !== 'src') return `${SCOPE.src}・${shelfLabel1(kind, value)}`;
+  if (SCOPE.src && kind !== 'src') return `${SCOPE.src}・${shelfLabel1(kind, value)}`;
   return shelfLabel1(kind, value);
 }
 function shelfLabel1(kind, value) {
@@ -1196,9 +1263,9 @@ function shelfClips() {
 function renderClipList() {
   if (!S.state) return;
   const all = S.state.clips, clips = scopeClips();      // 骨格・タグの数は、絞っているインデックスの中で数える
-  S.visibleClips = SHELF.kind === 'col' ? all : shelfClips();
+  S.visibleClips = shelfClips();
   const nameOn = !!$('filterText').value.trim();
-  $('clipCount').textContent = SHELF.kind === 'col' ? `全 ${all.length} 本` : `${shelfLabel()} ・ ${S.visibleClips.length}${nameOn || SHELF.kind !== 'all' || SCOPE.src ? ` / ${all.length}` : ''} 本`;
+  $('clipCount').textContent = `${shelfLabel()} ・ ${S.visibleClips.length}${nameOn || SHELF.kind !== 'all' || SCOPE.src ? ` / ${all.length}` : ''} 本`;
   const row = (kind, value, label, n, extra = '', tip = label, cls = '') => `<li data-kind="${kind}" data-value="${esc(value)}" class="${cls} ${SHELF.kind === kind && SHELF.value === value ? 'sel' : ''}" title="${esc(tip)}">
     ${extra}<span class="nm">${esc(label)}</span><span class="n">${n}</span></li>`;
   const count = (kind, value) => clips.reduce((a, c) => a + (shelfHas(c, kind, value) ? 1 : 0), 0);   // 行の少ない棚だけに使う（タグは下でまとめて数える）
@@ -1233,38 +1300,28 @@ function renderClipList() {
     (sug ? row('tag', '__sug', '提案あり', sug, '<span class="swatch" style="background:var(--sug)"></span>') : '') +
     (clips.length ? row('tag', '__none', '人のタグなし', none, '<span class="swatch"></span>') : '');
   $('shelf-tag').classList.toggle('hidden', !clips.length);
-  renderShelfCols();
   if (!$('skels').classList.contains('hidden')) renderSkels();
   document.querySelectorAll('#shelves [data-fold]').forEach((el) => el.classList.toggle('folded', !!LY.folded[el.id]));
-}
-function renderShelfCols() {
-  $('shelf-col').querySelector('ul').innerHTML = CL.list.map((c) => `<li data-kind="col" data-value="${esc(c.name)}" class="${SHELF.kind === 'col' && SHELF.value === c.name ? 'sel' : ''}" title="${esc(c.name)}">
-    ${icon('star')}<span class="nm">${esc(c.name)}</span><span class="n">${c.items.length}</span></li>`).join('') ||
-    '<li class="empty">結果の ☆ か B キーで加えます</li>';
 }
 // 棚を選ぶ: その中のクリップを結果に並べる（箱は区間ごと）
 const SHELF_SHOW = 1000;                 // 結果に並べる数の上限（多いときは名前で絞る）
 // 棚の中のクリップを結果の形で（箱は区間ごと）
 function shelfResults() {
-  if (SHELF.kind === 'col') {
-    const c = CL.list.find((x) => x.name === SHELF.value); if (!c) return null;
-    const ok = (x) => !SCOPE.src || inScope(S.clipsByName.get(x.clip) || {});
-    return { q: { mode: 'collection', desc: c.name + (SCOPE.src ? `（${SCOPE.src}）` : '') }, results: c.items.filter(ok).map((x) => ({ ...x })) };
-  }
   const list = shelfClips(), name = $('filterText').value.trim();
-  return { q: { mode: 'shelf', desc: shelfLabel() + (name ? ` ・ 「${name}」` : ''), total: list.length, icon: SHELF_ICON[SHELF.kind] },
+  return { q: { mode: 'shelf', kind: SHELF.kind, desc: shelfLabel() + (name ? ` ・ 「${name}」` : ''), total: list.length, icon: SHELF_ICON[SHELF.kind] },
     results: list.slice(0, SHELF_SHOW).map((c) => ({ clip: c.name, source: c.source, local: c.local, file: c.file, start: c.start ?? 0, end: c.end ?? 0, start_sec: 0, end_sec: c.duration, score: null, same_skeleton: true, tags: c.user_tags })) };
 }
 async function showShelf() {
   if (!S.state) return;
   const r = shelfResults(); if (!r) return;
-  if (SHELF.kind === 'col') { CL.sel = SHELF.value; renderCollections(); }
   await setResults(r.q, r.results);
   showTab('results');
 }
 // 裏の処理（自動タグなど）のあとで、棚の一覧を今のタグで並べ直す（表示は変えない）
 function refreshShelfResults() {
   const r = shelfResults(); if (!r) return;
+  const cur = S.nav.list[S.nav.pos];
+  if (cur && cur.q === S.query) Object.assign(cur, { q: r.q, results: r.results, sel: -1 });
   S.query = r.q; S.results = r.results; S.selResult = -1;
   renderResults(); renderTiles(); drawMap();
 }
@@ -1275,12 +1332,12 @@ function setShelf(kind, value = '') {
 }
 // 棚・名前の絞り込みを外す（すべてのクリップ）
 function clearShelf() { $('filterText').value = ''; SCOPE.src = ''; $('optSources').value = ''; return setShelf('all'); }
-// 詳細の［対象］で選んだインデックスも、左の棚の絞り込みと同じにする
+// 詳細の［対象］で選んだインデックスも、左のライブラリの絞り込みと同じにする
 $('optSources').addEventListener('change', () => setScope($('optSources').value));
 $('shelves').addEventListener('click', (e) => {
   const li = e.target.closest('.shelf-list li[data-kind]'); if (!li) return;
   const { kind, value } = li.dataset, listing = S.query?.mode === 'shelf' || S.query?.mode === 'collection';
-  if (kind === 'src') return setScope(SCOPE.src === value ? '' : value);     // インデックスは棚ではなく、ほかの棚を絞る
+  if (kind === 'src') return setScope(SCOPE.src === value ? '' : value);     // インデックスはほかの選択（骨格・タグ）を絞る
   // 選んでいる棚をもう一度押すと外す（結果がほかの検索に変わっていれば、その棚をもう一度並べる）
   if (kind !== 'all' && SHELF.kind === kind && SHELF.value === value && listing) return setShelf('all');
   setShelf(kind, value);
@@ -1288,7 +1345,7 @@ $('shelves').addEventListener('click', (e) => {
 let nameTimer = 0;
 $('filterText').addEventListener('input', () => {
   clearTimeout(nameTimer);
-  nameTimer = setTimeout(() => { if (SHELF.kind === 'col') Object.assign(SHELF, { kind: 'all', value: '' }); guard(showShelf); }, 200);
+  nameTimer = setTimeout(() => guard(showShelf), 200);
 });
 $('filterText').addEventListener('keydown', (e) => { if (e.key === 'Escape' && $('filterText').value) { $('filterText').value = ''; guard(showShelf); } });
 
@@ -1327,7 +1384,7 @@ function weights() {
   return w;
 }
 // ---- 起点: 似た動き・接続の検索の元になるクリップと範囲。結果を開いても変わらない ----
-// 棚・一覧から開いたクリップは起点になる。検索の結果（比較・つないだプレビュー）を開いても起点は変わらず、
+// ライブラリ・一覧から開いたクリップは起点になる。検索の結果（比較・つないだプレビュー）を開いても起点は変わらず、
 // 変えるときは検索バーの ◎（今開いているもの）か、結果の「ここから探す」で明示する
 const isSearchQuery = (q) => !!q && !['shelf', 'filter', 'collection', 'map'].includes(q.mode);
 const sameRange = (a, b) => (!a && !b) || (!!a && !!b && a[0] === b[0] && a[1] === b[1]);
@@ -1358,7 +1415,7 @@ function originFromResult(i) {
   toast(`起点: ${clipLabel(r.clip)}${S.origin.range ? ` ${fmtF(r.start)}–${fmtF(r.end)}` : ''}`, false, 1800);
 }
 const MODE_INFO = { similar: ['range', '似た動き'], poses: ['poses', 'ポーズ'], trajectory: ['curve', '軌跡'], transition: ['link', '接続'], filter: ['filter', '条件'],
-  dupes: ['copy', '重複'], shelf: ['list', '棚'], collection: ['star', 'お気に入り'], map: ['scatter', '分布マップ'] };
+  dupes: ['copy', '重複'], shelf: ['list', '一覧'], collection: ['star', 'お気に入り'], map: ['scatter', '分布マップ'] };
 const hasFilter = (f) => !!(f && (f.tags?.length || Object.keys(f.conds || {}).length));
 // 検索バー: 起点（またはそのモードの入力）・条件の要約・入力のあるタブの印。結果の見出しの「条件が変わった」も合わせて直す
 function renderQueryDesc() {
@@ -1395,7 +1452,7 @@ function renderQueryDesc() {
     html = `${icon('lock')}<span class="ql">起点</span><span class="q" title="${esc(o.clip)}">${esc(clipLabel(o.clip))}</span><span class="qs">${sub}</span>${pick}`;
   }
   el.innerHTML = html; el.classList.toggle('empty', empty);
-  el.title = md === 'similar' || md === 'transition' ? '検索の起点です。結果を開いても変わりません（棚から開いたクリップ・◎・結果の「ここから探す」で変わります）' : '';
+  el.title = md === 'similar' || md === 'transition' ? '検索の起点です。結果を開いても変わりません（ライブラリから開いたクリップ・◎・結果の「ここから探す」で変わります）' : '';
   // 条件の要約
   const chips = [];
   if (isMulti() && $('optSources').value) chips.push(`インデックス ${$('optSources').value}`);
@@ -1517,18 +1574,15 @@ async function execSearch(spec, { record = true } = {}) {
     if (spec.doll) q.motion = motionFromDoll(spec.doll, spec.dollPoses.map((p) => Float32Array.from(p)));
     const f = spec.body.filter || {};
     if (spec.route !== 'search/filter' && (f.conds || f.tags)) q.filtered = filterDesc(f);
-    Object.assign(q, { key: specKey(spec), at: Date.now(), body: spec.body, ui: snapUI() });
+    Object.assign(q, { key: specKey(spec), at: Date.now(), body: spec.body, ui: spec.ui || snapUI() });
     $('searchMsg').textContent = '';
     q.seconds = res.seconds;
-    if (record) recordSearch(spec);
-    const rh = S.rh;
-    rh.list = [...rh.list.slice(0, rh.pos + 1), { q, results: res.results }].slice(-RH_MAX);
-    rh.pos = rh.list.length - 1;
+    if (record) recordSearch(spec, q.ui, res.results.length);
     if (!$('optQPin').checked) setDrawer(false);
     const open = res.results.length > 0;
     await setResults(q, res.results, { view: !open });
     showTab('results');
-    if (open) await openResult(0);
+    if (open) { setPlaying(false); await openResult(0, { play: false }); }    // 検索したときは止めたまま見せる（再生は Space か結果を選び直す）
   } catch (e) {
     $('searchMsg').textContent = ''; toast(e.message, true, 6000);
   } finally { $('btnSearch').disabled = false; }
@@ -1541,16 +1595,41 @@ function searchFromResult(i) {
   return guard(async () => { await onModeChanged(); await execSearch(similarSpec(r.clip, r.start, r.end)); });
 }
 
-// ---- 検索の結果の行き来（‹ ›）と、検索した時点の条件を検索バーに戻す ----
-const RH_MAX = 30;
-async function goResultHist(d) {
-  const rh = S.rh, cur = rh.list.indexOf(rh.list.find((h) => h.q === S.query));
-  const i = (cur < 0 ? (d < 0 ? rh.list.length : -1) : cur) + d;
-  const h = rh.list[i]; if (!h) return;
-  rh.pos = i;
-  await setResults(h.q, h.results);
-  showTab('results');
+// ---- 操作の履歴（‹ ›）: 結果の一覧を出したこと・結果を選んだことを残し、戻る・進むで元の一覧と選んだ結果に戻す ----
+const NAV_MAX = 100;
+function navPush(q, results) {
+  const nv = S.nav, cur = nv.list[nv.pos];
+  const shelf = q.mode === 'shelf' ? { kind: SHELF.kind, value: SHELF.value, name: $('filterText').value } : null;
+  const e = { q, results, sel: -1, shelf, at: Date.now() };
+  // 何も選ばずに続けた、同じ棚での名前の打ち直し・分布マップの選び直しは 1 つにまとめる
+  const plainMap = (x) => x.mode === 'map' && !x.group && !x.outliers;
+  if (cur && cur.sel < 0 && ((q.mode === 'shelf' && cur.q.mode === 'shelf' && cur.shelf?.kind === SHELF.kind && cur.shelf?.value === SHELF.value) || (plainMap(q) && plainMap(cur.q)))) {
+    nv.list[nv.pos] = e; return;
+  }
+  nv.list = [...nv.list.slice(0, nv.pos + 1), e].slice(-NAV_MAX);
+  nv.pos = nv.list.length - 1;
 }
+function navSel(i) {
+  const nv = S.nav, cur = nv.list[nv.pos];
+  if (!cur || cur.q !== S.query || cur.sel === i) return;
+  if (cur.sel < 0) { cur.sel = i; renderHistPanel(); return; }      // 一覧を出して最初に選んだものは、同じ行にまとめる
+  nv.list = [...nv.list.slice(0, nv.pos + 1), { ...cur, sel: i, at: Date.now() }].slice(-NAV_MAX);
+  nv.pos = nv.list.length - 1;
+  renderResultQuery(); renderHistPanel();
+}
+async function navGo(i) {
+  const nv = S.nav, e = nv.list[i]; if (!e || i === nv.pos && S.query === e.q && S.selResult === e.sel) return;
+  nv.pos = i;
+  if (e.shelf) {
+    $('filterText').value = e.shelf.name || '';
+    Object.assign(SHELF, { kind: e.shelf.kind, value: e.shelf.value });
+  }
+  if (e.q.mode === 'collection' && CL.list.some((c) => c.name === e.q.desc)) { CL.sel = e.q.desc; renderCollections(); }
+  await setResults(e.q, e.results, { nav: false, view: e.sel < 0 });
+  showTab('results');
+  if (e.sel >= 0) await openResult(e.sel, { nav: false });
+}
+const navStep = (d) => guard(() => navGo(S.nav.pos + d));
 // 検索バーと詳細の入力の写し（描いた軌跡・人形のポーズは大きいので写さない）
 function snapUI() {
   const vals = {};
@@ -1583,25 +1662,52 @@ async function restoreUI(u) {
   renderPins();
   toast('検索した時点の条件に戻しました', false, 1800);
 }
-// 結果の見出し: どの条件で・いつ出した結果か。検索バーの条件が変わっていれば知らせる（結果はそのまま）
+// 結果の一覧の要約: [アイコン, 種類, 起点・条件の HTML]（結果の見出し・操作の履歴・検索の履歴で同じものを使う）
+function describeQuery(q = {}) {
+  const [ic, lb] = MODE_INFO[q.mode] || ['search', '検索'];
+  const cl = (c) => `<span class="qc">${esc(clipLabel(c))}</span>`;
+  let sub;
+  if (q.mode === 'transition') sub = `${q.chain ? '列の最後の ' : ''}${cl(q.clip)} ${q.frame != null ? `${fmtF(q.frame)} f` : q.direction === 'next' ? 'の後' : 'の前'}`;
+  else if (q.mode === 'trajectory') sub = `描いた軌跡（${esc(q.partLabel)}）`;
+  else if (q.motion || q.clip === '<人形>') sub = `人形のポーズ ${q.pins?.length ?? ''} 個`;
+  else if (q.mode === 'poses') sub = `${cl(q.clip)} ポーズ ${q.pins.map(fmtF).join(' · ')}`;
+  else if (q.mode === 'similar') sub = `${cl(q.clip)} ${fmtF(q.start)}–${fmtF(q.end)}`;
+  else if (q.mode === 'dupes') sub = 'ほぼ同じ動きの組';
+  else if (q.mode === 'shelf') {      // 左のパネルで選んだもの（タグ walk → 「タグ」walk）
+    const lbk = { src: 'インデックス', skel: '骨格', body: '骨格', tag: 'タグ' }[q.kind];
+    return [q.icon || ic, lbk || lb, esc((q.desc || '').replace(/^(タグ|インデックス) /, ''))];
+  }
+  else sub = esc(q.desc || '');
+  return [q.icon || ic, lb, sub];
+}
+// 時刻: 今日なら 10:32、昨日なら「昨日 10:32」、それより前なら 12/3
+function fmtWhen(t) {
+  if (!t) return '';
+  const d = new Date(t), now = new Date(), day = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const hm = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+  const dd = Math.round((day(now) - day(d)) / 864e5);
+  return dd === 0 ? hm : dd === 1 ? `昨日 ${hm}` : `${d.getMonth() + 1}/${d.getDate()}`;
+}
+// 戻る・進む・履歴の一覧のボタン
+function navBar() {
+  const nv = S.nav, n = nv.list.length;
+  return `<span class="hist"><button class="icon-btn xs" data-nav="-1" title="戻る: 前の結果の一覧・選んでいた結果に戻る（Alt+←）" ${nv.pos <= 0 ? 'disabled' : ''}>${icon('back')}</button>` +
+    `<button class="icon-btn xs" data-nav="1" title="進む（Alt+→）" ${nv.pos >= n - 1 ? 'disabled' : ''}>${icon('fwd')}</button>` +
+    `<button class="icon-btn xs ${HP.open ? 'on' : ''}" data-nav="list" title="操作の履歴と前の検索の一覧（H）">${icon('clock')}</button></span>`;
+}
+// 結果の見出し: どの条件で・いつ出した結果か。検索バーの条件が変わっていれば知らせる（結果はそのまま）。
+// 検索ではない一覧（棚・お気に入り・分布マップ）のときは、戻る・進むと履歴のボタンだけを出す
 function renderResultQuery() {
   const el = $('resultQuery'), q = S.query;
   if (!q?.key) {
-    const n = S.rh.list.length;
-    el.classList.toggle('hidden', !n);
-    if (n) el.innerHTML = `<div class="r1 muted">${icon('clock')}<span>前の検索の結果</span><span class="spacer"></span><span class="hist"><button class="icon-btn xs" data-rh="-1" title="最後の検索の結果に戻る">${icon('back')}</button>– / ${n}</span></div>`;
+    const any = S.nav.list.length > 1 || HP.open || SH.history.some(forThisIndex) || SH.saved.some(forThisIndex);
+    el.classList.toggle('hidden', !any);
+    el.classList.add('slim');
+    if (any) el.innerHTML = `<div class="r1"><span class="spacer"></span>${navBar()}</div>`;
     return;
   }
-  const [ic, lb] = MODE_INFO[q.mode] || ['search', '検索'], u = q.ui, b = q.body || {};
-  const i = S.rh.list.findIndex((h) => h.q === q), n = S.rh.list.length;
-  const tm = new Date(q.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
-  let sub = '';
-  if (q.mode === 'transition') sub = `${q.chain ? '列の最後の ' : ''}<span style="color:var(--q)">${esc(clipLabel(q.clip))}</span> ${q.frame != null ? `${fmtF(q.frame)} f` : q.direction === 'next' ? '末尾' : '冒頭'}`;
-  else if (q.mode === 'trajectory') sub = `描いた軌跡（${esc(q.partLabel)}）`;
-  else if (q.motion) sub = `人形のポーズ ${q.pins.length} 個`;
-  else if (q.mode === 'poses') sub = `<span style="color:var(--q)">${esc(clipLabel(q.clip))}</span> ポーズ ${q.pins.map(fmtF).join(' · ')}`;
-  else if (q.mode === 'filter') sub = esc(q.desc);
-  else sub = `<span style="color:var(--q)">${esc(clipLabel(q.clip))}</span> ${fmtF(q.start)}–${fmtF(q.end)}`;
+  el.classList.remove('slim');
+  const [ic, lb, sub] = describeQuery(q), u = q.ui, b = q.body || {};
   const chips = [];
   if (q.mode === 'transition') { chips.push(q.direction === 'next' ? '後につなぐ' : '前につなぐ'); chips.push(q.anywhere ? '途中にも入る' : '端だけ'); }
   if (b.body_type) chips.push(BODY_GROUP_LABEL[b.body_type] || b.body_type);
@@ -1612,8 +1718,7 @@ function renderResultQuery() {
   let stale = false;
   try { stale = !!u && specKey(buildSearchSpec()) !== q.key; } catch (e) { stale = false; }
   el.classList.remove('hidden');
-  el.innerHTML = `<div class="r1">${icon(ic)}<b>${lb}</b><span class="muted small" title="件数・検索した時刻${q.seconds != null ? `（検索にかかった時間 ${q.seconds.toFixed(2)} 秒）` : ''}">・ ${S.results.length} 件 ・ ${tm}</span><span class="spacer"></span>
-    ${n ? `<span class="hist"><button class="icon-btn xs" data-rh="-1" title="前の検索の結果" ${i <= 0 ? 'disabled' : ''}>${icon('back')}</button>${i + 1} / ${n}<button class="icon-btn xs" data-rh="1" title="次の検索の結果" ${i >= n - 1 ? 'disabled' : ''}>${icon('fwd')}</button></span>` : ''}</div>
+  el.innerHTML = `<div class="r1">${icon(ic)}<b>${lb}</b><span class="muted small" title="件数・検索した時刻${q.seconds != null ? `（検索にかかった時間 ${q.seconds.toFixed(2)} 秒）` : ''}">・ ${S.results.length} 件 ・ ${fmtWhen(q.at)}</span><span class="spacer"></span>${navBar()}</div>
     <div class="r2"><span class="ql">${q.mode === 'filter' ? '条件' : '起点'}</span><span class="desc">${sub}</span>
       ${q.clip && !q.clip.startsWith('<') && !q.chain ? `<button class="icon-btn xs" data-rq="open" title="起点のクリップを開く">${icon('play')}</button>` : ''}
       ${u ? `<button class="icon-btn xs" data-rq="restore" title="この検索の条件を検索バーに戻す（描いた軌跡・人形のポーズは戻しません）">${icon('reset')}</button>` : ''}</div>
@@ -1621,7 +1726,8 @@ function renderResultQuery() {
     ${stale ? `<div class="stale">${icon('warn')}<span>条件が変わっています（結果はそのまま）</span><button class="btn" data-rq="run" title="検索バーの条件で検索し直す（Ctrl+Enter）">更新</button></div>` : ''}`;
 }
 $('resultQuery').addEventListener('click', (e) => {
-  const h = e.target.closest('[data-rh]'); if (h) return guard(() => goResultHist(+h.dataset.rh));
+  const nb = e.target.closest('[data-nav]');
+  if (nb) { if (nb.dataset.nav === 'list') showHistPanel(!HP.open); else navStep(+nb.dataset.nav); return; }
   const op = e.target.closest('[data-rq]')?.dataset.rq, q = S.query;
   if (op === 'run') runSearch();
   if (op === 'restore') guard(() => restoreUI(q.ui));
@@ -1642,7 +1748,7 @@ for (const id of ['qdrawer', 'qbar']) {
 }
 
 // ---------------------------------------------------------------------------
-//  重複・ほぼ同じ動きのクリップ（棚と名前で絞っていれば、その中から探す）
+//  重複・ほぼ同じ動きのクリップ（ライブラリと名前で絞っていれば、その中から探す）
 // ---------------------------------------------------------------------------
 $('btnDupes').onclick = () => guard(async () => {
   const vis = (S.visibleClips || []).filter((c) => !c.external);
@@ -1745,7 +1851,6 @@ function renderCollections() {
     `<li class="muted small">結果の ${icon('star')} か［今の範囲を足す］で加えます</li>`;
   $('colCount').textContent = items.length || '';
   $('btnColDel').disabled = $('btnColRename').disabled = CL.sel === 'お気に入り';
-  renderShelfCols();
 }
 async function addToCollection(clip, start, end) {
   await loadCollections(await api('collections/add', { name: CL.sel, clip, start, end }));
@@ -1793,10 +1898,13 @@ $('btnColTiles').onclick = () => guard(async () => {
 });
 
 // ---------------------------------------------------------------------------
-//  検索の履歴と保存（ホームフォルダの設定に残す）
+//  履歴の一覧（結果の見出しの時計のボタンで開く）
+//  ・操作の履歴: この画面で出した結果の一覧と選んだ結果（クリックでそこに戻る）
+//  ・保存した検索・検索の履歴: ホームフォルダの設定に残し、次に開いたときも使える（クリックでもう一度検索）
 // ---------------------------------------------------------------------------
 const HIST_MAX = 30;
 const SH = { history: [], saved: [] };
+const HP = { open: false, more: false };
 async function loadSearches() {
   const v = (await api('prefs?' + qs({ key: 'searches' }))).value || {};
   SH.history = v.history || []; SH.saved = v.saved || [];
@@ -1804,35 +1912,74 @@ async function loadSearches() {
 }
 const saveSearches = () => api('prefs', { key: 'searches', value: { history: SH.history, saved: SH.saved } }).catch(() => {});
 const specKey = (sp) => JSON.stringify([sp.route, sp.body]);
-function recordSearch(spec) {
-  const k = specKey(spec);
-  SH.history = [{ ...spec, at: Date.now(), index: indexKey() }, ...SH.history.filter((h) => specKey(h) !== k)].slice(0, HIST_MAX);
+// 同じ起点から重みなどを変えて続けた検索は、検索の履歴では 1 つにまとめる（新しい方を残す。‹ › ではどれにも戻れる）
+const originKey = (sp) => { const q = sp.q || {}; return q.clip && !q.clip.startsWith('<') ? JSON.stringify([sp.route, q.mode, q.clip, q.start, q.end, q.pins, q.direction, q.frame, !!q.chain]) : null; };
+function recordSearch(spec, ui, n) {
+  const k = specKey(spec), ok = originKey(spec), top = SH.history.find(forThisIndex);
+  const { name, ...sp } = spec;
+  SH.history = [{ ...sp, ui, n, at: Date.now(), index: indexKey() },
+    ...SH.history.filter((h) => specKey(h) !== k && !(h === top && ok && originKey(h) === ok))].slice(0, HIST_MAX);
   saveSearches(); renderSearches();
 }
 // 履歴・保存した検索は、その検索をしたインデックス（ワークスペース）を開いているときだけ出す（クリップの名前が違うため）。
 // 0.18.0 までの履歴（インデックスの記録が無いもの）はいつも出す
 const forThisIndex = (h) => !h.index || h.index === indexKey();
-function renderSearches() {
-  const row = (h, i, kind) => `<li data-kind="${kind}" data-i="${i}" title="${esc(h.label)}">
-    <span class="grow ellipsis">${kind === 'saved' ? `<b>${esc(h.name || h.label)}</b>` : esc(h.label)}</span>
-    ${kind === 'history' ? `<button class="icon-btn xs" data-op="save" title="名前を付けて保存">${icon('plus')}</button>` : ''}
-    <button class="icon-btn xs" data-op="del" title="消す">${icon('x')}</button></li>`;
-  const saved = SH.saved.map((h, i) => (forThisIndex(h) ? row(h, i, 'saved') : '')).join('');
-  const hist = SH.history.map((h, i) => (forThisIndex(h) ? row(h, i, 'history') : '')).join('');
-  $('searchList').innerHTML = saved + (saved && hist ? '<li class="sep"></li>' : '') + hist || '<li class="muted">まだありません</li>';
-  $('searchCount').textContent = SH.saved.filter(forThisIndex).length || '';
+function renderSearches() { renderResultQuery(); renderHistPanel(); }
+function showHistPanel(on) {
+  HP.open = on; HP.more = false;
+  if (on) showTab('results');
+  renderSearches();
 }
-$('searchList').addEventListener('click', (e) => {
+function renderHistPanel() {
+  const el = $('histPanel');
+  el.classList.toggle('hidden', !HP.open);
+  if (!HP.open) return;
+  const nv = S.nav;
+  const navRows = nv.list.map((e, i) => {
+    const [ic, lb, sub] = describeQuery(e.q), r = e.sel >= 0 && e.results[e.sel];
+    const n = e.q.mode === 'shelf' ? e.q.total : e.results.length;
+    return `<li data-nav-i="${i}" class="${i === nv.pos ? 'cur' : ''}" title="${i === nv.pos ? '今の表示' : 'クリックでこの一覧（と選んでいた結果）に戻る'}">${icon(ic)}
+      <div class="body"><div class="l1"><b>${lb}</b><span class="desc">${sub}</span></div>
+      ${r ? `<div class="l2">${icon('play')}${e.q.mode === 'transition' ? '候補' : '結果'} ${e.sel + 1}: ${esc(clipLabel(r.clip))}</div>` : ''}</div>
+      <span class="tm">${n} 件<br>${fmtWhen(e.at)}</span></li>`;
+  }).reverse().join('');
+  const row = (h, i, kind) => {
+    const [ic, lb, sub] = h.q ? describeQuery(h.q) : ['search', '検索', esc(h.label)];
+    const title = kind === 'saved' && h.name ? `<b>${esc(h.name)}</b><span class="desc">${lb}・${sub}</span>` : `<b>${lb}</b><span class="desc">${sub}</span>`;
+    return `<li data-kind="${kind}" data-i="${i}" title="クリックでもう一度検索">${icon(kind === 'saved' ? 'star' : ic)}
+      <div class="body"><div class="l1">${title}</div></div>
+      <span class="tm">${h.n != null ? `${h.n} 件<br>` : ''}${fmtWhen(h.at)}</span>
+      <span class="acts">${kind === 'saved' ? `<button class="icon-btn xs" data-op="rename" title="名前を付ける・変える">${icon('pencil')}</button>`
+        : `<button class="icon-btn xs" data-op="save" title="保存する（一覧の上に残る）">${icon('star')}</button>`}
+      <button class="icon-btn xs" data-op="del" title="消す">${icon('x')}</button></span></li>`;
+  };
+  const saved = SH.saved.map((h, i) => (forThisIndex(h) ? row(h, i, 'saved') : '')).join('');
+  const hist = SH.history.map((h, i) => (forThisIndex(h) ? row(h, i, 'history') : '')).filter(Boolean);
+  const HMORE = 8, histShown = HP.more ? hist : hist.slice(0, HMORE);
+  el.innerHTML = `<div class="hp-head">${icon('clock')}<b>履歴</b><span class="spacer"></span><button class="icon-btn xs" data-op="close" title="閉じる（Esc）">${icon('x')}</button></div>
+    <div class="hp-sec" title="この画面で出した結果の一覧と、選んだ結果（新しい順）">操作の履歴</div>
+    <ul class="hp-list">${navRows || '<li class="muted">まだありません</li>'}</ul>
+    ${saved ? `<div class="hp-sec">保存した検索</div><ul class="hp-list">${saved}</ul>` : ''}
+    <div class="hp-sec" title="前に開いたときの検索も残ります。同じ起点から続けた検索は 1 つにまとめます">検索の履歴</div>
+    <ul class="hp-list">${histShown.join('') || '<li class="muted">まだありません</li>'}
+      ${hist.length > HMORE && !HP.more ? `<li class="more" data-op="more">ほか ${hist.length - HMORE} 件を出す</li>` : ''}</ul>`;
+}
+$('histPanel').addEventListener('click', (e) => {
+  const op = e.target.closest('[data-op]')?.dataset.op;
+  if (op === 'close') return showHistPanel(false);
+  if (op === 'more') { HP.more = true; return renderHistPanel(); }
+  const nl = e.target.closest('li[data-nav-i]'); if (nl) return guard(() => navGo(+nl.dataset.navI));
   const li = e.target.closest('li[data-kind]'); if (!li) return;
   const list = li.dataset.kind === 'saved' ? SH.saved : SH.history, i = +li.dataset.i, h = list[i];
-  const op = e.target.closest('[data-op]')?.dataset.op;
   if (op === 'del') { list.splice(i, 1); saveSearches(); renderSearches(); return; }
-  if (op === 'save') {
-    li.innerHTML = `<input class="grow" value="${esc(h.label)}" placeholder="名前"><button class="btn" data-op="ok">保存</button>`;
-    const inp = li.querySelector('input'); inp.focus(); inp.select();
-    const done = () => { const name = inp.value.trim() || h.label; SH.saved.push({ ...h, name }); saveSearches(); renderSearches(); toast(`「${name}」を保存しました`, false, 2000); };
-    inp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') done(); if (ev.key === 'Escape') renderSearches(); });
-    li.querySelector('[data-op=ok]').onclick = (ev) => { ev.stopPropagation(); done(); };
+  if (op === 'save') { SH.saved.unshift({ ...h, name: '' }); saveSearches(); renderSearches(); toast('検索を保存しました（鉛筆で名前を付けられます）', false, 2500); return; }
+  if (op === 'rename') {
+    const body = li.querySelector('.l1');
+    body.innerHTML = `<input class="grow" value="${esc(h.name || '')}" placeholder="名前（空なら条件を出す）">`;
+    const inp = body.querySelector('input'); inp.focus(); inp.select();
+    const done = () => { h.name = inp.value.trim(); saveSearches(); renderSearches(); };
+    inp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') done(); if (ev.key === 'Escape') { ev.stopPropagation(); renderSearches(); } });
+    inp.addEventListener('blur', done);
     return;
   }
   if (op || e.target.tagName === 'INPUT') return;
@@ -1855,12 +2002,12 @@ function renderResultsBody() {
   const q = S.query;
   if (!q) {
     $('resultHead').innerHTML = ''; $('resultHead').title = '';
-    $('resultList').innerHTML = '<li class="muted">左の棚を選ぶか、検索してください</li>';
+    $('resultList').innerHTML = '<li class="muted">左のライブラリで選ぶか、検索してください</li>';
     return;
   }
   if (q.mode === 'shelf') {
     $('resultHead').innerHTML = `${icon(q.icon || 'list')} ${esc(q.desc)} ・ ${q.total} 本` + (q.total > S.results.length ? `<span class="muted small">（先頭の ${S.results.length} 本。名前で絞ってください）</span>` : '');
-    $('resultHead').title = '左の棚の中のクリップです。名前の欄で絞れます。クリックで開きます';
+    $('resultHead').title = '左のライブラリで選んだクリップです。名前の欄で絞れます。クリックで開きます';
     $('resultList').innerHTML = S.results.map((r, i) => {
       const c = S.clipsByName.get(r.clip) || { user_tags: [], auto_tags: [] };
       const chips = [...(c.external ? ['<span class="chip ext">外部</span>'] : []), ...c.user_tags.map((t) => `<span class="chip user">${esc(t)}</span>`),
@@ -1868,7 +2015,7 @@ function renderResultsBody() {
       return `<li data-i="${i}" class="${i === S.selResult ? 'sel' : ''}">
       <div class="top"><span class="dot" style="background:${sigColor(c.signature)}"></span>${srcChip(r.source)}<span class="name" title="${esc(r.file || '')}">${esc(shortName(r))}</span><span class="rowacts">${resultActs()}</span></div>
       <div class="sub"><span>${(r.end_sec - r.start_sec).toFixed(1)}s</span>${chips.slice(0, 4).join('')}${chips.length > 4 ? `<span class="chip more">+${chips.length - 4}</span>` : ''}</div></li>`;
-    }).join('') || '<li class="muted">この棚にクリップはありません</li>';
+    }).join('') || '<li class="muted">ここにクリップはありません</li>';
     return;
   }
   if (q.mode === 'filter' || q.mode === 'collection' || q.mode === 'map') {
@@ -2223,7 +2370,7 @@ function renderSkels() {
     ${g.sources.size ? `<div class="chips">${[...g.sources.entries()].map(([s, n]) => srcChip(s).replace('</span>', ` ${n}</span>`)).join('')}</div>` : ''}</div></div>`; };
   // 区分が 1 つだけなら見出しは出さない
   const body = secs.length <= 1 ? G.map(tile).join('') : secs.map(({ key: k, gs, n }) =>
-    `<div class="skgrp" data-body="${k}" title="${BODY_GROUP_LABEL[k]}のクリップを棚に（もう一度押すと外す）"><span class="btype ${k}"></span><span>${BODY_GROUP_LABEL[k]}</span><span class="n" title="骨格 ${gs.length} 種">${n} 本</span></div>` +
+    `<div class="skgrp" data-body="${k}" title="${BODY_GROUP_LABEL[k]}のクリップを結果に並べる（もう一度押すと外す）"><span class="btype ${k}"></span><span>${BODY_GROUP_LABEL[k]}</span><span class="n" title="骨格 ${gs.length} 種">${n} 本</span></div>` +
     (k === 'humanlike' ? '' : gs.map(tile).join(''))).join('');
   $('skels').innerHTML = `<div class="skhead"><span>骨格の種類</span><span class="spacer"></span><button class="icon-btn xs" data-close title="閉じる（Esc）">${icon('x')}</button></div>` +
     (body || '<div class="muted center">クリップがありません</div>');
@@ -2268,7 +2415,6 @@ window.addEventListener('resize', () => [...tileState.list, ...($('skels').class
 //  分布マップ: すべてのクリップを動きの特徴（要約のベクトル）で平面に並べる。軸はサーバーが保存する
 // ---------------------------------------------------------------------------
 const MP = { open: false, data: null, pts: [], view: null, sel: new Set(), hover: -1, drag: null, tl: null, colors: null, group: null, groupSeq: 0, iso: null, axis: -1 };
-const cssVar = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 function mapPalette() {
   return { cat: [1, 2, 3, 4, 5, 6, 7, 8].map((k) => cssVar(`--map-${k}`)), other: cssVar('--map-other'), dim: cssVar('--map-dim'),
     lo: cssVar('--map-seq-lo'), hi: cssVar('--map-seq-hi'), accent: cssVar('--accent'), text: cssVar('--text'), r: cssVar('--r') };
@@ -2392,8 +2538,8 @@ function drawMap() {
     : l.color ? `<div class="lg"><span class="dot" style="background:${l.color}"></span><span class="ellipsis">${esc(l.label)}</span>${l.n != null ? `<span class="n">${l.n}</span>` : ''}</div>`
       : `<div class="muted">${esc(l.label)}</div>`).join('') +
     (inRes.size ? `<div class="lg"><span class="dot" style="background:none;border:1.5px solid ${pal.r}"></span><span>今の結果</span></div>` : '') +
-    (filtered ? `<div class="lg"><span class="dot" style="background:${pal.dim}"></span><span>棚・名前の絞り込みの外</span></div>` +
-      `<div class="lg"><a data-act="unshelf" title="左の棚と名前の絞り込みを外して、すべての点を濃くする（棚の「すべてのクリップ」と同じ）">${icon('x')}絞り込みを外す</a></div>` : '');
+    (filtered ? `<div class="lg"><span class="dot" style="background:${pal.dim}"></span><span>ライブラリ・名前の絞り込みの外</span></div>` +
+      `<div class="lg"><a data-act="unshelf" title="左のライブラリと名前の絞り込みを外して、すべての点を濃くする（ライブラリの「すべてのクリップ」と同じ）">${icon('x')}絞り込みを外す</a></div>` : '');
 }
 $('mapLegend').addEventListener('click', (e) => { if (e.target.closest('[data-act=unshelf]')) clearShelf(); });
 // 点の選択を外す（Esc・× でも）
@@ -2817,7 +2963,7 @@ async function afterIndexChange() {
   closeOverlays();
   S.results = []; S.query = null; S.selResult = -1;
   S.chain = null; S.useChain = false; renderChain();
-  S.pins = []; S.pinsClip = null; S.base = null; S.origin = null; S.rh = { list: [], pos: -1 };
+  S.pins = []; S.pinsClip = null; S.base = null; S.origin = null; S.nav = { list: [], pos: -1 };
   clearViewport();
   Object.assign(SHELF, { kind: 'all', value: '' }); SCOPE.src = ''; $('filterText').value = '';
   Object.assign(MP, { data: null, pts: [], view: null, sel: new Set(), hover: -1, group: null, iso: null, outliers: null, axis: -1 });
@@ -2983,6 +3129,8 @@ $('btnPin').onclick = addPin;
 $('btnHelp').onclick = () => $('help').classList.remove('hidden');
 $('helpClose').onclick = () => $('help').classList.add('hidden');
 
+// マウスの戻る・進むのボタンでも操作の履歴を行き来する
+window.addEventListener('mouseup', (e) => { if (e.button === 3 || e.button === 4) { e.preventDefault(); navStep(e.button === 3 ? -1 : 1); } });
 window.addEventListener('keydown', (e) => {
   const tag = e.target.tagName;
   if (e.key === 'F1') { e.preventDefault(); $('help').classList.remove('hidden'); return; }
@@ -2995,6 +3143,9 @@ window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && S.drawMode) { setDrawMode(false); return; }
   }
   if (tag === 'INPUT' && e.target.type !== 'checkbox' && e.target.type !== 'radio' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+  // 操作の履歴: Alt+← 戻る・Alt+→ 進む・H 一覧
+  if (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) { e.preventDefault(); navStep(e.key === 'ArrowLeft' ? -1 : 1); return; }
+  if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'h') { showHistPanel(!HP.open); return; }
   // パネルの表示・隠す（[ 左 ・ ] 右 ・ L タイムライン ・ \ すべて。JIS の ¥ も）
   if (!e.ctrlKey && !e.metaKey && !e.altKey && ['[', ']', '\\', '¥', 'l', 'L'].includes(e.key)) {
     if (e.key === '[') setPanel('left', !LY.left.collapsed);
@@ -3012,6 +3163,7 @@ window.addEventListener('keydown', (e) => {
     else if (MP.open) showMap(false);
     else if (!$('review').classList.contains('hidden')) closeReview();
     else if (!$('skels').classList.contains('hidden')) showSkels(false);
+    else if (HP.open) showHistPanel(false);
     else if (!$('qdrawer').classList.contains('hidden')) setDrawer(false);
     else setRange(null);
     return;

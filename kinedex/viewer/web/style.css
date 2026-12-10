@@ -221,13 +221,6 @@ details summary svg.i { width: 14px; height: 14px; }
 .resulttools { align-items: flex-start; }
 .rowacts { display: inline-flex; gap: 2px; opacity: 0; transition: opacity .12s; }
 .results li:hover .rowacts, .tile:hover .rowacts { opacity: 1; }
-#searchBox { margin-top: 10px; }
-#searchBox summary { cursor: pointer; display: flex; align-items: center; gap: 6px; color: var(--text-muted); font-size: 12px; }
-.searches li { display: flex; align-items: center; gap: 4px; padding: 3px 6px; border-radius: 6px; cursor: pointer; font-size: 12px; }
-.searches li:hover { background: var(--hover); }
-.searches li .icon-btn { opacity: 0; }
-.searches li:hover .icon-btn { opacity: 1; }
-.searches li.sep { height: 1px; padding: 0; margin: 4px 0; background: var(--border); cursor: default; }
 .tilegrid { position: absolute; inset: 0; z-index: 3; overflow-y: auto; background: var(--bg); padding: 10px;
   display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); grid-auto-rows: min-content; gap: 8px; }
 .tile { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; cursor: pointer; transition: border-color .12s; }
@@ -421,7 +414,7 @@ body.dollview #tlMini { visibility: hidden; }
 [data-fold].folded > .card-head { margin-bottom: 0; }
 body.dollview .tl-controls > :not(.spacer) { visibility: hidden; }   /* 人形の編集中は再生の操作を使わない */
 
-/* 左の棚 */
+/* 左のライブラリ */
 .shelves { flex: 1; min-height: 0; overflow-y: auto; padding: 0 6px 8px; }
 .shelf-grp { margin-top: 8px; }
 .shelf-grp > .card-head { margin: 0 2px 2px; font-size: 11px; color: var(--text-faint); }
@@ -444,7 +437,6 @@ body.dollview .tl-controls > :not(.spacer) { visibility: hidden; }   /* 人形�
 .shelf-list .btype.humanlike { background: linear-gradient(90deg, var(--body-human) 50%, var(--body-semi) 50%); }
 .shelf-list li.empty { cursor: default; color: var(--text-faint); font-size: 11px; }
 .shelf-list li.empty:hover { background: none; }
-#searchBox .searches li { font-size: 12px; }
 .results .sub .chip { margin-left: -2px; }
 
 /* 検索バー（中央の上）: 何を基準に探すか・起点・条件の要約 */
@@ -490,6 +482,30 @@ body.dollview .tl-controls > :not(.spacer) { visibility: hidden; }   /* 人形�
 .rhead .r3 { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 5px; }
 .rhead .stale { display: flex; align-items: center; gap: 6px; margin-top: 6px; padding: 4px 8px; border-radius: 6px; background: color-mix(in srgb, var(--warn) 14%, transparent); color: var(--warn); font-size: 11px; }
 .rhead .stale .btn { height: 22px; padding: 0 8px; font-size: 11px; margin-left: auto; }
+.rhead.slim { padding: 3px 8px; }
+.rhead .hist .icon-btn.on { color: var(--accent); }
+.qc { color: var(--q); }
+/* 履歴の一覧（操作の履歴・保存した検索・検索の履歴） */
+.hist-panel { background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius); padding: 6px 6px 8px; margin-bottom: 8px; font-size: 12px; max-height: 55vh; overflow-y: auto; }
+.hist-panel .hp-head { display: flex; align-items: center; gap: 6px; padding: 0 4px 4px; }
+.hist-panel .hp-sec { color: var(--text-muted); font-size: 11px; padding: 6px 4px 2px; }
+.hp-list { list-style: none; margin: 0; padding: 0; }
+.hp-list li { display: flex; align-items: flex-start; gap: 6px; padding: 4px 6px; border-radius: 6px; cursor: pointer; }
+.hp-list li:hover { background: var(--hover); }
+.hp-list li.cur { background: color-mix(in srgb, var(--accent) 16%, transparent); cursor: default; }
+.hp-list li.muted { cursor: default; }
+.hp-list li.more { color: var(--text-muted); justify-content: center; }
+.hp-list li > svg.i { flex: none; width: 14px; height: 14px; margin-top: 1px; color: var(--text-muted); }
+.hp-list .body { flex: 1; min-width: 0; }
+.hp-list .l1 { display: flex; gap: 6px; align-items: baseline; min-width: 0; }
+.hp-list .l1 b { flex: none; font-weight: 600; }
+.hp-list .l1 .desc { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hp-list .l1 input { min-width: 0; }
+.hp-list .l2 { display: flex; align-items: center; gap: 4px; color: var(--r); font-size: 11px; margin-top: 1px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.hp-list .l2 svg.i { width: 10px; height: 10px; flex: none; }
+.hp-list .tm { flex: none; color: var(--text-muted); font-size: 10px; text-align: right; line-height: 1.3; font-variant-numeric: tabular-nums; }
+.hp-list .acts { display: flex; flex: none; opacity: 0; }
+.hp-list li:hover .acts { opacity: 1; }
 #chainBox { border: 1px dashed var(--border-strong); border-radius: var(--radius); padding: 4px 8px; margin-bottom: 8px; }
 /* タイルを左右のパネルの中に並べる（中央のビューポートは再生に使う） */
 .tilegrid.side { position: static; inset: auto; z-index: auto; background: none; padding: 0; overflow: visible; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 6px; }
