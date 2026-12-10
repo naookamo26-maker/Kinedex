@@ -652,6 +652,8 @@ class App(object):
             "effectors": [{"name": e, "side": body.side[e], "lower": bool(sub.meta["lower"][i]),
                            "joint": jidx[e]} for i, e in enumerate(body.effectors)],
             "hub": jidx[body.hub], "L": L, "leg_chain": float(sub.meta.get("leg_chain") or L), "unit_scale": sk.get("unit_scale"),
+            # 骨盤（脚の分かれる骨）と、骨盤から末端までの骨の道のり（×L）。違う骨格をつなぐときのブレンドに使う
+            "pelvis": jidx[ms.pelvis_bone(body, sub.meta["lower"])], "reach": [float(x) for x in (sub.meta.get("reach") or [])],
             "positions": _b64(P.reshape(T, -1)),
             "forward": _b64(fwd[:, [0, 2]]),
             "contacts": _b64(sub.contacts[:n], np.uint8),

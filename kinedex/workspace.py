@@ -121,7 +121,7 @@ class MultiIndex(ms.MotionIndex):
         if c is None:
             _, idx, n = self._where[name]
             src = idx.get(n)
-            c = ms.Clip(name, src.meta, src.F, src.detail, src.contacts, src.src_frames)
+            c = ms.Clip(name, src.meta, src.F, src.detail, src.contacts, src.src_frames, src.pelvis)
             self._cache[name] = c
         return c
 

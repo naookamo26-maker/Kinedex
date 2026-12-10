@@ -474,6 +474,78 @@ def edit_skeleton(sk, drop=(), add=None, in_place=False):
     return out
 
 
+def reshape_skeleton(sk, scale=None, lean=None, tail=None, prefix=""):
+    """同じ動きを、比率・姿勢・枝の違う骨格（準人型）に移す（テスト用）。骨の向きはそのままで長さを変える。
+    scale: {骨の名前の頭: 倍率}（親からその骨までの長さ。名前が複数の頭に当たれば最初のもの）。
+           根元の骨（Hips）を変えると、床からの高さと水平の移動を同じ倍率にする（脚と同じ倍率なら足が滑らない）。
+    lean: (骨, 角度) その骨から先を、腰の左右の軸のまわりに前へ傾ける。
+    tail: (親, 長さ, 垂れる角度) 親から後ろへ伸びる 4 本の骨の尾（左右に揺れる）。prefix: 骨の名前の頭に付ける"""
+    scale = scale or {}
+    names, par = sk["names"], sk["parent_of"]
+    P = sk["P"]
+    T = len(P)
+    ix = {n: i for i, n in enumerate(names)}
+    up = np.array([0.0, 1.0, 0.0])
+    lat = P[:, ix["LeftUpLeg"]] - P[:, ix["RightUpLeg"]]
+    lat[:, 1] = 0
+    lat /= np.linalg.norm(lat, axis=1, keepdims=True)
+    fwd = np.cross(lat, up)
+
+    def rot(axis, ang):
+        K = np.zeros((len(axis), 3, 3))
+        x, y, z = axis[:, 0], axis[:, 1], axis[:, 2]
+        K[:, 0, 1], K[:, 0, 2], K[:, 1, 0], K[:, 1, 2], K[:, 2, 0], K[:, 2, 1] = -z, y, z, -x, -y, x
+        a = np.asarray(ang, dtype=float).reshape(-1, 1, 1)
+        return np.eye(3)[None] + np.sin(a) * K + (1 - np.cos(a)) * (K @ K)
+
+    under = set()
+    if lean:
+        for n in names:
+            q = n
+            while q is not None and q != lean[0]:
+                q = par[q]
+            if q is not None:
+                under.add(n)
+        R = rot(lat, np.full(T, np.radians(lean[1])))
+    new = {}
+
+    def visit(n):
+        if n in new:
+            return
+        p = par[n]
+        if p is None:
+            new[n] = P[:, ix[n]] * scale.get(n, 1.0)       # 根元の骨は、床からの高さと水平の移動を倍にする
+            return
+        visit(p)
+        v = P[:, ix[n]] - P[:, ix[p]]
+        f = next((x for k, x in scale.items() if n.startswith(k)), 1.0)
+        if n in under:
+            v = np.einsum("tij,tj->ti", R, v)
+        new[n] = new[p] + f * v
+    for n in names:
+        visit(n)
+    out_par = dict(par)
+    order = list(names)
+    if tail:
+        tp, length, droop = tail
+        d0 = -fwd * np.cos(np.radians(droop)) - up[None] * np.sin(np.radians(droop))
+        t = np.arange(T) / float(sk.get("fps", 30.0))
+        pos, prev = new[tp], tp
+        for k in range(4):
+            phi = np.radians(12.0) * np.sin(2 * np.pi * t + 0.6 * k) * (k + 1) / 4.0
+            pos = pos + np.einsum("tij,tj->ti", rot(np.tile(up, (T, 1)), phi), d0) * length / 4.0
+            n = "Tail%d" % (k + 1)
+            new[n] = pos.copy()
+            out_par[n] = prev
+            prev = n
+            order.append(n)
+    ren = lambda n: None if n is None else prefix + n
+    out = dict(sk)
+    out.update(names=[ren(n) for n in order], parent_of={ren(n): ren(out_par[n]) for n in order},
+               P=np.stack([new[n] for n in order], axis=1))
+    return out
+
+
 def bird_motion(kind, dur=3.0, fps=30.0, freq=3.0):
     """鳥（翼2本・頭・尾・たたんだ脚2本）。kind: fly（左右そろって羽ばたく）/ glide（翼を広げたまま）"""
     T = int(dur * fps) + 1

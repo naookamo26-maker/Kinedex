@@ -6,8 +6,11 @@ transition.py ― アニメーションの接続候補の検索（A のある点
 短い時間の動き（速さ・移動の加速）も比べる。つなぐ元の点はクリップの末尾（既定）か途中の任意のフレーム、
 入り口は候補の冒頭（既定）か候補の途中のどこでもよい（一番つながる点を探す）。
 
-  姿勢 : 末端ごとの位置（体の向きが基準。脚の先の中心からの位置）。末端は役割（脚・上の末端 × 左・右・中央）で
-         対応を取るので、末端の数・背骨や首の骨の数が違う骨格どうしでも比べられる（「同じ系統」の骨格）
+  姿勢 : 末端ごとの位置（体の向きが基準）。末端は役割（脚・上の末端 × 左・右・中央）で対応を取るので、
+         末端の数・背骨や首の骨の数が違う骨格どうしでも比べられる（「同じ系統」の骨格）。
+         同じ骨格どうしは、脚の先の中心からの位置を脚の長さでそろえて比べる。違う骨格どうしは、腕・脚・胴の長さと
+         姿勢の癖によらない形で比べる: 末端ごとに「骨盤からの位置 ÷ 骨盤からその末端までの骨の道のり」＋
+         「脚の先の中心から骨盤 ÷ 脚の長さ」から、その骨格の平均の姿勢（インデックスの全クリップ）を引く
   速さ : 末端ごとの速さ（向きつき。つなぐ点の前／後 VELOCITY_WINDOW 秒の傾き）
   移動 : ハブの前・横・上の速さと旋回の速さと、前への加速（向き・位置の違いは見ない）
   接地 : 脚ごとの接地（移動の速さと接地は、つなぐ点の 1 フレームで比べる）
@@ -15,6 +18,7 @@ transition.py ― アニメーションの接続候補の検索（A のある点
   うち姿勢・手足の速さ・接地の次元）で比べる。
 
 接続コスト = 重み × 各項目の距離 の合計。小さいほどつながりやすい。確率ではなく、候補の順位を決めるための値。
+末端の役割で比べた候補を先に並べ、骨格をまたぐ特徴で比べた候補は後に並べる（コストの物差しが違うため）。
 順位は「補正なし」の相性で決める。ブレンドとルートの位置合わせはビューアのプレビューだけで行う。
 
 端の止まった余白（キーが同じ値のまま続くフレーム）は読み飛ばし、動きの最後（最初）を端とみなす。
@@ -49,6 +53,8 @@ LOOP_WINDOW = 0.33          # loop_check: つなぎ目のそばとして見る�
 LOOP_FLOOR = 0.05           # loop_check: そばの加速度に足す値（POSE_SCALE 単位/フレーム²。止まって終わるクリップ用）
 LOOP_STILL = 1e-3           # loop_check: 1 フレームの動きがどこでもこれ（POSE_SCALE 単位）未満なら、全く動かない
 LOOP_MIN_FRAMES = 6
+POSE_NORM = 1.0             # 比率によらない姿勢に掛ける値（docs/motion_search.md の検証で決めた）
+HABIT_PRIOR = 300           # 骨格の姿勢の癖: これだけのフレーム数ぶん、全骨格の平均に寄せる
 DEFAULT_WEIGHTS = {"pose": 1.0, "velocity": 0.5, "root": 0.5, "contact": 0.25}   # docs/motion_search.md の検証で決めた
 
 
@@ -160,24 +166,39 @@ class ClipStates(object):
         self.a, self.b = trim_frozen(clip)
         self.src_frames = clip.src_frames
         self.signature = (clip.signature, clip.meta.get("hub"))
+        self.rig = clip.signature
         E = len(clip.meta.get("sides") or [])
         self.slots = slots(clip.meta, clip.detail)
         lower = np.array([s[0] == "lower" for s in self.slots], dtype=bool)
         self.lower = lower
         D = clip.detail.astype(float).reshape(self.T, E, 3) if E else np.zeros((self.T, 0, 3))
-        # 脚の先の中心からの位置にする（ハブの骨が骨格で違っても、同じ物差しになる。地面の高さの見積もりにもよらない）
-        if lower.any():
-            D = D - D[:, lower].mean(axis=1)[:, None]
-            # 大きさは脚の長さでそろえる（体格 L はハブの骨で変わるため）
-            lc = float(clip.meta.get("leg_chain") or 0.0)
-            L = float(clip.meta.get("L") or 0.0)
-            if lc > 0 and L > 0:
-                D = D * (L / lc)
+        reach = np.asarray(clip.meta.get("reach") or [], dtype=float)
+        pel = getattr(clip, "pelvis", None)
+        self.normalized = (pel is not None and len(pel) == self.T and len(reach) == E and E > 0
+                           and bool(np.all(reach > 1e-6)) and bool(lower.any()))
         Wv = max(2, int(round(vel_window * fps)) + 1)
         Wr = max(3, int(round(window * fps)) + 1)
+        lc = float(clip.meta.get("leg_chain") or 0.0)
+        L = float(clip.meta.get("L") or 0.0)
+        leg = lc / L if lc > 0 and L > 0 else 1.0
+        if self.normalized:
+            # 違う骨格どうしで比べる形（腕・脚・胴の長さが違っても、同じ動きなら同じ値になる）:
+            #   末端ごとに「骨盤からの位置 ÷ 骨盤からその末端までの骨の道のり」＋「脚の先の中心から骨盤 ÷ 脚の長さ」
+            # 骨格ごとの姿勢の癖（前かがみなど）は finish() で引く
+            pv = np.asarray(pel, dtype=float)[:, None]
+            Dn = ((D - pv) / reach[None, :, None] + (pv - D[:, lower].mean(axis=1)[:, None]) / leg) * POSE_NORM
+            self.N = Dn.astype(np.float32)
+            self.Pn = (Dn / POSE_SCALE).astype(np.float32)
+            self.Voutn = (_rate(Dn, Wv, fps, True) / VEL_SCALE).astype(np.float32)
+            self.Vinn = (_rate(Dn, Wv, fps, False) / VEL_SCALE).astype(np.float32)
+        # 同じ骨格どうしで比べる形: 脚の先の中心からの位置を、脚の長さでそろえる
+        if lower.any():
+            D = (D - D[:, lower].mean(axis=1)[:, None]) / leg
         self.P = (D / POSE_SCALE).astype(np.float32)
         self.Vout = (_rate(D, Wv, fps, True) / VEL_SCALE).astype(np.float32)      # 出口での速さ
         self.Vin = (_rate(D, Wv, fps, False) / VEL_SCALE).astype(np.float32)      # 入り口での速さ
+        if not self.normalized:
+            self.Pn, self.Voutn, self.Vinn = self.P, self.Vout, self.Vin
         # 移動の速さと接地は、つなぐ点の 1 フレームで比べる（前後の数フレームの平均にすると、本来の続きでも
         # 加速・踏み切りの途中では出口と入り口の値がずれ、途中に入る検索で本来の続きが上に来にくい）
         self.C = (clip.contacts.astype(float) if clip.contacts.size else np.zeros((self.T, E))).astype(np.float32)
@@ -195,6 +216,14 @@ class ClipStates(object):
         self.root_out = np.concatenate([_half(Z[:, ROOT_DIMS], True), acc_out], axis=1).astype(np.float32)
         self.root_in = np.concatenate([_half(Z[:, ROOT_DIMS], False), acc_in], axis=1).astype(np.float32)
 
+    def finish(self, habits):
+        """骨格の姿勢の癖（habits の、この骨格・末端の役割の平均の姿勢）を引いた姿勢にする"""
+        if not self.normalized:
+            return self
+        h = np.stack([habit_of(habits, self.rig, s) for s in self.slots]) if self.slots else np.zeros((0, 3))
+        self.Pn = ((self.N - h[None]) / POSE_SCALE).astype(np.float32)
+        return self
+
     def end(self):
         """末尾（止まった余白を除く）のサンプル番号"""
         return self.b - 1
@@ -208,19 +237,56 @@ class ClipStates(object):
         return np.arange(self.a, self.b)
 
 
+def make_habits(cstates):
+    """骨格（と末端の役割）ごとの平均の姿勢の和と数: {"rig": {(骨格, 役割): (和, 数)}, "all": {役割: (和, 数)}}"""
+    rig, allr = {}, {}
+    for c in cstates:
+        if not c.normalized:
+            continue
+        for e, s in enumerate(c.slots):
+            x = c.N[c.a:c.b, e].astype(float)
+            for d, k in ((rig, (c.rig, s)), (allr, s)):
+                sm, n = d.get(k, (np.zeros(3), 0))
+                d[k] = (sm + x.sum(axis=0), n + len(x))
+    return {"rig": rig, "all": allr}
+
+
+def habit_of(habits, signature, slot):
+    """骨格の姿勢の癖（その骨格・役割の平均の姿勢）。フレームが少ない骨格は、全骨格の平均に寄せる
+    （1〜2 本のクリップの平均は、その動きの姿勢そのものになってしまうため）"""
+    sg, ng = habits["all"].get(slot, (np.zeros(3), 0))
+    g = sg / ng if ng else np.zeros(3)
+    sr, nr = habits["rig"].get((signature, slot), (np.zeros(3), 0))
+    return (sr + HABIT_PRIOR * g) / (nr + HABIT_PRIOR)
+
+
 def states(index, window=TRANSITION_WINDOW):
     """インデックスの全クリップの状態（名前 → ClipStates）。インデックスが変わるまで使い回す。"""
     stats = index.stats()
     cache = getattr(index, "_transition_states", None)
     pk = index.packed()                      # packed() はインデックスが変わると作り直される
     if cache is None or cache[0] is not pk or cache[1] != window:
-        cache = (pk, window, {})
+        cache = (pk, window, {}, None)
         index._transition_states = cache
     out = cache[2]
+    added = False
     for c in index.all():
         if c.name not in out and len(c) >= 3:
             out[c.name] = ClipStates(c, stats, window)
+            added = True
+    if added or cache[3] is None:
+        habits = make_habits(out.values())
+        for c in out.values():
+            c.finish(habits)
+        cache = (cache[0], cache[1], out, habits)
+        index._transition_states = cache
     return out
+
+
+def habits_of(index, window=TRANSITION_WINDOW):
+    """states() と同じときに作った、骨格ごとの姿勢の癖"""
+    states(index, window)
+    return index._transition_states[3]
 
 
 def _rms(X):
@@ -242,10 +308,12 @@ def pair_costs(sa, ta, sb, tb, pairs="auto"):
     out = {}
     if pairs is not None:
         ia, ib = pairs
-        PA = sa.P[ta][:, ia].reshape(len(ta), -1).astype(float)
-        VA = sa.Vout[ta][:, ia].reshape(len(ta), -1).astype(float)
-        PB = sb.P[tb][:, ib].reshape(len(tb), -1).astype(float)
-        VB = sb.Vin[tb][:, ib].reshape(len(tb), -1).astype(float)
+        # 違う骨格どうしは、比率と姿勢の癖によらない形で比べる（同じ骨格どうしは、脚の長さでそろえた位置）
+        nz = sa.rig != sb.rig and sa.normalized and sb.normalized
+        PA = (sa.Pn if nz else sa.P)[ta][:, ia].reshape(len(ta), -1).astype(float)
+        VA = (sa.Voutn if nz else sa.Vout)[ta][:, ia].reshape(len(ta), -1).astype(float)
+        PB = (sb.Pn if nz else sb.P)[tb][:, ib].reshape(len(tb), -1).astype(float)
+        VB = (sb.Vinn if nz else sb.Vin)[tb][:, ib].reshape(len(tb), -1).astype(float)
         # 次のフレームの位置を、元の速さで先へ、先の速さで手前へ延ばして比べる（動きの向きが逆なら離れる）
         step = sa.dt * VEL_SCALE / POSE_SCALE
         out["pose"] = 0.5 * (_rms(PA + VA * step - PB) + _rms(PA - (PB - VB * step)))
@@ -332,7 +400,7 @@ def search_transitions(index, clip, direction="next", top=20, weights=None, same
     frame   : つなぐ点（clip のサンプル番号）。None なら末尾（next）／冒頭（prev）
     anywhere: True なら候補の途中のサンプルも入り口（出口）にする（クリップごとに一番つながる点。per_clip 個まで）
     same_skeleton: None=すべて / True=同じ骨格だけ / False=違う骨格だけ。names: 候補をこの名前に絞る。
-    戻り値: cost の小さい順。parts は項目ごとの距離（重みを掛ける前）、weighted は重みを掛けたもの。
+    戻り値: 末端の役割で比べた候補（matched）を先に、それぞれ cost の小さい順。parts は項目ごとの距離（重みを掛ける前）、weighted は重みを掛けたもの。
     matched: 末端の役割で比べたか（False なら骨格をまたぐ特徴で比べた）。
     spans   : {クリップ名: [(最初, 最後), ...]}（元ファイルのフレーム）。あれば、そのクリップの入り口（出口）をこの区間に
               限る（タグの区間など）。anywhere なら区間の中のどこか、でなければ区間の頭（prev なら区間の終わり）。
@@ -350,6 +418,11 @@ def search_transitions(index, clip, direction="next", top=20, weights=None, same
         q = allx[clip]
     else:
         q = ClipStates(clip, index.stats(), window)
+        hb = habits_of(index, window)
+        if q.normalized and not any(k[0] == q.rig for k in hb["rig"]):
+            # インデックスに無い骨格（ドロップした FBX など）は、このクリップ自身を足した癖を使う
+            hb = make_habits(list(allx.values()) + [q])
+        q.finish(hb)
     qname = q.name
     if frame is None:
         qt = q.end() if nxt else q.start()
@@ -398,5 +471,6 @@ def search_transitions(index, clip, direction="next", top=20, weights=None, same
                         "pairs": [[int(a), int(b)] for a, b in zip(*pairs)] if pairs is not None else [],
                         "frame": t, "src_frame": float(c.src_frames[t]), "sec": t / c.fps,
                         "query_frame": int(qt), "query_src_frame": float(q.src_frames[qt]), "query_sec": qt / q.fps})
-    out.sort(key=lambda r: r["cost"])
+    # 末端の役割で比べた候補を先に並べる（骨格をまたぐ特徴で比べたコストは物差しが違い、低く出やすいので混ぜない）
+    out.sort(key=lambda r: (not r["matched"], r["cost"]))
     return out[:top] if top else out

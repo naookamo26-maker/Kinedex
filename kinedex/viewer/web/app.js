@@ -818,15 +818,27 @@ for (const id of ['transAnchor', 'transBlend', 'transAlign']) $(id).addEventList
   if (!S.joined) return;
   guard(() => (S.cur.chainView ? openChain() : S.query?.mode === 'transition' && S.selResult >= 0 ? openTransition(S.selResult) : null));
 });
+// 同じ骨格: 骨の木が同じで、骨の長さの割合（最初のフレーム）もそろっている（同じ骨の木で比率の違うキャラは別にする）
 function sameRig(A, B) {
-  return A.J === B.J && A.parents.every((p, j) => p === B.parents[j]) && A.hub === B.hub;
+  if (!(A.J === B.J && A.parents.every((p, j) => p === B.parents[j]))) return false;
+  const la = boneLens(A), lb = boneLens(B);
+  return la.every((x, j) => Math.abs(x - lb[j]) <= 0.05 * Math.max(x, lb[j]) + 0.002);
+}
+function boneLens(m) {
+  if (m._bones) return m._bones;
+  const P = m.pos, k = (j) => j * 3;
+  // 根元の骨の直下（地面を動く root → 腰など、長さが動きで変わる骨）は数えない
+  const b = m.parents.map((p, j) => (p < 0 || m.parents[p] < 0 ? 0 : Math.hypot(P[k(j)] - P[k(p)], P[k(j) + 1] - P[k(p) + 1], P[k(j) + 2] - P[k(p) + 2])));
+  const sum = b.reduce((x, y) => x + y, 0) || 1;
+  m._bones = b.map((x) => x / sum);          // 骨の長さの割合（体格 L の取り方によらない）
+  return m._bones;
 }
 // 区間 segs = [{m, from, to, pairs}] を順につなぐ（区間 k の from は区間 k-1 の to の次のフレームとして続く）。
 // 戻り値の layers は区間ごとの動き（どれも同じ長さ T）で、区間 k は [start, end] のあいだだけ見せる（前は最初の姿勢、
 // 後は最後の姿勢のまま）。pairs: 前の区間と対応する末端 [前の番号, この区間の番号]。
 // 骨格が違うときは、大きさを脚の長さで前の区間にそろえる。align: 位置と向きを、前の区間の端から 1 フレーム進んだところに
 // そろえる。blend: つなぎ目の段差（脚の先の中心に対する位置の差）を、つないだ後の blend 秒で少しずつ消す。
-// 同じ骨格ならすべての骨、違う骨格なら対応した末端とその枝（体の中心の骨から末端まで、遠いほど大きく）を動かす。
+// 同じ骨格ならすべての骨を動かし、違う骨格なら対応した末端の枝（体の中心と分かれる骨から末端まで）を枝の根元のまわりに回す（骨の長さは変えない）。
 // anchor: 位置を合わせる基準（planted = A のつなぎ目で接地している足、feet = 両足の中心、hub = 腰）。
 // 元のクリップは変えない（プレビューだけ）
 function buildChain(segs, { blend = 0.2, align = true, anchor = 'planted' } = {}) {
@@ -872,7 +884,7 @@ function buildChain(segs, { blend = 0.2, align = true, anchor = 'planted' } = {}
     if (prev) {
       const nbl = Math.min(s.n, Math.round(blend * fps));
       bands.push([s.start - 1, s.start - 1 + Math.max(1, nbl)]);
-      if (nbl > 0) blendSeam(prev.M, prev.pos, M, pos, s.start, nbl, same, s.pairs || [], effs);
+      if (nbl > 0) blendSeam(prev.M, prev.pos, M, pos, s.start, nbl, same, s.pairs || [], effs, prev.scale, scale);
     }
     const cur = { M, pos, fwd, con, scale };
     layers.push({ ...s, same, motion: cur });
@@ -907,48 +919,64 @@ function anchorAt(m, P, t, effs) {
 }
 // つなぎ目の段差を消す: 前の区間（posA、つなぎ目は ta = na - 1）を 1 フレーム先へ延ばした姿勢と、この区間の最初の姿勢
 // （posB のフレーム na）の、基準 effs からの位置の差を、na から nbl フレームで 1 → 0 に減らしながら posB に足す
-function blendSeam(A, posA, B, posB, na, nbl, same, pairs, effs) {
+// sa・sb: A・B の位置に掛けた大きさ（骨盤から末端までの道のりを、表示の単位に直すため）
+function blendSeam(A, posA, B, posB, na, nbl, same, pairs, effs, sa = 1, sb = 1) {
   const JA = A.J, JB = B.J;
   // 基準（接地している足・両足の中心・腰）に対する位置で比べる
   const ta = na - 1, tp = Math.max(0, na - 2);
   const fa = anchorAt(A, posA, ta, effs[0]), fp = anchorAt(A, posA, tp, effs[0]), fb = anchorAt(B, posB, na, effs[1]);
   const predA = (j, a) => 2 * (posA[(ta * JA + j) * 3 + a] - fa[a]) - (posA[(tp * JA + j) * 3 + a] - fp[a]);
-  const d = new Float32Array(JB * 3), wt = new Float32Array(JB);
+  const d = new Float32Array(JB * 3), wt = new Float32Array(JB), rots = [];
   if (same) {
     for (let j = 0; j < JB; j++) { wt[j] = 1; for (let a = 0; a < 3; a++) d[j * 3 + a] = predA(j, a) - (posB[(na * JB + j) * 3 + a] - fb[a]); }
   } else {
-    // 骨ごとに、どの末端の枝か（末端のまとまりの骨は 1、枝の途中は体の中心からの道のりの割合、体の中心の骨は 0）
-    const P0 = (j) => [0, 1, 2].map((a) => posB[(na * JB + j) * 3 + a]);
-    const len = (x, y) => Math.hypot(x[0] - y[0], x[1] - y[1], x[2] - y[2]);
-    const effOf = new Map(B.effectors.map((e, k) => [e.joint, k]));
+    // 違う骨格: 対応した末端ごとに、その枝（体の中心と分かれる骨から末端まで）を枝の根元のまわりに回して、末端を A の
+    // 末端の向きへ寄せる。骨の長さは変えない（位置をずらして寄せると、腕・脚の長さが違うとき骨が伸び縮みする）。
+    // 寄せる先は、骨盤から A の末端への向きを、骨盤から末端までの骨の道のりの比で B の長さに直した位置
+    // （骨盤・道のりが無い古いデータは、A の末端の位置そのもの）
+    const pa = A.pelvis ?? -1, pb = B.pelvis ?? -1;
+    const at = (j, a) => posB[(na * JB + j) * 3 + a];
     for (const [ea, eb] of pairs) {
       const ja = A.effectors[ea].joint, jb = B.effectors[eb].joint;
-      const dv = [0, 1, 2].map((a) => predA(ja, a) - (posB[(na * JB + jb) * 3 + a] - fb[a]));
-      for (let j = 0; j < JB; j++) if (B.effector_of[j] === eb) { wt[j] = 1; d.set(dv, j * 3); }
+      const ra = A.reach?.[ea], rb = B.reach?.[eb];
+      const prop = pa >= 0 && pb >= 0 && ra > 0 && rb > 0;
+      const k = prop ? (rb * sb) / (ra * sa) : 1;
+      const target = [0, 1, 2].map((a) => (prop ? at(pb, a) - fb[a] + k * (predA(ja, a) - predA(pa, a)) : predA(ja, a)) + fb[a]);
       // 末端から親へたどり、ほかの末端の枝と合わさる骨（体の中心）の手前までを枝とする
       const chain = [];
       for (let p = B.parents[jb]; p >= 0 && p !== B.hub; p = B.parents[p]) {
-        const others = B.effectors.some((e, k) => k !== eb && isAncestorIn(B.parents, p, e.joint));
-        if (others) break;
+        if (B.effectors.some((e, i) => i !== eb && isAncestorIn(B.parents, p, e.joint))) break;
         chain.push(p);
       }
-      if (!chain.length) continue;
-      // 枝の根元からの道のりの割合（根元 0 → 末端 1）
-      const path = [jb, ...chain], top = B.parents[chain[chain.length - 1]];
-      const seg = path.map((j, k) => (k + 1 < path.length ? len(P0(j), P0(path[k + 1])) : top >= 0 ? len(P0(j), P0(top)) : 0));
-      const total = Math.max(1e-6, seg.reduce((x, y) => x + y, 0));
-      let fromTop = total;
-      for (let k = 0; k < path.length; k++) {
-        const j = path[k];
-        if (k > 0 && !effOf.has(j)) { wt[j] = fromTop / total; d.set(dv, j * 3); }
-        fromTop -= seg[k];
-      }
+      const root = chain.length ? B.parents[chain[chain.length - 1]] : B.parents[jb];
+      if (root < 0) continue;
+      const v = [0, 1, 2].map((a) => at(jb, a) - at(root, a)), t = [0, 1, 2].map((a) => target[a] - at(root, a));
+      const ax = [v[1] * t[2] - v[2] * t[1], v[2] * t[0] - v[0] * t[2], v[0] * t[1] - v[1] * t[0]];
+      const sn = Math.hypot(...ax);
+      if (sn < 1e-9) continue;
+      const joints = [...chain];
+      for (let j = 0; j < JB; j++) if (B.effector_of[j] === eb) joints.push(j);
+      rots.push({ ax: ax.map((x) => x / sn), ang: Math.atan2(sn, v[0] * t[0] + v[1] * t[1] + v[2] * t[2]), root, joints });
     }
   }
   for (let k = 0; k < nbl; k++) {
     const u = (k + 1) / (nbl + 1), w = 1 - u * u * (3 - 2 * u);     // なめらかに 1 → 0
     const dst = (na + k) * JB * 3;
     for (let j = 0; j < JB; j++) if (wt[j]) for (let a = 0; a < 3; a++) posB[dst + j * 3 + a] += d[j * 3 + a] * w * wt[j];
+    for (const r of rots) rotateJoints(posB, dst, r.root, r.joints, r.ax, r.ang * w);
+  }
+}
+// 骨 joints を、骨 root の位置を中心に軸 ax（単位ベクトル）のまわりに ang 回す（dst はそのフレームの先頭）
+function rotateJoints(P, dst, root, joints, ax, ang) {
+  const c = Math.cos(ang), s = Math.sin(ang), [x, y, z] = ax;
+  const o = [P[dst + root * 3], P[dst + root * 3 + 1], P[dst + root * 3 + 2]];
+  for (const j of joints) {
+    const i = dst + j * 3, px = P[i] - o[0], py = P[i + 1] - o[1], pz = P[i + 2] - o[2];
+    const dot = x * px + y * py + z * pz;
+    const cx = y * pz - z * py, cy = z * px - x * pz, cz = x * py - y * px;      // ax × p
+    P[i] = o[0] + px * c + cx * s + x * dot * (1 - c);
+    P[i + 1] = o[1] + py * c + cy * s + y * dot * (1 - c);
+    P[i + 2] = o[2] + pz * c + cz * s + z * dot * (1 - c);
   }
 }
 function isAncestorIn(parents, a, b) { for (let p = b; p >= 0; p = parents[p]) if (p === a) return true; return false; }

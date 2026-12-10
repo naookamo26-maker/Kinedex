@@ -94,7 +94,8 @@ except ImportError:
         import fbx_reader
 
 INDEX_VERSION = 2          # 2: 特徴量を features.npz の 1 ファイルにまとめる（1: clips/*.npz も読める）
-FEATURE_VERSION = 4          # 4: ハブの選び方（道のりの合計が同じ骨は根元に近いほう）、脚の長さ（leg_chain）、名前の左右
+FEATURE_VERSION = 5          # 5: 腕の左右（左右で違う骨が末端になるとき）、地面に垂れる尾を脚にしない、末端までの道のり（reach）
+                             # 4: ハブの選び方（道のりの合計が同じ骨は根元に近いほう）、脚の長さ（leg_chain）、名前の左右
 SAMPLE_FPS = 30.0
 PREVIEW_TOL = 0.02         # プレビューの骨の位置を間引くときの許す誤差（×L）。速い動きほどキーが多く残る
 BUILD_SAVE_SEC = 30.0
@@ -191,6 +192,15 @@ def _swap_name(name):
     if re.search(r"[a-z]L$", name):
         return name[:-1] + "R"
     return None
+
+
+def _drop_center_legs(legs, side):
+    """左右の組になった脚が 2 本以上あり、真ん中の末端が 1 本だけなら、それ（地面に垂れる尾など）は脚に数えない。
+    真ん中が 2 本以上なら、左右の組が見つからなかった脚かもしれないので残す"""
+    mid = [e for e in legs if side.get(e, "C") == "C"]
+    if len(mid) == 1 and len(legs) - 1 >= 2:
+        return [e for e in legs if e not in mid]
+    return legs
 
 
 # =============================================================================
@@ -307,7 +317,8 @@ class Body(object):
         span = h[self.hub] - h0
         if span < 0.3 * self.L_all:          # ハブが地面の近く（ヘビ・平たい体など）なら脚は無いとみなす
             return []
-        return [e for e in self.effectors if low[e] - h0 < 0.35 * span]
+        legs = [e for e in self.effectors if low[e] - h0 < 0.35 * span]
+        return _drop_center_legs(legs, self.side)
 
     @staticmethod
     def _depth(k, par):
@@ -362,6 +373,20 @@ class Body(object):
                     pairs.append((e, o))
                     used |= {e, o}
                     named = True
+        # 最初の姿勢で左右の腕の曲がり方が違うと、末端が「左は上腕・右は前腕」のように左右で違う骨になる。
+        # 名前を入れ替えた骨が、反対側の末端の祖先か子孫なら組にする
+        for e in effs:
+            if e in used or side_of_name(e) != "L":
+                continue
+            o = _swap_name(e)
+            if o is None or o not in self.idx:
+                continue
+            cand = [x for x in effs if x not in used and x != e and side_of_name(x) == "R"
+                    and (o in self.anc[x] or x in self.anc[o])]
+            if len(cand) == 1:
+                pairs.append((e, cand[0]))
+                used |= {e, cand[0]}
+                named = True
         # 骨の木の形: 共通の祖先から同じ数・同じ長さの骨でつながり、高さが近く、横に離れている組
         u = self.up
         topo = []
@@ -522,6 +547,8 @@ def compute_features(body, P, fps, ground="auto"):
     lower = near >= 0.2
     if not lower.any() and med_hub > 0.2 * L:
         lower = np.median(lh, axis=0) < 0.25 * med_hub
+    keep = set(_drop_center_legs([e for e, m in zip(body.effectors, lower) if m], body.side))
+    lower = np.array([e in keep for e in body.effectors], dtype=bool)
     # 足の骨の高さを引く（つま先の骨が無い骨格では、足首が地面から浮いたまま接地する）。
     # 動きから見積もるので、短すぎる区間（人形のポーズなど）では見積もらない。
     long_enough = T >= max(6, int(round(0.5 * fps)))
@@ -621,13 +648,15 @@ def mirror_detail(D, perm):
 class Clip(object):
     """1つのアニメーション（1ファイルの1テイク）の特徴量。"""
 
-    def __init__(self, name, meta, F, detail, contacts, src_frames):
+    def __init__(self, name, meta, F, detail, contacts, src_frames, pelvis=None):
         self.name = name
         self.meta = meta
         self.F = np.asarray(F, dtype=np.float32)
         self.detail = np.asarray(detail, dtype=np.float32)
         self.contacts = np.asarray(contacts, dtype=bool)
         self.src_frames = np.asarray(src_frames, dtype=float)
+        # 骨盤（脚の分かれる骨）の位置 (T, 3)。detail と同じ座標（ハブから、体の向きが基準、×L）。古いクリップは None
+        self.pelvis = None if pelvis is None else np.asarray(pelvis, dtype=np.float32)
 
     def __len__(self):
         return len(self.F)
@@ -650,7 +679,8 @@ class Clip(object):
             raise ValueError("範囲が短すぎます")
         meta = dict(self.meta)
         meta["slice"] = [a, b]
-        return Clip(self.name, meta, self.F[a:b], self.detail[a:b], self.contacts[a:b], self.src_frames[a:b])
+        return Clip(self.name, meta, self.F[a:b], self.detail[a:b], self.contacts[a:b], self.src_frames[a:b],
+                    None if self.pelvis is None else self.pelvis[a:b])
 
     def slice_frames(self, start=None, end=None):
         a = 0 if start is None else self.frame_to_index(start)
@@ -664,6 +694,20 @@ class Clip(object):
     def load(cls, name, meta, path):
         with np.load(path) as z:
             return cls(name, meta, z["F"], z["detail"], z["contacts"], z["src_frames"])
+
+
+def pelvis_bone(body, lower):
+    """骨盤 = 脚の分かれる骨。脚はそのクリップで地面に着く末端（lower）、2 本未満なら最初の姿勢で下にある末端。
+    それも 2 本未満ならハブ"""
+    legs = [e for e, m in zip(body.effectors, lower) if m]
+    if len(legs) < 2:
+        legs = list(getattr(body, "rest_legs", []))
+    if len(legs) < 2:
+        return body.hub
+    top = legs[0]
+    for e in legs[1:]:
+        top = body.lca(top, e) or top
+    return top
 
 
 def extract_clip(sk, name, ignore=DEFAULT_IGNORE, extra_meta=None):
@@ -684,6 +728,13 @@ def extract_clip(sk, name, ignore=DEFAULT_IGNORE, extra_meta=None):
         for e in legs[1:]:
             top = body.lca(top, e) or top
         leg_chain = float(np.median([body.pathdist(top, e) for e in legs]))
+    # 骨盤（脚の分かれる骨）の、ハブからの位置を detail と同じ座標で持つ
+    pel_top = pelvis_bone(body, fe["lower"])
+    u = body.up
+    fwd = body.forward_series(Pb)
+    left = np.cross(u, fwd)
+    pv_ = Pb[:, body.idx[pel_top]] - Pb[:, body.idx[body.hub]]
+    pelvis = np.stack([np.einsum("ti,ti->t", pv_, fwd), pv_ @ u, np.einsum("ti,ti->t", pv_, left)], axis=1) / body.L
     meta = {
         "take": sk.get("take"), "fps": sk["fps"], "src_fps": sk["src_fps"], "frames": int(len(P)),
         "start": float(sk["src_frames"][0]), "end": float(sk["src_frames"][-1]),
@@ -692,9 +743,11 @@ def extract_clip(sk, name, ignore=DEFAULT_IGNORE, extra_meta=None):
         "pairs": [list(p) for p in body.pairs], "mirror_perm": body.mirror_perm.tolist(),
         "lower": [bool(x) for x in fe["lower"]], "leg_len": fe["leg_len"], "ground": fe["ground"],
         "n_lower": int(np.sum(fe["lower"])), "leg_chain": leg_chain, "feature_version": FEATURE_VERSION,
+        # 骨盤から末端までの骨の道のり（×L）。接続候補で、腕・脚の長さの違う骨格の姿勢をそろえるのに使う（transition.py）
+        "reach": [round(float(body.pathdist(pel_top, e)) / body.L, 5) for e in body.effectors],
     }
     meta.update(extra_meta or {})
-    clip = Clip(name, meta, fe["F"], fe["detail"], fe["contacts"], sk["src_frames"])
+    clip = Clip(name, meta, fe["F"], fe["detail"], fe["contacts"], sk["src_frames"], pelvis)
     clip.body = body
     return clip
 
@@ -877,6 +930,9 @@ def _write_pack(path, clips):
         "detail": _small_float(cat([c.detail for c in clips], None, np.float32)),
         "contacts": cat([c.contacts for c in clips], None, bool),
         "src_frames": cat([c.src_frames for c in clips], None, np.float64),
+        # 骨盤の位置（無いクリップは 0 行）。古い版はこのキーを読まないので、形式の版は変えない
+        "pelvis_dims": np.array([0 if c.pelvis is None else 3 for c in clips], dtype=np.int64),
+        "pelvis": _small_float(cat([c.pelvis for c in clips if c.pelvis is not None], None, np.float32)),
     }
     tmp = path + ".tmp"
     with open(tmp, "wb") as f:
@@ -885,7 +941,7 @@ def _write_pack(path, clips):
 
 
 def _read_pack(path):
-    """_write_pack で書いたファイル → {名前: (F, detail, contacts, src_frames)}。配列は大きな配列の一部（ビュー）。"""
+    """_write_pack で書いたファイル → {名前: (F, detail, contacts, src_frames, pelvis or None)}。配列は大きな配列の一部（ビュー）。"""
     with np.load(path) as z:
         names = json.loads(z["names"].tobytes().decode("utf-8"))
         T, ED, EC = z["frames"], z["detail_dims"], z["contact_dims"]
@@ -893,12 +949,15 @@ def _read_pack(path):
         D = z["detail"].astype(np.float32)
         C = z["contacts"].astype(bool)
         S = z["src_frames"].astype(np.float64)
+        PD = z["pelvis_dims"] if "pelvis_dims" in z.files else np.zeros(len(names), dtype=np.int64)
+        PV = z["pelvis"].astype(np.float32) if "pelvis" in z.files else np.zeros(0, dtype=np.float32)
     out = {}
-    r = d = c = 0
+    r = d = c = p = 0
     for i, n in enumerate(names):
-        t, ed, ec = int(T[i]), int(ED[i]), int(EC[i])
-        out[n] = (F[r:r + t], D[d:d + t * ed].reshape(t, ed), C[c:c + t * ec].reshape(t, ec), S[r:r + t])
-        r, d, c = r + t, d + t * ed, c + t * ec
+        t, ed, ec, pd = int(T[i]), int(ED[i]), int(EC[i]), int(PD[i])
+        pel = PV[p:p + t * pd].reshape(t, pd) if pd else None
+        out[n] = (F[r:r + t], D[d:d + t * ed].reshape(t, ed), C[c:c + t * ec].reshape(t, ec), S[r:r + t], pel)
+        r, d, c, p = r + t, d + t * ed, c + t * ec, p + t * pd
     return out
 
 
@@ -1111,7 +1170,7 @@ def _read_file(path, rel, prefix, fps, ignore, all_takes, mtime, size):
         except Exception as e:  # 1テイクの失敗でファイル全体を止めない
             warns.append("テイク '%s' をスキップ (%s)" % (tname, e))
             continue
-        out.append((c.name, c.meta, c.F, c.detail, c.contacts, c.src_frames, pv))
+        out.append((c.name, c.meta, c.F, c.detail, c.contacts, c.src_frames, c.pelvis, pv))
     if not out:
         raise RuntimeError("読めるテイクがありません" + ("（%s）" % warns[-1] if warns else ""))
     return out, warns
@@ -1187,8 +1246,8 @@ def build_index(folder, index_dir, patterns=("*.fbx",), recursive=True, prefix=N
             for n in prev:
                 if n not in new_names:              # テイクが減った・名前が変わった
                     idx.remove(n)
-            for name, meta, F, D, C, S, pv in clips:
-                c = Clip(name, meta, F, D, C, S)
+            for name, meta, F, D, C, S, PL, pv in clips:
+                c = Clip(name, meta, F, D, C, S, PL)
                 c.preview = pv
                 idx.add(c)
                 seen.add(name)

@@ -192,6 +192,66 @@ def test_transition():
     check(rs[0]["frame"] == 25, "前につなぐなら、区間の終わりから出る")
 
 
+def _beast(sk, prefix="beast_", tail=True, lean=20.0):
+    """同じ動きの準人型（脚が 0.75 倍で腕が相対的に長い・前かがみ・地面に垂れる尾）"""
+    leg = {k: 0.75 for k in ("Hips", "LeftUpLeg", "RightUpLeg", "LeftLeg", "RightLeg", "LeftFoot", "RightFoot",
+                             "LeftToe", "RightToe")}
+    return synth.reshape_skeleton(sk, scale=leg, lean=("Spine", lean),
+                                  tail=("Hips", 0.8 * 90.0, 55.0) if tail else None, prefix=prefix)
+
+
+def test_semi_human():
+    print("[準人型と人型の接続]")
+    # 左右で違う骨が末端になる（左腕だけ肘を折りたたんだ最初の姿勢）: 名前から左右の組にする
+    sk = synth.biped_motion("idle", synth.BIPED_A)
+    P = sk["P"][0].copy()
+    ix = {k: i for i, k in enumerate(sk["names"])}
+    el, sh = P[ix["LeftForeArm"]], P[ix["LeftArm"]]
+    for k in ("LeftHand", "LeftHandIndex1", "LeftHandIndex2", "LeftHandThumb1"):
+        P[ix[k]] = el + (sh - el) * 0.8 + (P[ix[k]] - P[ix["LeftHand"]]) * 0.2
+    b = ms.Body(sk["parent_of"], {k: P[i] for i, k in enumerate(sk["names"])})
+    arms = [e for e in b.effectors if "Arm" in e or "Hand" in e]
+    check(len(arms) == 2 and arms[0][:4] != arms[1][:4] and sorted(b.side[e] for e in arms) == ["L", "R"],
+          "左右で違う骨が末端でも、左右の組にする（%s）" % ", ".join("%s=%s" % (e, b.side[e]) for e in arms))
+    # 地面に垂れる尾は脚にしない
+    walk = synth.biped_motion("walk", synth.BIPED_A, dur=6.0)
+    bw = _clip(_beast(walk), "beast")
+    legs = [e for e, m in zip(bw.meta["effectors"], bw.meta["lower"]) if m]
+    check(sorted(legs) == ["beast_LeftFoot", "beast_RightFoot"], "地面に垂れる尾は脚に数えない（%s）" % legs)
+    check(len(bw.meta.get("reach") or []) == len(bw.meta["effectors"]) and bw.pelvis is not None
+          and bw.pelvis.shape == (len(bw), 3), "骨盤の位置と、骨盤から末端までの道のりを持つ")
+    # 比率・姿勢・尾の違う骨格へ移した本来の続きを見つける
+    idx = ms.MotionIndex(tempfile.mkdtemp(prefix="ms_semi_"), create=True)
+    cuts = [0, 50, 100, 181]
+    beast = _beast(walk)
+    for i in range(3):
+        idx.add(_clip(walk, "human_%d" % i, cuts[i], cuts[i + 1]))
+        idx.add(_clip(beast, "beast_%d" % i, cuts[i], cuts[i + 1]))
+    for k in ("idle", "run", "jump", "wave", "punch"):
+        idx.add(_clip(synth.biped_motion(k, synth.BIPED_A), k))
+        idx.add(_clip(_beast(synth.biped_motion(k, synth.BIPED_A)), "beast_" + k))
+    res = tr.search_transitions(idx, "human_0", top=0, exclude_self=True, same_skeleton=False)
+    names = [r["clip"] for r in res]
+    print("   人の歩きの後（違う骨格）: " + ", ".join("%s %.2f" % (r["clip"], r["cost"]) for r in res[:4]))
+    check(names[0] == "beast_1" and res[0]["matched"], "人 → 準人型: 本来の続きが 1 位（%s）" % names[0])
+    res = tr.search_transitions(idx, "beast_0", top=0, exclude_self=True, same_skeleton=False)
+    check(res[0]["clip"] == "human_1", "準人型 → 人: 本来の続きが 1 位（%s）" % res[0]["clip"])
+    # 同じ骨格どうしの比べ方は変わらない
+    same = tr.search_transitions(idx, "human_0", top=1, exclude_self=True, same_skeleton=True)
+    check(same[0]["clip"] == "human_1", "同じ骨格どうしも本来の続きが 1 位（%s）" % same[0]["clip"])
+    # 末端の役割で比べた候補を、骨格をまたぐ特徴で比べた候補より先に並べる
+    idx.add(_clip(synth.quad_motion("walk"), "quad_walk"))
+    allr = tr.search_transitions(idx, "human_0", top=0, exclude_self=True)
+    m = [r["matched"] for r in allr]
+    check(not m[-1] and m == sorted(m, reverse=True), "役割で比べた候補が先、骨格をまたぐ候補が後")
+    # 骨盤の位置はインデックスに保存して読み直せる
+    idx.save()
+    idx2 = ms.MotionIndex(idx.dir)
+    c2 = idx2.get("beast_1")
+    check(c2.pelvis is not None and np.allclose(c2.pelvis, idx.get("beast_1").pelvis, atol=2e-3),
+          "骨盤の位置を保存して読み直せる")
+
+
 def test_loop():
     print("[ループ・単発]")
     sk = synth.biped_motion("walk", synth.BIPED_A, dur=6.0)      # 合成の歩きは 63 フレームで 1 周（2 歩）
@@ -693,6 +753,7 @@ def main():
         test_body()
         test_hub_tie()
         test_transition()
+        test_semi_human()
         test_loop()
         test_real_world(root)
         test_flight()
