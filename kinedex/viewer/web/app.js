@@ -1510,11 +1510,12 @@ function renderResults() {
   if (q.mode === 'filter' || q.mode === 'collection' || q.mode === 'map') {
     const col = q.mode !== 'filter';
     $('resultHead').innerHTML = col ? `${icon(q.mode === 'map' ? 'scatter' : 'star')} ${esc(q.desc)} ・ ${S.results.length} 件` : `${icon('filter')} ${esc(q.desc)} ・ ${S.results.length} / ${q.total} 本`;
-    $('resultHead').title = q.group ? `特徴の要約（平面に落とす前）での、選んだクリップのうち近いほうの半分までの距離の平均。小さいほど近く、選んだ ${q.n} 本どうしの距離の平均は ${q.spread.toFixed(2)} です` : '';
-    const gtip = '選んだ群までの距離（小さいほど近い）。選んだクリップどうしの距離の平均と比べられます';
+    $('resultHead').title = q.outliers ? '近いクリップまでの距離が、全体の中央値の何倍かの大きい順です。離れていることは、珍しい動きのことも、読み込み・骨格の判定の失敗のこともあります。理由は、近いクリップと比べて特に違う特徴です' : q.group ? `特徴の要約（平面に落とす前）での、選んだクリップのうち近いほうの半分までの距離の平均。小さいほど近く、選んだ ${q.n} 本どうしの距離の平均は ${q.spread.toFixed(2)} です` : '';
+    const gtip = q.outliers ? '離れ具合（近いクリップまでの距離が、全体の中央値の何倍か）' : '選んだ群までの距離（小さいほど近い）。選んだクリップどうしの距離の平均と比べられます';
+    const why = (r) => (r.reasons ? `<div class="sub muted">${[...(r.hints || []).map((h) => `<span class="chip">${esc(h)}</span>`), `<span>${esc(r.reasons.map(traitText).join('・'))}</span>`].join('')}</div>` : '');
     $('resultList').innerHTML = S.results.map((r, i) => `<li data-i="${i}" class="${i === S.selResult ? 'sel' : ''}">
       <div class="top"><span class="rank">${i + 1}</span>${srcChip(r.source)}<span class="name" title="${esc(r.file || '')}">${esc(shortName(r))}</span><span class="rowacts">${resultActs()}</span></div>
-      <div class="sub ${col ? '' : 'stats'}">${col ? `<span>${fmtF(r.start)}–${fmtF(r.end)}</span><span>${(r.end_sec - r.start_sec).toFixed(2)}s</span>${r.score != null ? `<span title="${gtip}">${r.score.toFixed(2)}</span>` : ''}` : statSummary(r.stats)}</div></li>`).join('') || '<li class="muted">見つかりませんでした</li>';
+      <div class="sub ${col ? '' : 'stats'}">${col ? `<span>${fmtF(r.start)}–${fmtF(r.end)}</span><span>${(r.end_sec - r.start_sec).toFixed(2)}s</span>${r.score != null ? `<span title="${gtip}">${q.outliers ? '×' : ''}${r.score.toFixed(2)}</span>` : ''}` : statSummary(r.stats)}</div>${why(r)}</li>`).join('') || '<li class="muted">見つかりませんでした</li>';
     return;
   }
   if (q.mode === 'dupes') {
@@ -1760,7 +1761,7 @@ window.addEventListener('resize', () => tileState.list.forEach((tl) => tl && dra
 // ---------------------------------------------------------------------------
 //  分布マップ: すべてのクリップを動きの特徴（要約のベクトル）で平面に並べる。軸はサーバーが保存する
 // ---------------------------------------------------------------------------
-const MP = { open: false, data: null, pts: [], view: null, sel: new Set(), hover: -1, drag: null, tl: null, colors: null, group: null, groupSeq: 0 };
+const MP = { open: false, data: null, pts: [], view: null, sel: new Set(), hover: -1, drag: null, tl: null, colors: null, group: null, groupSeq: 0, iso: null, axis: -1 };
 const cssVar = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 function mapPalette() {
   return { cat: [1, 2, 3, 4, 5, 6, 7, 8].map((k) => cssVar(`--map-${k}`)), other: cssVar('--map-other'), dim: cssVar('--map-dim'),
@@ -1780,15 +1781,16 @@ async function showMap(on) {
 async function loadMap(refit = false) {
   $('mapInfo').textContent = refit ? '軸を作り直しています…' : '並べています…';
   const d = await api(refit ? 'map/refit' : 'map', refit ? {} : undefined);
-  MP.data = d; MP.hover = -1;
+  MP.data = d; MP.hover = -1; MP.iso = null; MP.group = null;
   MP.pts = d.names.map((n, i) => ({ i, name: n, x: d.x[i], y: d.y[i], c: S.clipsByName.get(n) }));
   const keep = new Set(d.names); MP.sel = new Set([...MP.sel].filter((n) => keep.has(n)));
   if (refit || !MP.view) fitMap();
   const ax = (k) => d.loadings[k].slice(0, 2).map((x) => x.name).join('・');
   $('mapAxisX').textContent = `→ 第 1 軸（${(d.explained[0] * 100).toFixed(0)}%）: ${ax(0)}`;
-  $('mapAxisX').title = '第 1 軸に強く効いている特徴: ' + d.loadings[0].map((x) => `${x.name} ${x.weight > 0 ? '+' : '−'}`).join('、');
+  $('mapAxisX').title = 'クリックで、この軸に効いている特徴を表示';
   $('mapAxisY').textContent = `↑ 第 2 軸（${(d.explained[1] * 100).toFixed(0)}%）: ${ax(1)}`;
-  $('mapAxisY').title = '第 2 軸に強く効いている特徴: ' + d.loadings[1].map((x) => `${x.name} ${x.weight > 0 ? '+' : '−'}`).join('、');
+  $('mapAxisY').title = 'クリックで、この軸に効いている特徴を表示';
+  if (MP.axis >= 0) showMapAxis(MP.axis);
   const added = d.clips - d.fit_clips;
   $('mapInfo').textContent = `${d.clips} 本` + (d.refit_reason === 'outdated' ? '・特徴の計算が変わったので軸を作り直しました' : added > 0 ? `・軸を作ったあとに ${added} 本増えています` : '');
   if (d.refit_reason === 'outdated') toast('特徴の計算が新しい版になったので、分布マップの軸を作り直しました。点の位置が前と変わっています', false, 6000);
@@ -1832,6 +1834,11 @@ function mapColoring(pal) {
     P.forEach((p, i) => { col[i] = isMulti() ? ck(p.c?.source) : pal.cat[0]; });
     if (isMulti()) ents.filter((e) => e.enabled).forEach((e) => legend.push({ color: ck(e.label), label: e.label, n: P.filter((p) => p.c?.source === e.label).length }));
     else legend.push({ color: pal.cat[0], label: 'インデックス 1 つ', n: P.length });
+  } else if (by === 'iso') {
+    if (!MP.iso) { loadIsolation().then(drawMap).catch((e) => toast(e.message, true)); P.forEach((p, i) => { col[i] = pal.dim; }); legend.push({ color: null, label: '離れ具合を計算しています…' }); return { col, legend }; }
+    P.forEach((p, i) => { col[i] = mixHex(pal.dim, pal.cat[7], Math.max(0, Math.min(1, ((MP.iso[i] ?? 1) - 1) / 2))); });
+    legend.push({ ramp: 'iso', label: 'ふつう（1 倍以下）〜 3 倍以上' });
+    legend.unshift({ color: null, label: `近い ${MP.isoK} 本までの距離（全体の中央値の何倍か）` });
   } else {
     const ds = P.map((p) => Math.log(Math.max(p.c?.duration || 0.1, 0.1)));
     const lo = Math.min(...ds), hi = Math.max(...ds);
@@ -1874,7 +1881,7 @@ function drawMap() {
     const b = MP.drag; ctx.strokeStyle = pal.accent; ctx.lineWidth = 1; ctx.setLineDash([4, 3]);
     ctx.strokeRect(Math.min(b.x0, b.x1), Math.min(b.y0, b.y1), Math.abs(b.x1 - b.x0), Math.abs(b.y1 - b.y0)); ctx.setLineDash([]);
   }
-  $('mapLegend').innerHTML = legend.map((l) => l.ramp ? `<div class="ramp"></div><div class="muted">${esc(l.label)}</div>`
+  $('mapLegend').innerHTML = legend.map((l) => l.ramp ? `<div class="ramp${l.ramp === 'iso' ? ' iso' : ''}"></div><div class="muted">${esc(l.label)}</div>`
     : l.color ? `<div class="lg"><span class="dot" style="background:${l.color}"></span><span class="ellipsis">${esc(l.label)}</span>${l.n != null ? `<span class="n">${l.n}</span>` : ''}</div>`
       : `<div class="muted">${esc(l.label)}</div>`).join('') +
     (inRes.size ? `<div class="lg"><span class="dot" style="background:none;border:1.5px solid ${pal.r}"></span><span>今の結果</span></div>` : '') +
@@ -1939,6 +1946,47 @@ async function mapGroupSearch() {
   renderResults(); renderTiles(); showTab('results'); drawMap();
 }
 $('mapGroupSearch').onclick = () => guard(mapGroupSearch);
+// 軸の説明: その軸に効いている要約の次元（主成分の係数）。+ は右（上）ほど大きい
+function showMapAxis(k) {
+  const el = $('mapAxisInfo'), d = MP.data;
+  MP.axis = k;
+  if (k < 0 || !d) { el.classList.add('hidden'); return; }
+  const L = d.loadings[k], mx = Math.max(...L.map((x) => Math.abs(x.weight)), 1e-9), dir = k === 0 ? ['右', '左'] : ['上', '下'];
+  el.innerHTML = `<h4>第 ${k + 1} 軸 ・ 全体のばらつきの ${(d.explained[k] * 100).toFixed(0)}%</h4>
+    <div class="muted">${esc(d.method || 'PCA')}（主成分分析）で、特徴の要約を合わせて作った軸です。効いている特徴（${dir[0]}ほど大きい ＝ 青、${dir[1]}ほど大きい ＝ 水色）:</div>` +
+    L.map((x) => { const w = Math.abs(x.weight) / mx * 50; return `<div class="ld" title="係数 ${x.weight.toFixed(2)}"><span class="ellipsis">${esc(x.name)}</span><span class="track"><span class="fill ${x.weight < 0 ? 'neg' : ''}" style="${x.weight < 0 ? `right:50%;width:${w}%` : `left:50%;width:${w}%`}"></span></span></div>`; }).join('') +
+    '<div class="muted">1 つの軸は複数の特徴の組み合わせです。軸の名前は効いている上位 2 つを並べたものです。</div>';
+  el.classList.remove('hidden');
+}
+$('mapAxisX').onclick = () => showMapAxis(MP.axis === 0 ? -1 : 0);
+$('mapAxisY').onclick = () => showMapAxis(MP.axis === 1 ? -1 : 1);
+// 外れ値の候補: ほかのクリップから離れているもの。珍しい動きのことも、読み込みや骨格の判定の失敗のこともある
+async function loadIsolation() {
+  if (MP.isoReq) return MP.isoReq;
+  MP.isoReq = api('map/outliers?' + qs({ top: 30 })).then((d) => {
+    MP.isoReq = null; MP.iso = d.isolation; MP.isoK = d.k; MP.outliers = d.results; return d;
+  }, (e) => { MP.isoReq = null; throw e; });
+  return MP.isoReq;
+}
+function clipHints(c) {
+  if (!c) return [];
+  const same = S.state.clips.filter((x) => x.signature === c.signature).length, out = [];
+  if ((c.frames || 0) < 10) out.push(`${c.frames || 0} フレームだけ`);
+  if (same === 1 && S.state.clips.length > 20) out.push('この骨格はこの 1 本だけ');
+  if (!c.n_lower) out.push('脚が無いと判定');
+  return out;
+}
+async function mapOutliers() {
+  const d = MP.iso ? { results: MP.outliers } : await loadIsolation();
+  S.query = { mode: 'map', outliers: true, desc: 'ほかから離れたクリップ（外れ値の候補）' };
+  S.results = d.results.map((x) => {
+    const c = S.clipsByName.get(x.clip) || {};
+    return { clip: x.clip, source: c.source, local: c.local, file: c.file, start: c.start ?? 0, end: c.end ?? 0, start_sec: 0, end_sec: c.duration || 0, score: x.score, reasons: x.reasons, hints: clipHints(c), same_skeleton: true };
+  });
+  S.selResult = -1;
+  renderResults(); renderTiles(); showTab('results'); drawMap();
+}
+$('mapOutliers').onclick = () => guard(mapOutliers);
 function hideMapHover() { $('mapHover').classList.add('hidden'); if (MP.tl && tileState.hover === MP.tl) tileState.hover = null; MP.tl = null; }
 function showMapHover(i, mx, my) {
   const p = MP.pts[i], el = $('mapHover'), body = $('mapBody');

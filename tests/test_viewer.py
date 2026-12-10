@@ -305,6 +305,14 @@ class ViewerApiTest(unittest.TestCase):
         sc = [x["score"] for x in g["results"]]
         self.assertEqual(sc, sorted(sc))
         self.api("map/group", {"names": []}, ok=False)
+        # 外れ値の候補
+        o = self.api("map/outliers?top=3")
+        self.assertEqual(len(o["results"]), 3)
+        self.assertEqual(len(o["isolation"]), 8)
+        sc = [x["score"] for x in o["results"]]
+        self.assertEqual(sc, sorted(sc, reverse=True))
+        self.assertTrue(all(x["reasons"] for x in o["results"]))
+        self.assertEqual(len(m["loadings"][0]), 6)
 
     def test_map_outdated(self):
         """特徴量の版が変わって保存した軸が使えないときは、作り直したことを返す"""

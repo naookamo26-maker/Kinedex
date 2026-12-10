@@ -323,6 +323,16 @@ table.keys td { padding: 5px 0; }
 .mapaxis { position: absolute; pointer-events: none; white-space: nowrap; }
 #mapAxisX { left: 50%; bottom: 6px; transform: translateX(-50%); }
 #mapAxisY { left: 10px; top: 8px; }
+#mapLegend .ramp.iso { background: linear-gradient(90deg, var(--map-dim), var(--map-8)); }
+#mapAxisX, #mapAxisY { pointer-events: auto; cursor: pointer; }
+#mapAxisX:hover, #mapAxisY:hover { color: var(--text); }
+#mapAxisInfo { position: absolute; left: 10px; top: 28px; width: 300px; z-index: 2; background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); padding: 8px 10px; font-size: 11px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 4px; }
+#mapAxisInfo .ld { display: grid; grid-template-columns: minmax(0, 1fr) 90px; align-items: center; gap: 6px; }
+#mapAxisInfo .ld .track { position: relative; height: 6px; background: var(--border); border-radius: 3px; }
+#mapAxisInfo .ld .fill { position: absolute; top: 0; bottom: 0; border-radius: 3px; background: var(--accent); }
+#mapAxisInfo .ld .fill.neg { background: var(--q); }
+#mapAxisInfo h4 { margin: 2px 0; font-size: 12px; font-weight: 600; }
 #mapLegend { position: absolute; right: 10px; top: 10px; max-width: 220px; max-height: calc(100% - 20px); overflow-y: auto; background: color-mix(in srgb, var(--surface) 92%, transparent);
   border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px 8px; font-size: 11px; }
 #mapLegend:empty { display: none; }

@@ -231,6 +231,9 @@ def check_exe_build(base, work):
     if not mg.get("results"):
         sys.exit("exe で分布マップの群の検索ができませんでした: %s" % mg)
     gets.append("api/map/group")
+    if not api("map/outliers?top=2").get("results"):              # 外れ値の候補
+        sys.exit("exe で分布マップの外れ値の候補を出せませんでした")
+    gets.append("api/map/outliers")
     api("dupes", {})
     for _ in range(120):
         job = api("job")

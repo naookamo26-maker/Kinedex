@@ -269,3 +269,35 @@ def group_scores(X, members):
     members = np.asarray(members, dtype=int)
     d = np.sort(_dist(X, X[members]), axis=1)
     return d[:, :max(1, (len(members) + 1) // 2)].mean(axis=1)
+
+
+# ---- 外れ値の候補 -------------------------------------------------------------
+OUTLIER_K = 5             # 近いクリップの数（この本数までの距離の平均で、ほかから離れているかを見る）
+
+
+def isolation(X, k=OUTLIER_K, block=1024):
+    """クリップごとの「ほかから離れている度合い」→ (N,)。近い k 本までの距離の平均を、全体の中央値で割った値
+    （1 がふつう、大きいほど離れている）。X: そろえた要約。N×N を一度に持たないよう block 行ずつ計算する"""
+    X = np.asarray(X, dtype=float)
+    n = len(X)
+    if n < 2:
+        return np.ones(n)
+    k = max(1, min(k, n - 1))
+    out = np.empty(n)
+    for a in range(0, n, block):
+        d = _dist(X[a:a + block], X)
+        d[np.arange(len(d)), np.arange(a, a + len(d))] = np.inf      # 自分は除く
+        out[a:a + block] = np.sort(np.partition(d, k - 1, axis=1)[:, :k], axis=1).mean(axis=1)
+    med = float(np.median(out))
+    return out / med if med > 0 else np.ones(n)
+
+
+def outlier_reasons(X, i, k=OUTLIER_K, top=2):
+    """クリップ i が近いクリップから離れている理由: 近い k 本の平均との差が大きい要約の次元（全体の標準偏差を単位に）"""
+    d = _dist(X[i:i + 1], X)[0]
+    d[i] = np.inf
+    nn = np.argsort(d)[:max(1, min(k, len(X) - 1))]
+    sd = np.maximum(X.std(axis=0), 1e-6)
+    z = (X[i] - X[nn].mean(axis=0)) / sd
+    names = descriptor_names()
+    return [{"name": names[j], "z": float(z[j])} for j in np.argsort(-np.abs(z))[:top]]
