@@ -129,6 +129,12 @@ def test_transition():
     check(prev[0]["clip"] == "walk_1", "前につながる区間（%s）" % prev[0]["clip"])
     loop = tr.search_transitions(idx, "walk_1", top=50)
     check(any(r["self"] for r in loop), "自分自身（ループ）も候補に入る")
+    # exclude_self は、中身がまったく同じクリップ（コピー）も外す
+    idc = ms.MotionIndex(tempfile.mkdtemp(prefix="ms_trc_"), create=True)
+    for nm, (a, b) in (("w0", (0, 50)), ("w0_copy", (0, 50)), ("w1", (50, 100))):
+        idc.add(_clip(sk, nm, a, b))
+    names = [r["clip"] for r in tr.search_transitions(idc, "w0", top=0, exclude_self=True)]
+    check(names == ["w1"], "自分自身とコピーは候補に入らない（%s）" % names)
     # 端の止まった余白（同じキーが続く）は読み飛ばす
     P = np.concatenate([sk["P"][:50], np.repeat(sk["P"][49:50], 20, axis=0)])
     held = _clip(dict(sk, P=P), "held")
