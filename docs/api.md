@@ -82,10 +82,10 @@ curl -s "http://127.0.0.1:8765/api/agent/clips?q=walk&body_type=humanlike&limit=
 ```json
 {"total": 34, "offset": 0, "clips": [
   {"name": "hero/walk_01.fbx", "file": "D:/anims/hero/walk_01.fbx", "take": "Take 001", "start": 0.0, "end": 64.0,
-   "fps": 30.0, "duration": 2.133, "body_type": "human", "tags": ["ループ", "歩き"]}]}
+   "fps": 30.0, "duration": 2.133, "body_type": "human", "skeleton": "a71c1b32a1bf", "tags": ["ループ", "歩き"]}]}
 ```
 
-`file` は元の FBX のパスです（Maya などで読み込むときに使えます）。ワークスペースでは `index`（インデックスのラベル）が付きます。
+`file` は元の FBX のパスです（Maya などで読み込むときに使えます）。`skeleton` は骨格の識別子です（同じ骨格のクリップは同じ値。画面のライブラリで骨格を選ぶときに使います）。ワークスペースでは `index`（インデックスのラベル）が付きます。
 
 ### `GET agent/clip?clip=名前` ― 1 本の詳細
 
@@ -145,6 +145,19 @@ curl -s -X POST http://127.0.0.1:8765/api/agent/search/similar -H "Content-Type:
 
 `clip` の `frames`（フレームのリスト）のポーズが、この順に出てくる区間を探します。`min_gap`・`max_gap`（秒）と、似た動きと同じ絞り込みが使えます。
 
+### `POST agent/search/trajectory` ― 軌跡（手先・足先などの通り道）
+
+| 引数 | 意味 |
+|---|---|
+| `points`（必須） | 通り道の点のリスト。1 点は `[前, 上, 左]`（体格単位。ハブ = 腰のあたりが原点、体の向きが前）。時間の順に 3 点以上 |
+| `part`・`side` | `upper`（手・頭）か `lower`（足）、`R`・`L`・`C`（頭・尾）・`any`。画面で選べる組は `upper:R`・`upper:L`・`lower:R`・`lower:L`・`upper:C`・`upper:any`・`lower:any`・`any:any` |
+| `view` | 描く面（`front`・`side`・`top`。画面に出すときの面） |
+| `duration` | 区間の長さの範囲（秒、既定 `[0.2, 2.0]`） |
+| `position` | false なら、体のどこを通るかは問わず形だけを比べる（既定 true） |
+| `top`・`mirror`・`filter` など | 似た動きと同じ |
+
+結果には、どの末端（骨の名前）が通ったかを `effector` で付けます。
+
 ### `POST agent/search/filter` ― 数値とタグで絞る
 
 ```
@@ -184,6 +197,13 @@ curl -s -X POST http://127.0.0.1:8765/api/agent/search/filter -H "Content-Type: 
 | `query`・`results`・`result_count`・`selected` | 結果の一覧の条件と、上から 50 件の要約、全体の件数、選んでいる結果の順位（1 から） |
 | `chain` | つなぎの列（2 本以上のとき）。各クリップの使う区間（元のフレーム番号。最後の `end` は null = 終わりまで） |
 | `command` | 画面が最後に済ませた命令（`seq` は命令を送ったときの返り値の `seq`。`ok` が false なら `error` に理由） |
+| `playback` | 再生の速さ（`speed`）とループ（`loop`） |
+| `preview` | つないだプレビューの基準（`anchor`）・ブレンドの秒数（`blend`）・位置と向きをそろえるか（`align`） |
+| `sort`・`tiles` | 結果の並べ替え（無ければ元の順）と、タイルで出しているか |
+| `history` | 操作の履歴（‹ ›）の今の位置と長さ（1 から） |
+| `library` | 左のライブラリで選んでいるもの（`kind`・`value`）と、名前の絞り込み（`name`）・インデックスの絞り込み（`index`） |
+| `map` | 分布マップを開いているかと、選んでいるクリップ |
+| `searches` | 保存した検索（`saved`）と検索の履歴（`history`、新しい順に 30 件）。`n` で `agent/ui/saved` に渡します。`ok` が false のものは別のインデックスの検索です |
 | `age_sec` | 画面がこの状態を知らせてからの秒数（画面は変わったときに知らせます。再生中は 1 秒ごと） |
 
 画面がいくつも開いているときは、いちばん新しく知らせてきた画面のものを返します。
@@ -192,9 +212,32 @@ curl -s -X POST http://127.0.0.1:8765/api/agent/search/filter -H "Content-Type: 
 
 `{"clip", "frame"?, "start"?, "end"?}`。`frame` に合わせ、`start`・`end` を選んだ区間にします（両方指定）。開いたクリップは検索の起点になります。
 
-### `POST agent/ui/search/{similar|transition|poses|filter}` ― 検索して画面に出す
+### `POST agent/ui/search/{similar|transition|poses|filter|trajectory}` ― 検索して画面に出す
 
-引数は `agent/search/…` と同じです。サーバーで検索して要約を返し（`agent/search/…` と同じ形に `ui` を足したもの）、画面でも同じ条件で検索して結果の一覧に出します（画面の検索バー・［詳細］も、その条件に合わせます。指定の無い条件は既定に戻します）。画面は 1 位の結果を開きます。
+引数は `agent/search/…` と同じです。軌跡は、渡した点を画面の人形の前に描いた線にして検索します。サーバーで検索して要約を返し（`agent/search/…` と同じ形に `ui` を足したもの）、画面でも同じ条件で検索して結果の一覧に出します（画面の検索バー・［詳細］も、その条件に合わせます。指定の無い条件は既定に戻します）。画面は 1 位の結果を開きます。
+
+### 画面の操作
+
+どれも POST です。命令が済んだかは、上の「命令が済んだかを確かめる」のとおり `agent/ui` の `command` で確かめます。
+
+| API | 引数 | 動き |
+|---|---|---|
+| `agent/ui/play` | `playing`（true・false）・`speed`（0.25・0.5・1・2）・`loop`（true・false）のどれか | 再生・停止、速さ、ループ |
+| `agent/ui/frame` | `frame`（元のフレーム番号）・`step`（コマ数。負なら戻る）・`to`（`start`・`end`）のどれか 1 つ | フレームを動かす（止めてから）。つないだプレビューでは `step`・`to` だけ |
+| `agent/ui/range` | `start`・`end`、または `clear: true` | タイムラインの区間を選ぶ・消す |
+| `agent/ui/preview` | `anchor`（`planted` 接地している足・`feet` 両足の中心・`hub` 腰）・`blend`（0・0.1・0.2・0.4・0.8 秒）・`align`、`close: true` | つないだプレビューの基準を変えて作り直す。`close` で比較・つないだプレビューをやめる |
+| `agent/ui/results` | `sort`（`skel`・`duration`・`distance`・`direction`・`speed_mean`・`turn_abs`、空で元の順）・`desc`・`tiles` | 結果の並べ替えと、タイル表示 |
+| `agent/ui/history` | `step`（-1 で戻る、1 で進む）か `pos`（1 から） | 操作の履歴（‹ ›）を行き来する（検索し直さない） |
+| `agent/ui/saved` | `kind`（`saved`・`history`）・`n`（`agent/ui` の `searches` の番号） | 保存した検索・検索の履歴をもう一度実行する |
+| `agent/ui/library` | `kind`（`all`・`src`・`skel`・`body`・`tag`・`col`）と `value`、`name`（名前の絞り込み）、`index`（インデックスで絞る。ワークスペース） | 左のライブラリで選び、その中のクリップを結果に並べる。`skel` の値は `agent/clips` の `skeleton`、`body` は `humanlike`・`human`・`semi`・`other`、`tag` はタグの名前（`__none` = 人のタグなし）、`col` はお気に入りのリストの名前 |
+| `agent/ui/map` | `open`（false で閉じる）・`select`（クリップ名のリスト）・`clear`・`similar`・`outliers` | 分布マップを開いて点を選び、［似たもの］（選んだ群に近いクリップ）や［離れた点］を結果に出す |
+| `agent/ui/dupes` | `max_score`・`mirror`・`names`（省略可） | 重複・ほぼ同じ動きの検出を裏で始め、終わったら結果に出す |
+| `agent/ui/review` | `open`（false で閉じる） | 提案タグのまとめての確認を開く（採用・却下は `tags/accept`・`tags/reject`） |
+| `agent/ui/reference` | `path`（FBX のパス）・`transition`（true なら、つながる候補を探す） | 参考の FBX として開き、その動きに似たもの（またはつながる候補）を探す。ドロップしたときと同じ |
+
+### API で中身を変えたときの画面
+
+`open`・`build`・`workspace/…`・`tags/…`・`collections/…`・`body_type`・`load_fbx` などで中身を変えると、開いている画面に自動で知らせ、画面は表示を合わせます（インデックスを開き直したときは、画面の結果や選択も消えます。インデックスの作成などの裏の処理は、画面に進み具合が出ます）。エージェント側で何かする必要はありません。
 
 ### `POST agent/ui/select` ― 画面で結果を選ぶ
 
@@ -290,3 +333,5 @@ for r in call("agent/search/transition", {"clip": walks[0]["name"], "top": 5})["
 ## 8. 今はできないこと
 
 - **Maya への読み込み**: Kinedex は FBX を読むだけです。結果の `file`・`take`・`start`・`end` を、Maya 側のスクリプトに渡して読み込んでください。
+- **人形のポーズでの検索を画面に出すこと**: 人形を動かす操作はありません（`search/doll` に骨格とポーズの数値を渡せば検索はできます）。クリップのフレームをポーズにする検索（`agent/ui/search/poses`）で代わりになることが多いです。
+- **見た目だけの操作**: カメラ、パネルの幅・畳み、操作方法（F1）の表示などは API にしていません。

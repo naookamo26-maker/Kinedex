@@ -242,6 +242,10 @@ def check_exe_build(base, work):
     if api("ui/poll?page=check&after=-1").get("seq") is None or "connected" not in api("agent/ui"):   # 画面との連動
         sys.exit("exe で画面との連動の API が返りませんでした")
     gets += ["api/ui/poll", "api/agent/ui"]
+    tj = api("agent/search/trajectory", {"points": [[0.3, 1.2, -0.3], [0.5, 1.5, -0.3], [0.3, 1.8, -0.3]], "top": 2})
+    if "results" not in tj:
+        sys.exit("exe で軌跡の要約の検索ができませんでした: %s" % tj)
+    gets.append("api/agent/search/trajectory")
     mg = api("map/group", {"names": [clip], "search": True, "top": 2})   # 分布マップで選んだ群に近いクリップ
     if not mg.get("results"):
         sys.exit("exe で分布マップの群の検索ができませんでした: %s" % mg)
