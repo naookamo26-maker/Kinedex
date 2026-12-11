@@ -70,8 +70,8 @@ def _biped_names(style):
                     for s, c in (("Left", "l"), ("Right", "r"))}}
 
 
-def biped_motion(kind, cfg, dur=4.0, hand="Right", yaw0=0.0, offset=(0, 0, 0)):
-    """kind: idle / walk / walk_fast / run / jump / wave / punch / turn"""
+def biped_motion(kind, cfg, dur=4.0, hand="Right", yaw0=0.0, offset=(0, 0, 0), turn_speed=1.5):
+    """kind: idle / walk / walk_fast / run / jump / wave / punch / turn（turn_speed rad/秒でその場で回る）"""
     nm = _biped_names(cfg["names"])
     sc = cfg["scale"]
     fps = cfg["fps"]
@@ -119,7 +119,7 @@ def biped_motion(kind, cfg, dur=4.0, hand="Right", yaw0=0.0, offset=(0, 0, 0)):
         t = f / fps
         yaw = yaw0
         if kind == "turn":
-            yaw += 1.5 * t
+            yaw += turn_speed * t
         hip_h = leg * 0.97
         z = speed_cm * t
         air = 0.0
