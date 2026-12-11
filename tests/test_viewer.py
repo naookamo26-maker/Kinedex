@@ -357,6 +357,27 @@ class ViewerApiTest(unittest.TestCase):
         self.assertIn("error", self.api("agent/ui/select", {"rank": 0}, ok=False))
         # サーバーが起動し直したとき（画面の番号のほうが大きい）は、今の番号だけをすぐ返す
         self.assertEqual(self.api("ui/poll?page=%s&after=9999" % page)["commands"], [])
+        # つなぎの列: 画面が知らせた結果・列をもとに、足せるか・列があるかを確かめてから送る
+        self.assertIn("error", self.api("agent/ui/chain/add", {"rank": 1}, ok=False))      # 接続の結果が出ていない
+        self.assertIn("error", self.api("agent/ui/chain/play", {}, ok=False))              # 列が無い
+        self.assertEqual(self.call("/api/agent/ui/chain/foo", {})[0], 400)
+        st = {"query": {"mode": "transition", "direction": "next", "clip": "heroA/walk.fbx"},
+              "results": [{"rank": 1, "clip": "heroA/run.fbx", "matched": True}, {"rank": 2, "clip": "quad/walk.fbx", "matched": False}]}
+        self.api("ui/report", {"page": page, "state": st})
+        self.assertIn("error", self.api("agent/ui/chain/add", {"rank": 2}, ok=False))      # 並べるだけの候補
+        self.assertIn("error", self.api("agent/ui/chain/add", {"rank": 9}, ok=False))
+        seq = self.api("ui/poll?page=%s&after=-1" % page)["seq"]
+        self.assertTrue(self.api("agent/ui/chain/add", {"rank": 1})["sent"])
+        st["chain"] = [{"clip": "heroA/walk.fbx", "start": 0, "end": 120}, {"clip": "heroA/run.fbx", "start": 0, "end": None}]
+        self.api("ui/report", {"page": page, "state": st})
+        r = self.api("agent/ui/chain/next", {"top": 3, "frame": 60})               # 列の最後（run）の 60 f から続きを探す
+        self.assertTrue(r["results"])
+        self.assertTrue(all(x["query_src_frame"] == 60 for x in r["results"]))
+        for op in ("play", "pop", "clear"):
+            self.api("agent/ui/chain/" + op, {})
+        cmds = self.api("ui/poll?page=%s&after=%d" % (page, seq))["commands"]
+        self.assertEqual([c["type"] for c in cmds], ["chain_add", "chain_next", "chain_play", "chain_pop", "chain_clear"])
+        self.assertEqual(cmds[1]["params"], {"top": 3, "frame": 60, "clip": "heroA/run.fbx", "direction": "next"})
         # 画面を閉じると、つながっていない状態に戻る
         self.api("ui/bye", {"page": page})
         self.assertFalse(self.api("agent/ui")["connected"])

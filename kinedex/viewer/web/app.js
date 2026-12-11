@@ -939,10 +939,11 @@ async function chainAdd(i) {
   await chainSearch(false);
 }
 // 列の最後のクリップの続きを探す（［今のフレームでつなぐ］なら、最後の区間の今のフレームから）
-function chainSpec(atCur = $('transAtCur').checked) {
+// frame（最後のクリップの元のフレーム番号）を渡すと、そこからつなぐ（エージェントから）
+function chainSpec(atCur = $('transAtCur').checked, frame = null) {
   const last = S.chain.segs[S.chain.segs.length - 1], m = S.motions.get(last.clip);
-  let f = null;
-  if (atCur) {
+  let f = frame;
+  if (atCur && f == null) {
     const L = S.joined?.layers?.[S.joined.layers.length - 1];
     if (!S.cur?.chainView || !L || S.t < L.start) throw new Error('列の最後のクリップ（橙）の中のフレームを選んでください');
     f = m.src[Math.min(m.T - 1, last.from + Math.round(S.t - L.start))];
@@ -1001,15 +1002,18 @@ function renderChain() {
 }
 $('btnChainPlay').onclick = () => guard(() => openChain());
 $('btnChainNext').onclick = () => guard(() => chainSearch());
-$('btnChainPop').onclick = () => guard(async () => {
+// 列の最後を外す（2 本より少なくなったら列を消す）
+async function chainPop() {
   if (!S.chain) return;
   S.chain.segs.pop();
   S.chain.segs[S.chain.segs.length - 1].to = null;
-  if (S.chain.segs.length < 2) { S.chain = null; S.useChain = false; renderChain(); renderQueryDesc(); return; }
+  if (S.chain.segs.length < 2) { chainClear(); return; }
   renderChain();
   await openChain(true);
-});
-$('btnChainClear').onclick = () => { S.chain = null; S.useChain = false; renderChain(); renderQueryDesc(); };
+}
+function chainClear() { S.chain = null; S.useChain = false; renderChain(); renderQueryDesc(); }
+$('btnChainPop').onclick = () => guard(chainPop);
+$('btnChainClear').onclick = chainClear;
 // 基準・ブレンド・位置合わせを変えたら、開いているつないだプレビューを作り直す
 for (const id of ['transAnchor', 'transBlend', 'transAlign']) $(id).addEventListener('change', () => {
   if (!S.joined) return;
@@ -3974,17 +3978,22 @@ function uiSnapshot() {
     mode: mode(),
     query: qd,
     results: S.results.slice(0, 50).map((r, i) => ({ rank: i + 1, clip: r.clip, start: rnd(r.start), end: rnd(r.end),
-      ...(r.cost != null ? { cost: rnd(r.cost) } : { score: rnd(r.score) }), ...(r.src_frame != null ? { src_frame: rnd(r.src_frame) } : {}) })),
+      ...(r.cost != null ? { cost: rnd(r.cost), matched: !!r.matched } : { score: rnd(r.score) }), ...(r.src_frame != null ? { src_frame: rnd(r.src_frame) } : {}) })),
     result_count: S.results.length,
     selected: S.selResult >= 0 ? S.selResult + 1 : null,
+    chain: S.chain ? S.chain.segs.map((sg) => {
+      const m = S.motions.get(sg.clip), f = (x) => (x == null ? null : m ? rnd(m.src[Math.min(m.T - 1, x)]) : x);
+      return { clip: sg.clip, start: f(sg.from), end: f(sg.to) };
+    }) : null,
+    command: uiDone,
   };
 }
 let uiLast = '', uiLastAt = 0;
-async function uiReport() {
+async function uiReport(force = false) {
   let st;
   try { st = JSON.stringify(uiSnapshot()); } catch (e) { return; }
   const now = Date.now();
-  if (st === uiLast || (S.playing && now - uiLastAt < 1000)) return;    // 再生中は 1 秒に 1 回まで
+  if (st === uiLast || (!force && S.playing && now - uiLastAt < 1000)) return;    // 再生中は 1 秒に 1 回まで
   uiLast = st; uiLastAt = now;
   try {
     await fetch('/api/ui/report', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: `{"page":${JSON.stringify(UI_PAGE)},"state":${st}}` });
@@ -3992,14 +4001,14 @@ async function uiReport() {
 }
 // エージェントの検索の引数を検索バーと［詳細］に写す（画面から検索したときと同じく、履歴・結果の一覧・比較に出し、
 // 写した条件で検索するので「条件が変わっています」にもならない）。指定の無いものは既定に戻す
-function applyAgentParams(kind, p) {
+function applyAgentParams(kind, p, { chain = false } = {}) {
   document.querySelector(`input[name=mode][value=${kind}]`).checked = true;
   if (kind === 'transition') {
     document.querySelector(`input[name=transDir][value=${p.direction === 'prev' ? 'prev' : 'next'}]`).checked = true;
     $('transAtCur').checked = p.frame != null;
     $('transAnywhere').checked = !!p.anywhere;
   }
-  if (kind === 'similar' || kind === 'transition') {
+  if ((kind === 'similar' || kind === 'transition') && !chain) {
     setOrigin({ clip: p.clip, range: p.start != null && p.end != null ? [+p.start, +p.end] : null, frame: p.frame ?? null });
     S.originLive = false;
   }
@@ -4044,13 +4053,32 @@ async function uiCommand(c) {
     await onModeChanged();
     await execSearch(buildSearchSpec());
     toast('エージェントが検索しました', false, 2000);
+  } else if (c.type === 'chain_add') {
+    const r = S.results[c.rank - 1];
+    if (!r || S.query?.mode !== 'transition') throw new Error(`エージェント: 接続の結果 ${c.rank} がありません`);
+    if (S.query.direction !== 'next' || !r.matched) throw new Error('エージェント: この結果は列に足せません（［後につなぐ］の、末端が対応する候補だけ）');
+    await chainAdd(c.rank - 1);
+  } else if (c.type === 'chain_next') {
+    if (!S.chain) throw new Error('エージェント: つなぎの列がありません');
+    const p = c.params || {};
+    applyAgentParams('transition', { ...p, frame: null, direction: 'next' }, { chain: true });
+    S.useChain = true;
+    await onModeChanged();
+    await execSearch(chainSpec(false, p.frame ?? null), { record: false });
+  } else if (c.type === 'chain_play') {
+    if (!S.chain) throw new Error('エージェント: つなぎの列がありません');
+    await openChain();
+  } else if (c.type === 'chain_pop') {
+    await chainPop();
+  } else if (c.type === 'chain_clear') {
+    chainClear();
   } else if (c.type === 'select') {
     if (!S.results[c.rank - 1]) throw new Error(`エージェント: 結果 ${c.rank} がありません`);
     showTab('results');
     await openResult(c.rank - 1);
   }
 }
-let uiSeq = -1;
+let uiSeq = -1, uiDone = null;     // uiDone: 最後に済ませた命令 {seq, type, ok, error}
 async function uiPollLoop() {
   for (;;) {
     try {
@@ -4059,7 +4087,11 @@ async function uiPollLoop() {
       if (!res.ok || js.error) throw new Error(js.error || res.statusText);
       const fresh = uiSeq >= 0;
       uiSeq = js.seq;
-      if (fresh) for (const c of js.commands) await guard(() => uiCommand(c));
+      if (fresh) for (const c of js.commands) {
+        try { await uiCommand(c); uiDone = { seq: c.seq, type: c.type, ok: true, error: null }; }
+        catch (e) { console.error(e); toast(e.message, true, 6000); uiDone = { seq: c.seq, type: c.type, ok: false, error: e.message }; }
+        uiReport(true);                   // 終わったことをすぐ知らせる
+      }
     } catch (e) {
       await new Promise((r) => setTimeout(r, 3000));      // サーバーが止まっているあいだは間をあけて待ち直す
     }

@@ -1358,6 +1358,42 @@ class App(object):
         res["ui"] = self.ui_send({"type": "search", "kind": kind, "params": body})
         return res
 
+    def _ui_latest(self):
+        """いちばん新しく知らせてきた画面の状態（無ければ {}）"""
+        with self.ui_cond:
+            live = self._live_pages()
+            reps = [(r["at"], r["state"]) for k, r in self.ui_reports.items() if k in live]
+        return max(reps, key=lambda x: x[0])[1] if reps else {}
+
+    def agent_ui_chain(self, op, p):
+        """つなぎの列: add（接続の結果を順位で足す）・next（列の続きを探す）・play（通して再生）・pop（最後を外す）・clear（消す）"""
+        if op not in ("add", "next", "play", "pop", "clear"):
+            raise KeyError("agent/ui/chain/" + op)
+        if not self._live_pages():
+            raise ValueError("ビューアの画面が開いていません（画面を開いてから呼んでください）")
+        st = self._ui_latest()
+        chain = st.get("chain") or []
+        if op == "add":
+            rank = int(p["rank"])
+            q = st.get("query") or {}
+            if q.get("mode") != "transition" or q.get("direction") != "next":
+                raise ValueError("列に足せるのは、画面に出ている［後につなぐ］接続の結果だけです")
+            row = next((r for r in st.get("results") or [] if r.get("rank") == rank), None)
+            if row is None:
+                raise ValueError("結果 %d がありません" % rank)
+            if row.get("matched") is False:
+                raise ValueError("結果 %d は末端が対応しない候補（並べるだけ）なので、列に足せません" % rank)
+            return self.ui_send({"type": "chain_add", "rank": rank})
+        if op != "clear" and not chain:
+            raise ValueError("つなぎの列がありません（先に agent/ui/chain/add で足してください）")
+        if op == "next":
+            q = dict(p, clip=chain[-1]["clip"], direction="next")
+            q.setdefault("top", self.AGENT_TOP)
+            res = self.agent_search("transition", q)
+            res["ui"] = self.ui_send({"type": "chain_next", "params": {k: v for k, v in q.items() if k != "stats"}})
+            return res
+        return self.ui_send({"type": "chain_" + op})
+
     def agent_ui_select(self, p):
         rank = int(p["rank"])
         if rank < 1:
@@ -1562,6 +1598,8 @@ class Handler(BaseHTTPRequestHandler):
                 r = a.agent_ui_open(p)
             elif route == "agent/ui/select":
                 r = a.agent_ui_select(p)
+            elif route.startswith("agent/ui/chain/"):
+                r = a.agent_ui_chain(route[15:], p)
             elif route.startswith("agent/ui/search/"):
                 r = a.agent_ui_search(route[16:], p)
             elif route.startswith("agent/search/"):

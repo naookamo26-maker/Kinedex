@@ -20,7 +20,7 @@ python -m kinedex viewer D:/motion_index --no-browser      # exe なら Kinedex.
 起動中のサーバーは、ホームフォルダの `.kinedex_server.json` に居場所を書き出します（終わるときに消します）。
 
 ```json
-{"app": "kinedex", "version": "0.29.0", "url": "http://127.0.0.1:8765/", "api": "http://127.0.0.1:8765/api/",
+{"app": "kinedex", "version": "0.30.0", "url": "http://127.0.0.1:8765/", "api": "http://127.0.0.1:8765/api/",
  "port": 8765, "pid": 12345, "started_at": 1796944741.1}
 ```
 
@@ -56,7 +56,7 @@ curl -s http://127.0.0.1:8765/api/agent/info
 ```
 
 ```json
-{"app": "kinedex", "version": "0.29.0", "pid": 12345, "index_dir": "D:/motion_index", "has_index": true,
+{"app": "kinedex", "version": "0.30.0", "pid": 12345, "index_dir": "D:/motion_index", "has_index": true,
  "workspace": null, "clip_count": 812, "tags_in_use": ["ループ", "歩き", "走り"],
  "body_types": {"humanlike": "人型（準人型を含む）", "human": "人型", "semi": "準人型", "other": "非人型"},
  "transition_parts": {"pose": "姿勢", "velocity": "速さ", "root": "移動", "contact": "接地"},
@@ -169,7 +169,9 @@ curl -s -X POST http://127.0.0.1:8765/api/agent/search/filter -H "Content-Type: 
  "mode": "transition",
  "query": {"mode": "transition", "clip": "hero/walk_01.fbx", "direction": "next", "frame": 40, "start": null, "end": null, "label": null, "total": null},
  "results": [{"rank": 1, "clip": "hero/dash_start.fbx", "start": 0, "end": 45, "cost": 0.42, "src_frame": 0}],
- "result_count": 12, "selected": 1}
+ "result_count": 12, "selected": 1,
+ "chain": [{"clip": "hero/walk_01.fbx", "start": 0, "end": 40}, {"clip": "hero/dash_start.fbx", "start": 0, "end": null}],
+ "command": {"seq": 7, "type": "chain_add", "ok": true, "error": null}}
 ```
 
 | 項目 | 意味 |
@@ -180,6 +182,8 @@ curl -s -X POST http://127.0.0.1:8765/api/agent/search/filter -H "Content-Type: 
 | `origin` | 検索の起点（検索バーに出ているクリップ・区間・つなぐフレーム） |
 | `mode` | 検索バーのモード（`similar`・`poses`・`trajectory`・`transition`・`filter`） |
 | `query`・`results`・`result_count`・`selected` | 結果の一覧の条件と、上から 50 件の要約、全体の件数、選んでいる結果の順位（1 から） |
+| `chain` | つなぎの列（2 本以上のとき）。各クリップの使う区間（元のフレーム番号。最後の `end` は null = 終わりまで） |
+| `command` | 画面が最後に済ませた命令（`seq` は命令を送ったときの返り値の `seq`。`ok` が false なら `error` に理由） |
 | `age_sec` | 画面がこの状態を知らせてからの秒数（画面は変わったときに知らせます。再生中は 1 秒ごと） |
 
 画面がいくつも開いているときは、いちばん新しく知らせてきた画面のものを返します。
@@ -195,6 +199,34 @@ curl -s -X POST http://127.0.0.1:8765/api/agent/search/filter -H "Content-Type: 
 ### `POST agent/ui/select` ― 画面で結果を選ぶ
 
 `{"rank": 2}` のように、画面の結果の一覧の順位（1 から）で選んで開きます。
+
+### 命令が済んだかを確かめる
+
+画面への命令は、送った時点では「画面に届けた」だけです（返り値の `seq`）。画面が実際に開く・検索する・選ぶのを待つときは、`agent/ui` の `command.seq` が送った `seq` 以上になるまで、0.2 秒ほどおきに読んでください。`command.ok` が false なら、画面でできなかった理由が `command.error` に入ります。
+
+### `POST agent/ui/chain/{add|next|play|pop|clear}` ― つなぎの列
+
+画面の「つなぎの列」（接続の候補を何本も続けてつなぎ、通して再生するもの）を操作します。
+
+| API | 動き |
+|---|---|
+| `chain/add` `{"rank"}` | 画面に出ている接続の結果（［後につなぐ］で、末端が対応する候補 = `results` の `matched` が true）を列に足します。列が無ければ、起点のクリップから新しく始めます。足すと画面は列を通して見せ、列の最後の続きを、画面の今の条件で探します |
+| `chain/next` | 列の最後のクリップの続きを探して、画面に出します。引数は `agent/ui/search/transition` と同じ（`clip`・`direction` は列から決まるので要りません）。`frame` を渡すと、列の最後のクリップのそのフレームからつなぎます。サーバーで探した要約も返します |
+| `chain/play` | 列を通して再生します |
+| `chain/pop` | 列の最後を外します（1 本になったら列を消します） |
+| `chain/clear` | 列を消します |
+
+```python
+u = call("agent/ui")
+r = call("agent/ui/search/transition", {"clip": u["clip"], "top": 10})       # 1 本目の続き
+wait(call("agent/ui/chain/add", {"rank": 1})["seq"])                          # 1 位を列に足す
+r = call("agent/ui/chain/next", {"top": 10, "filter": {"conds": {"speed_mean": [1.5, None]}}})   # その続き（速いもの）
+wait(r["ui"]["seq"])
+wait(call("agent/ui/chain/add", {"rank": 1})["seq"])                          # さらに足す（何本でも）
+call("agent/ui/chain/play")
+```
+
+`wait` は「命令が済んだかを確かめる」の待ち方です（例: `while (call("agent/ui").get("command") or {}).get("seq", 0) < seq: time.sleep(0.2)`）。
 
 ### 例: 「今のフレームから、突進する動きをつないで」
 
@@ -258,4 +290,3 @@ for r in call("agent/search/transition", {"clip": walks[0]["name"], "top": 5})["
 ## 8. 今はできないこと
 
 - **Maya への読み込み**: Kinedex は FBX を読むだけです。結果の `file`・`take`・`start`・`end` を、Maya 側のスクリプトに渡して読み込んでください。
-- **画面の細かい操作**: 画面に送れるのは、開く・検索する・結果を選ぶの 3 つです（再生・タグの編集・分布マップなどは送れません。タグは `tags/add` などで直接変えられます）。
