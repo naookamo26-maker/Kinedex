@@ -531,6 +531,13 @@ class ViewerApiTest(unittest.TestCase):
         self.assertNotIn("heroA/walk.fbx", [x["clip"] for x in g["results"]], "選んだクリップは結果に入れない")
         sc = [x["score"] for x in g["results"]]
         self.assertEqual(sc, sorted(sc))
+        sigs = {c["name"]: c["signature"] for c in self.api("state")["clips"]}
+        self.assertNotEqual(sigs["heroA/walk.fbx"], sigs["heroB/walk.fbx"])
+        self.assertTrue(all(x["same_skeleton"] is None for x in g["results"]), "骨格の混ざった群は、骨格の一致を出さない")
+        g = self.api("map/group", {"names": ["heroA/walk.fbx", "heroA/run.fbx"], "search": True, "top": 8})
+        self.assertEqual([x["same_skeleton"] for x in g["results"]],
+                         [sigs[x["clip"]] == sigs["heroA/walk.fbx"] for x in g["results"]], "1 つの骨格の群は、その骨格と比べる")
+        self.assertIn(False, [x["same_skeleton"] for x in g["results"]])
         self.api("map/group", {"names": []}, ok=False)
         # 外れ値の候補
         o = self.api("map/outliers?top=3")

@@ -1155,12 +1155,11 @@ function blendSeam(A, posA, B, posB, na, nbl, same, pairs, effs, sa = 1, sb = 1)
       const root = chain.length ? B.parents[chain[chain.length - 1]] : B.parents[jb];
       if (root < 0) continue;
       const v = [0, 1, 2].map((a) => at(jb, a) - at(root, a)), t = [0, 1, 2].map((a) => target[a] - at(root, a));
-      const ax = [v[1] * t[2] - v[2] * t[1], v[2] * t[0] - v[0] * t[2], v[0] * t[1] - v[1] * t[0]];
-      const sn = Math.hypot(...ax);
-      if (sn < 1e-9) continue;
+      const r = seamRotation(v, t);
+      if (!r) continue;
       const joints = [...chain];
       for (let j = 0; j < JB; j++) if (B.effector_of[j] === eb) joints.push(j);
-      rots.push({ ax: ax.map((x) => x / sn), ang: Math.atan2(sn, v[0] * t[0] + v[1] * t[1] + v[2] * t[2]), root, joints });
+      rots.push({ ...r, root, joints });
     }
   }
   for (let k = 0; k < nbl; k++) {
@@ -1169,6 +1168,20 @@ function blendSeam(A, posA, B, posB, na, nbl, same, pairs, effs, sa = 1, sb = 1)
     for (let j = 0; j < JB; j++) if (wt[j]) for (let a = 0; a < 3; a++) posB[dst + j * 3 + a] += d[j * 3 + a] * w * wt[j];
     for (const r of rots) rotateJoints(posB, dst, r.root, r.joints, r.ax, r.ang * w);
   }
+}
+// 向き v を向き t へ回す軸（単位ベクトル）と角度。回さなくてよい（同じ向き・長さが 0）ときは null。
+// 外積がほぼ 0 でも、逆向きなら 180 度回す（軸は v に直交するもの。v の一番小さい成分の軸との外積で決める）
+function seamRotation(v, t) {
+  const lv = Math.hypot(...v), lt = Math.hypot(...t);
+  if (lv < 1e-9 || lt < 1e-9) return null;
+  const ax = [v[1] * t[2] - v[2] * t[1], v[2] * t[0] - v[0] * t[2], v[0] * t[1] - v[1] * t[0]];
+  const sn = Math.hypot(...ax), dot = v[0] * t[0] + v[1] * t[1] + v[2] * t[2];
+  if (sn >= 1e-9 * lv * lt) return { ax: ax.map((x) => x / sn), ang: Math.atan2(sn, dot) };
+  if (dot > 0) return null;
+  const m = [0, 1, 2].reduce((a, b) => (Math.abs(v[b]) < Math.abs(v[a]) ? b : a), 0), e = [0, 0, 0];
+  e[m] = 1;
+  const p = [v[1] * e[2] - v[2] * e[1], v[2] * e[0] - v[0] * e[2], v[0] * e[1] - v[1] * e[0]], lp = Math.hypot(...p);
+  return { ax: p.map((x) => x / lp), ang: Math.PI };
 }
 // 骨 joints を、骨 root の位置を中心に軸 ax（単位ベクトル）のまわりに ang 回す（dst はそのフレームの先頭）
 function rotateJoints(P, dst, root, joints, ax, ang) {
@@ -2144,7 +2157,7 @@ function renderResultsBody() {
     const why = (r) => (r.reasons ? `<div class="sub muted">${[...(r.hints || []).map((h) => `<span class="chip">${esc(h)}</span>`), `<span>${esc(r.reasons.map(traitText).join('・'))}</span>`].join('')}</div>` : '');
     $('resultList').innerHTML = resultOrder().map((i) => { const r = S.results[i]; return `<li data-i="${i}" class="${i === S.selResult ? 'sel' : ''}">
       <div class="top"><span class="rank">${i + 1}</span>${srcChip(r.source)}<span class="name" title="${esc(r.file || '')}">${esc(shortName(r))}</span><span class="rowacts">${resultActs()}</span></div>
-      <div class="sub ${col ? '' : 'stats'}">${sortNote(r)}${col ? `<span>${fmtFr(r.start, r.end)}</span><span>${fmtSec(r.end_sec - r.start_sec)}</span>${q.outliers && r.score != null ? `<span title="${gtip}">×${r.score.toFixed(1)}</span>` : ''}` : statSummary(r.stats, q.conds)}</div>${why(r)}</li>`; }).join('') || '<li class="muted">見つかりませんでした</li>';
+      <div class="sub ${col ? '' : 'stats'}">${sortNote(r)}${r.same_skeleton === false ? '<span class="chip" title="選んだ群（1 つの骨格）と骨格が違う">別骨格</span>' : ''}${col ? `<span>${fmtFr(r.start, r.end)}</span><span>${fmtSec(r.end_sec - r.start_sec)}</span>${q.outliers && r.score != null ? `<span title="${gtip}">×${r.score.toFixed(1)}</span>` : ''}` : statSummary(r.stats, q.conds)}</div>${why(r)}</li>`; }).join('') || '<li class="muted">見つかりませんでした</li>';
     return;
   }
   if (q.mode === 'dupes') {
@@ -2389,7 +2402,7 @@ function addTiles(k) {
   if (from >= to) { more?.remove(); return; }
   more.insertAdjacentHTML('beforebegin', resultOrder().slice(from, to).map((i) => { const r = S.results[i]; return `<div class="tile ${i === S.selResult ? 'sel' : ''}" data-i="${i}" title="${esc(r.clip)} ${fmtFr(r.start, r.end)}">
     <canvas></canvas><div class="cap"><div class="top"><span class="rank">${i + 1}</span>${srcChip(r.source)}<span class="name">${q.mode === 'dupes' ? `${esc(shortName(r.q))} ↔ ` : ''}${esc(shortName(r))}</span><span class="rowacts">${resultActs()}</span></div>
-    <div class="sub">${sortNote(r)}${r.mirrored ? '<span>反転</span>' : ''}${q.mode !== 'trajectory' && q.mode !== 'filter' && !r.same_skeleton ? '<span>別骨格</span>' : ''}</div></div></div>`; }).join(''));
+    <div class="sub">${sortNote(r)}${r.mirrored ? '<span>反転</span>' : ''}${q.mode !== 'trajectory' && q.mode !== 'filter' && r.same_skeleton === false ? '<span>別骨格</span>' : ''}</div></div></div>`; }).join(''));
   tileState.n = to;
   $('tiles').querySelectorAll('.tile:not([data-seen])').forEach((el) => { el.dataset.seen = ''; tileState.obs.observe(el); });
   // 印は末尾に残し、見えたままなら次を足すよう観察し直す
@@ -2747,7 +2760,11 @@ function updateMapButtons() {
 function updateMapSel() {
   const ps = mapSelected(), box = $('mapSel');
   box.classList.toggle('hidden', !ps.length);
-  if (!ps.length) { MP.group = null; return; }
+  if (!ps.length) {                 // 選びを外したら、待っている・届く途中の群の情報を捨てる
+    MP.group = null; MP.groupSeq++; clearTimeout(MP.groupTimer);
+    $('mapSelRep').textContent = ''; $('mapSelTraits').textContent = '';
+    return;
+  }
   const dur = ps.reduce((a, p) => a + (p.c.duration || 0), 0) / ps.length;
   $('mapSelCount').innerHTML = `<b>${ps.length}</b> 本 ・ 平均 ${dur.toFixed(1)}s`;
   const cnt = new Map(); let none = 0;
@@ -2766,7 +2783,7 @@ function updateMapSel() {
   $('mapSelRep').textContent = ''; $('mapSelTraits').textContent = '';
   clearTimeout(MP.groupTimer);
   MP.groupTimer = setTimeout(() => api('map/group', { names: ps.map((p) => p.name) }).then((g) => {
-    if (seq !== MP.groupSeq) return;
+    if (seq !== MP.groupSeq || mapSelected().map((p) => p.name).join('\n') !== key) return;
     MP.group = { ...g, key }; renderMapGroup(); drawMap();
   }).catch(() => {}), 150);
 }
@@ -2784,7 +2801,8 @@ async function mapGroupSearch() {
   const g = await api('map/group', { names: ps.map((p) => p.name), search: true, top: 30 });
   await setResults({ mode: 'map', group: true, n: ps.length, spread: g.spread, desc: `分布マップで選んだ ${ps.length} 本に近いクリップ` }, g.results.map((x) => {
     const c = S.clipsByName.get(x.clip) || {};
-    return { clip: x.clip, source: c.source, local: c.local, file: c.file, start: c.start ?? 0, end: c.end ?? 0, start_sec: 0, end_sec: c.duration || 0, score: x.score, same_skeleton: true };
+    // 骨格が同じか: 選んだ群が 1 つの骨格だけのときはそれと比べ、混ざっているときは出さない（null）
+    return { clip: x.clip, source: c.source, local: c.local, file: c.file, start: c.start ?? 0, end: c.end ?? 0, start_sec: 0, end_sec: c.duration || 0, score: x.score, same_skeleton: x.same_skeleton ?? null };
   }));
   showTab('results');
 }
@@ -2823,7 +2841,7 @@ async function mapOutliers() {
   const d = MP.iso ? { results: MP.outliers } : await loadIsolation();
   await setResults({ mode: 'map', outliers: true, desc: 'ほかから離れたクリップ（外れ値の候補）' }, d.results.map((x) => {
     const c = S.clipsByName.get(x.clip) || {};
-    return { clip: x.clip, source: c.source, local: c.local, file: c.file, start: c.start ?? 0, end: c.end ?? 0, start_sec: 0, end_sec: c.duration || 0, score: x.score, reasons: x.reasons, hints: clipHints(c), same_skeleton: true };
+    return { clip: x.clip, source: c.source, local: c.local, file: c.file, start: c.start ?? 0, end: c.end ?? 0, start_sec: 0, end_sec: c.duration || 0, score: x.score, reasons: x.reasons, hints: clipHints(c), same_skeleton: null };
   }));
   showTab('results');
 }

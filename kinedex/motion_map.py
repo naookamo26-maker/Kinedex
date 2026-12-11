@@ -253,7 +253,7 @@ def group_profile(X, members, top=3):
     G = X[members]
     c = G.mean(axis=0)
     rep = int(members[np.argmin(((G - c) ** 2).sum(axis=1))])
-    spread = float(_dist(G, G)[np.triu_indices(len(G), 1)].mean()) if len(G) > 1 else 0.0
+    spread = _mean_pair_dist(G)
     sd = np.maximum(X.std(axis=0), 1e-6)
     z = (c - X.mean(axis=0)) / sd
     names = descriptor_names()
@@ -267,8 +267,39 @@ def group_scores(X, members):
     重心だけで比べると、いくつかのまとまりにまたがる群（同じ動作の別のスタイルなど）で、どのまとまりにも
     近くない「あいだ」のクリップが上に来る。一番近い 1 本だけだと、1 本に似たものばかりになる"""
     members = np.asarray(members, dtype=int)
-    d = np.sort(_dist(X, X[members]), axis=1)
-    return d[:, :max(1, (len(members) + 1) // 2)].mean(axis=1)
+    if not len(members):
+        raise ValueError("クリップを 1 本以上選んでください")
+    G = X[members]
+    k = max(1, (len(members) + 1) // 2)
+    out = np.empty(len(X))
+    for a, b in _blocks(len(X), len(G)):            # N×(選んだ数) を一度に持たない
+        d = _dist(X[a:b], G)
+        if k < d.shape[1]:
+            d = np.partition(d, k - 1, axis=1)[:, :k]
+        out[a:b] = np.sort(d, axis=1).mean(axis=1)  # 並べてから足す（ブロックに分けても同じ値になるように）
+    return out
+
+
+GROUP_BLOCK = 1 << 22     # 群の距離を、一度にこの要素数（float64 で 32MB）までに分けて計算する
+
+
+def _blocks(n, m, size=None):
+    """n 行 × m 列の距離を、行のブロック (a, b) に分ける"""
+    step = max(1, int((size or GROUP_BLOCK) // max(1, m)))
+    return [(a, min(n, a + step)) for a in range(0, n, step)]
+
+
+def _mean_pair_dist(G):
+    """メンバーどうしの距離の平均（i < j の組）。全部の組を一度に持たないよう、行のブロックずつ足す"""
+    n = len(G)
+    if n < 2:
+        return 0.0
+    total = 0.0
+    for a, b in _blocks(n, n):
+        d = _dist(G[a:b], G)
+        r = np.arange(a, b)[:, None]
+        total += float(d[np.arange(n)[None, :] > r].sum())
+    return total / (n * (n - 1) / 2)
 
 
 # ---- 外れ値の候補 -------------------------------------------------------------
