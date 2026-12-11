@@ -38,7 +38,9 @@ AI にデータを渡さず、手作りの特徴量と近傍検索・DTW・DP �
   - 体格 L: ハブから脚の先までの骨の道のりの中央値（脚 = 最初の姿勢で体の下のほうにある末端。脚が無ければ全末端の中央値）。
     速さ・高さはすべて L で割る（体の大きさをそろえる。腕・首・耳の数で物差しが変わらないよう、脚を基準にする）。
   - 左右: 名前（_L/_R など）→ 無ければ「同じ形の枝の組」から推定。左右の組から正面方向を毎フレーム求める。
-  - 下の末端（脚）/ 上の末端（腕・頭・尾）: クリップの中での高さで分ける。
+  - 下の末端（脚）/ 上の末端（腕・頭・尾）: クリップの中での高さで分ける。地面の近くにあるだけの骨（予備の骨・小物・
+    裾など）は脚にしない: 名前（NOT_LEG_WORDS）、地面に置かれた骨（root など）から生えている、左右の対が無い、
+    関節の無い棒、ほかの脚が動いても動かない、を組み合わせて外す（_screen_legs）。
   - 接地: 足の骨の高さ（クリップの中で一番低いあたり）を引いてから判定する（つま先の骨が無い骨格のため）。
   - その場で足踏みするアニメ（ルートが進まない）は、着いた足が後ろへ流れる速さを「移動」とみなす。
   - IK・コントロール用の骨は名前で外す（DEFAULT_IGNORE）。メッシュやスキンの情報は使わない（骨だけの FBX でよい）。
@@ -94,7 +96,8 @@ except ImportError:
         import fbx_reader
 
 INDEX_VERSION = 2          # 2: 特徴量を features.npz の 1 ファイルにまとめる（1: clips/*.npz も読める）
-FEATURE_VERSION = 5          # 5: 腕の左右（左右で違う骨が末端になるとき）、地面に垂れる尾を脚にしない、末端までの道のり（reach）
+FEATURE_VERSION = 6          # 6: 地面の近くにあるだけの骨（予備の骨など）を脚にしない
+                             # 5: 腕の左右（左右で違う骨が末端になるとき）、地面に垂れる尾を脚にしない、末端までの道のり（reach）
                              # 4: ハブの選び方（道のりの合計が同じ骨は根元に近いほう）、脚の長さ（leg_chain）、名前の左右
 SAMPLE_FPS = 30.0
 PREVIEW_TOL = 0.02         # プレビューの骨の位置を間引くときの許す誤差（×L）。速い動きほどキーが多く残る
@@ -212,6 +215,78 @@ def _drop_center_legs(legs, side):
     return legs
 
 
+# 脚らしさの確かめ（地面の近くにあるだけの骨を脚にしない）
+# 名前のこの語（骨の名前を _ . - 空白・数字・大文字の境目で切った語）が、末端から体につながるまでの骨にあれば脚にしない
+NOT_LEG_WORDS = {"dummy", "aux", "spare", "prop", "props", "weapon", "wpn", "attach", "attachment", "socket", "slot",
+                 "null", "locator", "footstep", "footsteps", "cam", "camera", "fx", "effect", "sword", "shield",
+                 "gun", "bag", "cape", "cloak", "skirt", "robe", "coat", "cloth", "dress", "hair", "tail", "rope",
+                 "chain", "belt", "sash", "ribbon", "string"}
+# 名前のこの語が末端の骨か、体につながるまでの骨にあれば脚らしい（弱い疑いを打ち消す）
+LEG_WORDS = {"leg", "legs", "foot", "feet", "toe", "toes", "ankle", "knee", "thigh", "calf", "shin", "heel",
+             "paw", "hoof", "hooves", "upleg", "uplegs"}
+LEG_GROUNDED = 0.15        # 体とつながる骨がこの高さ（×ハブの高さ）より低いなら、地面に置かれた骨の子（root の子など）
+LEG_ACTIVE = 0.15          # 体とつながる骨から見た先の動きの幅（×L）。これ以上なら「動く」
+LEG_SEG_MIN = 0.04         # 骨の数を数えるときの、骨の長さの下限（×骨格の大きさ。付け根のずれ・末端の骨は数えない）
+
+
+def _name_words(name):
+    """骨の名前 → 小文字の語の集まり（mixamorig:LeftToeBase → mixamorig, left, toe, base）"""
+    out = set()
+    for t in re.split(r"[_\.\-:\s\d|]+", name):
+        for w in re.findall(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+", t):
+            out.add(w.lower())
+        if t:
+            out.add(t.lower())
+    return out
+
+
+def _screen_legs(body, cands, grounded=(), active=None):
+    """脚の候補（地面の近くにある末端）から、脚らしくないものを外す。戻り値: (残す候補, {外した末端: 理由})。
+    強い疑い（1 つで外す）: 名前（NOT_LEG_WORDS）、地面に置かれた骨（root など）から生えている（grounded）。
+    弱い疑い（2 つで外す）: 左右の対が無い（対になった候補が 2 本以上あるとき）、
+      体から地面まで関節の無い棒（骨 2 本以下で 1 本が 7 割以上。ほかの候補 2 本以上が 3 本以上の骨の鎖のとき。
+      これは 2 つ分に数える）、
+      動かない（active。ほかの候補が動くクリップで、体につながる骨から見てほとんど動かない）。
+    脚らしい名前（LEG_WORDS）なら弱い疑いは数えない。全部外れるなら、名前で外したもの以外を残す。"""
+    cands = list(cands)
+    if len(cands) < 2:
+        return cands, {}
+    strong = {}
+    for e in cands:
+        w = body.not_leg_word.get(e)
+        if w:
+            strong[e] = "名前（%s）" % w
+        elif e in grounded:
+            strong[e] = "地面に置かれた骨から生えている"
+    rest = [e for e in cands if e not in strong]
+    partner = {}
+    for a, b in body.pairs:
+        partner[a], partner[b] = b, a
+    paired = [e for e in rest if partner.get(e) in rest]
+    chain_ok = [e for e in rest if body.leg_segments.get(e, 0) >= 3]
+    moving = [e for e in rest if active is not None and active.get(e)]
+    weak = {}
+    for e in rest:
+        if body.leg_word.get(e):
+            continue
+        why = []
+        if e not in paired and len(paired) >= 2:
+            why.append("左右の対が無い")
+        if body.leg_stick.get(e) and len([o for o in chain_ok if o != e]) >= 2:
+            # ほかの脚が関節のある鎖なのに、体から地面まで関節の無い棒: これだけで外す（2 つ分に数える）
+            why += ["体から地面まで骨 %d 本の棒（ほかの脚は 3 本以上）" % body.leg_segments.get(e, 0)] * 2
+        if active is not None and not active.get(e) and any(o != e for o in moving):
+            why.append("ほかの脚が動いても動かない")
+        if len(why) >= 2:
+            weak[e] = "・".join(dict.fromkeys(why))
+    drop = dict(strong, **weak)
+    keep = [e for e in cands if e not in drop]
+    if not keep:                       # 全部外れる（骨がみな root の下に並ぶ骨格など）なら、名前で外したもの以外を残す
+        keep = [e for e in cands if not body.not_leg_word.get(e)] or cands
+        drop = {e: r for e, r in drop.items() if e not in keep}
+    return keep, drop
+
+
 # =============================================================================
 #  骨格の自動解析（Maya・名前に非依存）
 # =============================================================================
@@ -315,6 +390,7 @@ class Body(object):
         # 体格 L: 脚（最初の姿勢で体の下のほうにある末端）があれば、ハブから脚の先までの道のりの中央値。
         # 腕・首・耳などの数で物差しが変わらないようにする（人と四足で同じ物差しになる）。脚が無ければ、全末端の中央値のまま。
         self.L_all = self.L
+        self._leg_shape(P)
         self.rest_legs = self._rest_legs(P)
         if self.rest_legs:
             self.L = max(float(np.median([self.pathdist(self.hub, e) for e in self.rest_legs])), 1e-6)
@@ -333,7 +409,40 @@ class Body(object):
         if span < 0.3 * self.L_all:          # ハブが地面の近く（ヘビ・平たい体など）なら脚は無いとみなす
             return []
         legs = [e for e in self.effectors if low[e] - h0 < 0.35 * span]
+        grounded = {e for e in legs if self.leg_attach.get(e) is not None
+                    and h[self.leg_attach[e]] - h0 < LEG_GROUNDED * span}
+        legs, self.rest_not_legs = _screen_legs(self, legs, grounded)
         return _drop_center_legs(legs, self.side)
+
+    def _leg_shape(self, P):
+        """末端ごとに、体とつながる骨（ほかの末端と分かれる骨）・そこから末端の一番低い骨までの骨の数・名前の手がかり。"""
+        u = self.up
+        effs = set(self.effectors)
+        self.leg_attach, self.leg_low, self.leg_segments, self.leg_stick = {}, {}, {}, {}
+        self.not_leg_word, self.leg_word = {}, {}
+        self.rest_not_legs = {}
+        for e in self.effectors:
+            a = self.parent[e]
+            while a is not None and not any(d in effs and d != e for d in self.desc[a]):
+                a = self.parent[a]
+            self.leg_attach[e] = a
+            stem, q = [], e
+            while q is not None and q != a:
+                stem.append(q)
+                q = self.parent[q]
+            low = min(self.members[e], key=lambda m: float(np.dot(P[m], u)))
+            self.leg_low[e] = low
+            segs, q = [], low
+            while q is not None and q != a and self.parent[q] is not None:
+                segs.append(self.cum[q] - self.cum[self.parent[q]])
+                q = self.parent[q]
+            n = sum(1 for x in segs if x > LEG_SEG_MIN * self.size)
+            self.leg_segments[e] = n
+            # 関節の無い棒: 骨が 2 本以下で、1 本が全体の 7 割以上（棒の先の短い骨だけを足したもの）
+            self.leg_stick[e] = bool(segs) and n <= 2 and max(segs) >= 0.7 * sum(segs)
+            neg = sorted(set().union(*[_name_words(k) for k in stem]) & NOT_LEG_WORDS)
+            self.not_leg_word[e] = neg[0] if neg else None
+            self.leg_word[e] = bool(set().union(*[_name_words(k) for k in stem + self.members[e]]) & LEG_WORDS)
 
     @staticmethod
     def _depth(k, par):
@@ -507,6 +616,8 @@ class Body(object):
         for e in self.effectors:
             lines.append("  %-30s %s  骨 %d 本をまとめる / ハブからの道のり %.2f L"
                          % (e, self.side[e], len(self.members[e]), self.pathdist(self.hub, e) / self.L))
+        if self.rest_not_legs:
+            lines.append("脚にしなかった末端: " + ", ".join("%s（%s）" % kv for kv in self.rest_not_legs.items()))
         lines.append("左右の組: " + (", ".join("%s / %s" % p for p in self.pairs) or "なし（正面はファイルの軸に固定）")
                      + ("（名前から）" if self.named_sides else ""))
         return "\n".join(lines)
@@ -521,6 +632,29 @@ def _median_filter_bool(x, k=3):
     pad = np.concatenate([x[:1].repeat(k // 2, 0), x, x[-1:].repeat(k // 2, 0)]).astype(int)
     s = sum(pad[i:i + len(x)] for i in range(k))
     return s * 2 > k
+
+
+def _leg_motion(body, P, h, g, hub_h, fwd, left, cands):
+    """脚の候補の、クリップの中での確かめ: (地面に置かれた骨から生えている候補, {候補: 動くか})。
+    地面に置かれた骨: ハブが高いフレームで、体とつながる骨の高さの中央値がハブの高さの LEG_GROUNDED 倍より低い。
+    動くか: 体とつながる骨から見た先の位置（体の向きが基準）の幅が LEG_ACTIVE×L 以上。"""
+    L = body.L
+    up_fr = hub_h > 0.4 * L
+    grounded, active = set(), {}
+    u = body.up
+    for e in cands:
+        a = body.leg_attach.get(e)
+        if a is None:
+            active[e] = True
+            continue
+        ia, il = body.idx[a], body.idx[body.leg_low[e]]
+        if up_fr.any() and np.median(h[up_fr, ia] - g) < LEG_GROUNDED * np.median(hub_h[up_fr]):
+            grounded.add(e)
+        d = P[:, il] - P[:, ia]
+        rel = np.stack([np.einsum("ti,ti->t", d, fwd), d @ u, np.einsum("ti,ti->t", d, left)], axis=1)
+        span = np.percentile(rel, 95, axis=0) - np.percentile(rel, 5, axis=0)
+        active[e] = bool(span.max() > LEG_ACTIVE * L)
+    return grounded, active
 
 
 def compute_features(body, P, fps, ground="auto"):
@@ -562,7 +696,11 @@ def compute_features(body, P, fps, ground="auto"):
     lower = near >= 0.2
     if not lower.any() and med_hub > 0.2 * L:
         lower = np.median(lh, axis=0) < 0.25 * med_hub
-    keep = set(_drop_center_legs([e for e, m in zip(body.effectors, lower) if m], body.side))
+    cands = [e for e, m in zip(body.effectors, lower) if m]
+    not_legs = {}
+    if len(cands) >= 2 and hasattr(body, "leg_attach"):
+        cands, not_legs = _screen_legs(body, cands, *_leg_motion(body, P, h, g, hub_h, fwd, left, cands))
+    keep = set(_drop_center_legs(cands, body.side))
     lower = np.array([e in keep for e in body.effectors], dtype=bool)
     # 足の骨の高さを引く（つま先の骨が無い骨格では、足首が地面から浮いたまま接地する）。
     # 動きから見積もるので、短すぎる区間（人形のポーズなど）では見積もらない。
@@ -641,7 +779,7 @@ def compute_features(body, P, fps, ground="auto"):
     F = np.clip(F, -30.0, 30.0)
     detail = np.stack([fx, uz, ly], axis=2).reshape(T, 3 * E) / L
     return {"F": F.astype(np.float32), "detail": detail.astype(np.float32), "contacts": contacts,
-            "lower": lower, "leg_len": leg_len, "ground": g}
+            "lower": lower, "leg_len": leg_len, "ground": g, "not_legs": not_legs}
 
 
 def mirror_features(F):
@@ -761,6 +899,8 @@ def extract_clip(sk, name, ignore=DEFAULT_IGNORE, extra_meta=None, include=()):
         # 骨盤から末端までの骨の道のり（×L）。接続候補で、腕・脚の長さの違う骨格の姿勢をそろえるのに使う（transition.py）
         "reach": [round(float(body.pathdist(pel_top, e)) / body.L, 5) for e in body.effectors],
     }
+    if fe.get("not_legs"):               # 地面の近くにあったが脚にしなかった末端と、その理由
+        meta["not_legs"] = dict(fe["not_legs"])
     meta.update(extra_meta or {})
     clip = Clip(name, meta, fe["F"], fe["detail"], fe["contacts"], sk["src_frames"], pelvis)
     clip.body = body
@@ -2238,6 +2378,8 @@ def main(argv=None):
         c = clip_from_fbx(a.fbx, prefix=a.prefix)
         print(c.body.describe())
         print("脚（下の末端）: " + (", ".join(e for e, l in zip(c.meta["effectors"], c.meta["lower"]) if l) or "なし"))
+        if c.meta.get("not_legs"):
+            print("脚にしなかった末端: " + ", ".join("%s（%s）" % kv for kv in c.meta["not_legs"].items()))
         return
     idx = MotionIndex(a.index)
     if a.cmd == "info":
