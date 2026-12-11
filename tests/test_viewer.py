@@ -244,7 +244,7 @@ class ViewerApiTest(unittest.TestCase):
         # 一覧: 名前の一部・骨格の区分で絞り、limit・offset で区切る
         cl = self.api("agent/clips?q=WALK")
         self.assertEqual(sorted(c["name"] for c in cl["clips"]), ["heroA/walk.fbx", "heroB/walk.fbx", "quad/walk.fbx"])
-        self.assertEqual(set(cl["clips"][0]), {"name", "file", "take", "start", "end", "fps", "duration", "body_type", "tags"})
+        self.assertEqual(set(cl["clips"][0]), {"name", "file", "take", "start", "end", "fps", "duration", "body_type", "skeleton", "tags"})
         hum = self.api("agent/clips?body_type=humanlike")["clips"]
         self.assertNotIn("quad/walk.fbx", [c["name"] for c in hum])
         page = self.api("agent/clips?limit=3&offset=2")
@@ -357,9 +357,78 @@ class ViewerApiTest(unittest.TestCase):
         self.assertIn("error", self.api("agent/ui/select", {"rank": 0}, ok=False))
         # サーバーが起動し直したとき（画面の番号のほうが大きい）は、今の番号だけをすぐ返す
         self.assertEqual(self.api("ui/poll?page=%s&after=9999" % page)["commands"], [])
+        # つなぎの列: 画面が知らせた結果・列をもとに、足せるか・列があるかを確かめてから送る
+        self.assertIn("error", self.api("agent/ui/chain/add", {"rank": 1}, ok=False))      # 接続の結果が出ていない
+        self.assertIn("error", self.api("agent/ui/chain/play", {}, ok=False))              # 列が無い
+        self.assertEqual(self.call("/api/agent/ui/chain/foo", {})[0], 400)
+        st = {"query": {"mode": "transition", "direction": "next", "clip": "heroA/walk.fbx"},
+              "results": [{"rank": 1, "clip": "heroA/run.fbx", "matched": True}, {"rank": 2, "clip": "quad/walk.fbx", "matched": False}]}
+        self.api("ui/report", {"page": page, "state": st})
+        self.assertIn("error", self.api("agent/ui/chain/add", {"rank": 2}, ok=False))      # 並べるだけの候補
+        self.assertIn("error", self.api("agent/ui/chain/add", {"rank": 9}, ok=False))
+        seq = self.api("ui/poll?page=%s&after=-1" % page)["seq"]
+        self.assertTrue(self.api("agent/ui/chain/add", {"rank": 1})["sent"])
+        st["chain"] = [{"clip": "heroA/walk.fbx", "start": 0, "end": 120}, {"clip": "heroA/run.fbx", "start": 0, "end": None}]
+        self.api("ui/report", {"page": page, "state": st})
+        r = self.api("agent/ui/chain/next", {"top": 3, "frame": 60})               # 列の最後（run）の 60 f から続きを探す
+        self.assertTrue(r["results"])
+        self.assertTrue(all(x["query_src_frame"] == 60 for x in r["results"]))
+        for op in ("play", "pop", "clear"):
+            self.api("agent/ui/chain/" + op, {})
+        cmds = self.api("ui/poll?page=%s&after=%d" % (page, seq))["commands"]
+        self.assertEqual([c["type"] for c in cmds], ["chain_add", "chain_next", "chain_play", "chain_pop", "chain_clear"])
+        self.assertEqual(cmds[1]["params"], {"top": 3, "frame": 60, "clip": "heroA/run.fbx", "direction": "next"})
         # 画面を閉じると、つながっていない状態に戻る
         self.api("ui/bye", {"page": page})
         self.assertFalse(self.api("agent/ui")["connected"])
+
+    def test_agent_ui_controls(self):
+        """画面の操作（再生・結果の見せ方・ライブラリ・分布マップなど）と、API で変えたときの画面への知らせ"""
+        page = "ctlpage"
+        seq = self.api("ui/poll?page=%s&after=-1" % page)["seq"]
+        ok = [("play", {"speed": 2, "playing": True}), ("frame", {"step": -1}), ("frame", {"to": "end"}),
+              ("range", {"start": 10, "end": 30}), ("range", {"clear": True}), ("preview", {"anchor": "hub", "blend": 0.4}),
+              ("results", {"sort": "duration", "desc": False}), ("results", {"tiles": True}), ("history", {"step": -1}),
+              ("saved", {"kind": "history", "n": 1}), ("library", {"kind": "body", "value": "humanlike"}),
+              ("library", {"kind": "src", "value": ""}), ("map", {"select": ["heroA/walk.fbx"], "similar": True}),
+              ("review", {}), ("reference", {"path": os.path.join(self.anims, "heroA", "walk.fbx")})]
+        for op, body in ok:
+            self.assertTrue(self.api("agent/ui/" + op, body)["sent"], op)
+        cmds = self.api("ui/poll?page=%s&after=%d" % (page, seq))["commands"]
+        self.assertEqual([(c["type"], c["op"]) for c in cmds], [("control", op) for op, _ in ok])
+        self.assertEqual(cmds[0]["params"], {"speed": "2", "playing": True})          # 画面の選択肢の値にそろえる
+        self.assertEqual(cmds[11]["params"], {"kind": None, "value": "", "index": ""})  # インデックスで絞るのは index
+        bad = [("play", {}), ("play", {"speed": 3}), ("frame", {}), ("frame", {"frame": 1, "step": 1}), ("frame", {"to": "mid"}),
+               ("range", {"start": 1}), ("preview", {"anchor": "nose"}), ("preview", {"blend": 0.3}), ("results", {}),
+               ("results", {"sort": "name"}), ("history", {}), ("saved", {"n": 0}), ("library", {"kind": "folder"}),
+               ("library", {"kind": "tag"}), ("library", {"kind": "body", "value": "robot"}), ("map", {"select": "a"}),
+               ("reference", {"path": os.path.join(self.tmp, "none.fbx")})]
+        for op, body in bad:
+            self.assertIn("error", self.api("agent/ui/" + op, body, ok=False), (op, body))
+        # 軌跡の検索: 要約を返し、画面にも送る
+        r = self.api("agent/ui/search/trajectory", {"points": [[0.3, 1.2, -0.3], [0.5, 1.5, -0.3], [0.3, 1.8, -0.3]],
+                                                    "part": "upper", "side": "R", "top": 3})
+        self.assertTrue(r["results"] and r["ui"]["sent"])
+        self.assertIn("effector", r["results"][0])
+        # 重複の検出: 裏で始め、画面に結果を出させる
+        r = self.api("agent/ui/dupes", {})
+        self.assertEqual(r["job"]["kind"], "重複の検出")
+        self.assertIsNone(self.wait_job()["error"])
+        self.httpd.app.dupe_result = None            # test_dupes は「まだ探していない」から始めるので戻す
+        # API で中身を変えると、画面に知らせる（変えたのが画面自身なら、その番号を付ける）
+        seq = self.api("ui/poll?page=%s&after=-1" % page)["seq"]
+        self.api("tags/add", {"clip": "heroA/run.fbx", "tag": "notify_t", "start": 0, "end": 10})
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        c.request("POST", "/api/collections/add", json.dumps({"clip": "heroA/run.fbx", "start": 0, "end": 10}),
+                  {"Host": "127.0.0.1:%d" % self.port, "Content-Type": "application/json", "X-Kinedex-Page": page})
+        self.assertEqual(c.getresponse().status, 200)
+        c.close()
+        self.api("search/similar", {"clip": "heroA/run.fbx", "top": 2})                 # 検索は中身を変えないので知らせない
+        cmds = self.api("ui/poll?page=%s&after=%d" % (page, seq))["commands"]
+        self.assertEqual([(x["type"], x["what"], x["from"]) for x in cmds], [("refresh", "tags", None), ("refresh", "collections", page)])
+        self.api("tags/remove", {"clip": "heroA/run.fbx", "tag": "notify_t"})
+        self.api("collections/remove", {"clip": "heroA/run.fbx", "start": 0})
+        self.api("ui/bye", {"page": page})
 
     def test_search_poses(self):
         r = self.api("search/poses", {"clip": "heroA/jump.fbx", "frames": [10, 30], "top": 5})

@@ -29,7 +29,7 @@
 - PySide6 を使うのは `viewer/app.py` だけにする。無ければブラウザで開けるようにしておく。
 - 画面の文字は少なく。説明はボタンのツールチップ（title）と操作方法（F1、`index.html` の `#help`）に置き、画面には常に出さない。色・余白は `style.css` の CSS 変数を使う。
 - キー操作やボタンを足したら、操作方法（F1）と README の「操作」も合わせて直す。
-- AI エージェント向けの API（`server.py` の `/api/agent/…`・`/api/agent/ui…`、画面側は `app.js` の `uiSnapshot`・`uiCommand`・`applyAgentParams`）も保守する。画面の機能（検索の種類・条件・結果の項目・選択の状態など）を変えたら、エージェントからも同じことができるように `/api/agent/…` と画面との連動を直し、`docs/api.md` と `tests/test_viewer.py` の `test_agent_api`・`test_agent_ui` も合わせて直す。
+- AI エージェント向けの API（`server.py` の `/api/agent/…`・`/api/agent/ui…`、画面側は `app.js` の `uiSnapshot`・`uiCommand`・`uiControl`・`uiRefresh`・`applyAgentParams`）も保守する。画面の機能（検索の種類・条件・結果の項目・選択の状態など）を変えたら、エージェントからも同じことができるように `/api/agent/…` と画面との連動を直し、`docs/api.md` と `tests/test_viewer.py` の `test_agent_api`・`test_agent_ui`・`test_agent_ui_controls` も合わせて直す。API で中身を変える新しいルートを足したら、`server.py` の `UI_CHANGES` にも足す（開いている画面が追いつくように）。
 
 ## バージョンを上げる
 

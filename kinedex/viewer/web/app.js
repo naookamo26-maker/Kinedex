@@ -2,6 +2,7 @@
 import * as THREE from './vendor/three.module.min.js';
 
 const $ = (id) => document.getElementById(id);
+const UI_PAGE = Math.random().toString(36).slice(2, 12);     // このページの番号（エージェントとの連動。docs/api.md）
 // 専用ウィンドウ（PySide6 の Qt WebEngine）では、ツール名はタイトルバーに出るので上のバーには出さない
 if (/QtWebEngine/.test(navigator.userAgent)) document.documentElement.classList.add('app');
 const SIDE_COLOR = { L: 0x4aa3ff, R: 0xff5a5a, C: 0xffd24a };
@@ -12,7 +13,8 @@ const SCORE_TIP = '上ほど似ています。バーは、この結果の中で�
 //  API
 // ---------------------------------------------------------------------------
 async function api(route, body) {
-  const opt = body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
+  // X-Kinedex-Page: 自分で変えたものの知らせ（ui/poll の refresh）を、自分では無視するため
+  const opt = body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Kinedex-Page': UI_PAGE }, body: JSON.stringify(body) };
   const b = busyStart(busyLabel(route, body));
   try {
     const res = await fetch('/api/' + route, opt);
@@ -939,10 +941,11 @@ async function chainAdd(i) {
   await chainSearch(false);
 }
 // 列の最後のクリップの続きを探す（［今のフレームでつなぐ］なら、最後の区間の今のフレームから）
-function chainSpec(atCur = $('transAtCur').checked) {
+// frame（最後のクリップの元のフレーム番号）を渡すと、そこからつなぐ（エージェントから）
+function chainSpec(atCur = $('transAtCur').checked, frame = null) {
   const last = S.chain.segs[S.chain.segs.length - 1], m = S.motions.get(last.clip);
-  let f = null;
-  if (atCur) {
+  let f = frame;
+  if (atCur && f == null) {
     const L = S.joined?.layers?.[S.joined.layers.length - 1];
     if (!S.cur?.chainView || !L || S.t < L.start) throw new Error('列の最後のクリップ（橙）の中のフレームを選んでください');
     f = m.src[Math.min(m.T - 1, last.from + Math.round(S.t - L.start))];
@@ -1001,15 +1004,18 @@ function renderChain() {
 }
 $('btnChainPlay').onclick = () => guard(() => openChain());
 $('btnChainNext').onclick = () => guard(() => chainSearch());
-$('btnChainPop').onclick = () => guard(async () => {
+// 列の最後を外す（2 本より少なくなったら列を消す）
+async function chainPop() {
   if (!S.chain) return;
   S.chain.segs.pop();
   S.chain.segs[S.chain.segs.length - 1].to = null;
-  if (S.chain.segs.length < 2) { S.chain = null; S.useChain = false; renderChain(); renderQueryDesc(); return; }
+  if (S.chain.segs.length < 2) { chainClear(); return; }
   renderChain();
   await openChain(true);
-});
-$('btnChainClear').onclick = () => { S.chain = null; S.useChain = false; renderChain(); renderQueryDesc(); };
+}
+function chainClear() { S.chain = null; S.useChain = false; renderChain(); renderQueryDesc(); }
+$('btnChainPop').onclick = () => guard(chainPop);
+$('btnChainClear').onclick = chainClear;
 // 基準・ブレンド・位置合わせを変えたら、開いているつないだプレビューを作り直す
 for (const id of ['transAnchor', 'transBlend', 'transAlign']) $(id).addEventListener('change', () => {
   if (!S.joined) return;
@@ -3292,7 +3298,7 @@ async function searchByReference(r) {
   const tiles = $('optTiles').checked;
   await refreshState();
   await openClip(r.name);
-  await setResults(null, [], { view: false });
+  await setResults(null, [], { view: false, nav: false });
   if (tiles) $('optTiles').checked = true;
   if (mode() !== 'transition') document.querySelector('input[name=mode][value=similar]').checked = true;   // 接続を選んでいれば、つながる候補を探す
   await onModeChanged();
@@ -3315,7 +3321,7 @@ window.addEventListener('drop', (e) => {
     const b = busyStart('FBX を読んでいます');
     let res, r;
     try {
-      res = await fetch('/api/upload_fbx?' + qs({ name: files[0].name }), { method: 'POST', body: files[0] });
+      res = await fetch('/api/upload_fbx?' + qs({ name: files[0].name }), { method: 'POST', body: files[0], headers: { 'X-Kinedex-Page': UI_PAGE } });
       r = await res.json().catch(() => ({ error: 'サーバーの応答が読めません' }));
     } finally { busyEnd(b); }
     if (!res.ok || r.error) throw new Error(r.error || res.statusText);
@@ -3956,7 +3962,6 @@ document.querySelectorAll('[data-fold] .fold').forEach((b) => (b.onclick = (e) =
 // ---------------------------------------------------------------------------
 //  AI エージェントとの連動（docs/api.md）。今の選択をサーバーに知らせ、エージェントからの命令（開く・検索・選ぶ）を待つ
 // ---------------------------------------------------------------------------
-const UI_PAGE = Math.random().toString(36).slice(2, 12);
 const rnd = (v, n = 4) => (typeof v === 'number' ? +v.toFixed(n) : v ?? null);
 function uiSnapshot() {
   let clip = null, frame = null;
@@ -3974,17 +3979,33 @@ function uiSnapshot() {
     mode: mode(),
     query: qd,
     results: S.results.slice(0, 50).map((r, i) => ({ rank: i + 1, clip: r.clip, start: rnd(r.start), end: rnd(r.end),
-      ...(r.cost != null ? { cost: rnd(r.cost) } : { score: rnd(r.score) }), ...(r.src_frame != null ? { src_frame: rnd(r.src_frame) } : {}) })),
+      ...(r.cost != null ? { cost: rnd(r.cost), matched: !!r.matched } : { score: rnd(r.score) }), ...(r.src_frame != null ? { src_frame: rnd(r.src_frame) } : {}) })),
     result_count: S.results.length,
     selected: S.selResult >= 0 ? S.selResult + 1 : null,
+    chain: S.chain ? S.chain.segs.map((sg) => {
+      const m = S.motions.get(sg.clip), f = (x) => (x == null ? null : m ? rnd(m.src[Math.min(m.T - 1, x)]) : x);
+      return { clip: sg.clip, start: f(sg.from), end: f(sg.to) };
+    }) : null,
+    command: uiDone,
+    playback: { speed: +$('speed').value, loop: $('optLoop').checked },
+    preview: { anchor: $('transAnchor').value, blend: +$('transBlend').value, align: $('transAlign').checked },
+    sort: SORT.key ? { key: SORT.key, desc: SORT.desc } : null,
+    tiles: $('optTiles').checked,
+    history: { pos: S.nav.pos + 1, length: S.nav.list.length },
+    library: { kind: SHELF.kind, value: SHELF.kind === 'name' ? null : SHELF.value || null, name: $('filterText').value || null, index: SCOPE.src || null },
+    map: { open: !!MP.open, selected: [...MP.sel].slice(0, 200) },
+    searches: {
+      saved: SH.saved.map((h, i) => ({ n: i + 1, name: h.name || null, label: h.label || null, results: h.n ?? null, ok: forThisIndex(h) })),
+      history: SH.history.slice(0, 30).map((h, i) => ({ n: i + 1, label: h.label || null, results: h.n ?? null, ok: forThisIndex(h) })),
+    },
   };
 }
 let uiLast = '', uiLastAt = 0;
-async function uiReport() {
+async function uiReport(force = false) {
   let st;
   try { st = JSON.stringify(uiSnapshot()); } catch (e) { return; }
   const now = Date.now();
-  if (st === uiLast || (S.playing && now - uiLastAt < 1000)) return;    // 再生中は 1 秒に 1 回まで
+  if (st === uiLast || (!force && S.playing && now - uiLastAt < 1000)) return;    // 再生中は 1 秒に 1 回まで
   uiLast = st; uiLastAt = now;
   try {
     await fetch('/api/ui/report', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: `{"page":${JSON.stringify(UI_PAGE)},"state":${st}}` });
@@ -3992,14 +4013,14 @@ async function uiReport() {
 }
 // エージェントの検索の引数を検索バーと［詳細］に写す（画面から検索したときと同じく、履歴・結果の一覧・比較に出し、
 // 写した条件で検索するので「条件が変わっています」にもならない）。指定の無いものは既定に戻す
-function applyAgentParams(kind, p) {
+function applyAgentParams(kind, p, { chain = false } = {}) {
   document.querySelector(`input[name=mode][value=${kind}]`).checked = true;
   if (kind === 'transition') {
     document.querySelector(`input[name=transDir][value=${p.direction === 'prev' ? 'prev' : 'next'}]`).checked = true;
     $('transAtCur').checked = p.frame != null;
     $('transAnywhere').checked = !!p.anywhere;
   }
-  if (kind === 'similar' || kind === 'transition') {
+  if ((kind === 'similar' || kind === 'transition') && !chain) {
     setOrigin({ clip: p.clip, range: p.start != null && p.end != null ? [+p.start, +p.end] : null, frame: p.frame ?? null });
     S.originLive = false;
   }
@@ -4031,7 +4052,131 @@ function applyAgentParams(kind, p) {
   }
   renderPins();
 }
+// API でほかから（エージェントやスクリプト）中身が変わったとき、表示を合わせる
+async function uiRefresh(what) {
+  if (what === 'index') {
+    await afterIndexChange();
+    toast('インデックスが変わりました（エージェント・スクリプトから）', false, 2500);
+  } else if (what === 'job') {
+    await refreshState();          // 裏の処理が始まっていれば、進み具合を出して終わるまで追う
+  } else if (what === 'tags') {
+    await refreshState(); await loadTags();
+    if (S.query?.mode === 'shelf' || SHELF.kind === 'tag') refreshShelfResults();
+  } else if (what === 'collections') {
+    await loadCollections();
+  } else if (what === 'map') {
+    MP.data = null; if (MP.open) await loadMap();
+  } else {
+    await refreshState(); renderInfo();
+    if (SHELF.kind === 'body' || SHELF.kind === 'skel') await showShelf();
+  }
+}
+function agentTrajectory(p) {
+  document.querySelector('input[name=mode][value=trajectory]').checked = true;
+  const part = `${p.part || 'upper'}:${p.side || 'any'}`;
+  if (![...$('trajPart').options].some((o) => o.value === part)) throw new Error(`エージェント: 軌跡の部位 ${part} は画面で選べません`);
+  $('trajPart').value = part;
+  $('trajView').value = p.view || 'front';
+  const dur = p.duration || [0.2, 2.0];
+  $('trajDurMin').value = dur[0]; $('trajDurMax').value = dur[1];
+  $('trajPos').checked = p.position ?? true;
+}
+function agentTrajectoryDraw(points) {
+  if (!S.doll) throw new Error('エージェント: 人形が作れませんでした');
+  const hub = dollP(S.doll.hub).toArray(), L = S.doll.L || 1;
+  S.traj = { points: points.map(([f, u, l]) => [hub[0] + l * L, hub[1] + u * L, hub[2] + f * L]), hub, L, view: $('trajView').value, plane: strokePlane() };
+  updateTrajLine();
+}
+// 画面の操作（再生・結果の見せ方・ライブラリ・分布マップなど）。c.op で分ける
+async function uiControl(c) {
+  const p = c.params || {};
+  switch (c.op) {
+    case 'play':
+      if (p.speed != null) $('speed').value = String(p.speed);
+      if (p.loop != null) $('optLoop').checked = !!p.loop;
+      if (p.playing != null) { if (!S.cur) throw new Error('エージェント: 再生するクリップがありません'); setPlaying(!!p.playing); }
+      return;
+    case 'frame':
+      if (!S.cur) throw new Error('エージェント: クリップを開いていません');
+      setPlaying(false);
+      if (p.to === 'start') setT(0);
+      else if (p.to === 'end') setT(S.cur.T - 1);
+      else if (p.step != null) step(+p.step);
+      else if (p.frame != null) {
+        if (S.joined) throw new Error('エージェント: つないだプレビューでは frame ではなく step・to で動かしてください');
+        setT(srcToIdx(S.cur, +p.frame));
+      }
+      return;
+    case 'range':
+      if (!S.cur) throw new Error('エージェント: クリップを開いていません');
+      setRange(p.clear ? null : [+p.start, +p.end]);
+      return;
+    case 'preview':
+      if (p.anchor != null) $('transAnchor').value = p.anchor;
+      if (p.blend != null) $('transBlend').value = String(p.blend);
+      if (p.align != null) $('transAlign').checked = !!p.align;
+      if (p.anchor != null || p.blend != null || p.align != null) $('transAnchor').dispatchEvent(new Event('change'));
+      if (p.close && (S.compare || S.joined)) $('btnEndCompare').click();
+      return;
+    case 'results':
+      if (p.sort !== undefined) {
+        if (p.sort && !canSort()) throw new Error('エージェント: この結果は並べ替えられません');
+        setSort(p.sort || '', p.desc);
+      }
+      if (p.tiles != null) setTiles(!!p.tiles);
+      showTab('results');
+      return;
+    case 'history': {
+      const i = p.pos != null ? +p.pos - 1 : S.nav.pos + (+p.step || 0);
+      if (!S.nav.list[i]) throw new Error('エージェント: 操作の履歴のその位置はありません');
+      await navGo(i);
+      return;
+    }
+    case 'saved': {
+      const list = p.kind === 'history' ? SH.history : SH.saved, h = list[+p.n - 1];
+      if (!h) throw new Error('エージェント: その検索はありません');
+      if (!forThisIndex(h)) throw new Error('エージェント: その検索は、別のインデックスで保存したものです');
+      await execSearch(h);
+      return;
+    }
+    case 'library':
+      if (p.name != null) $('filterText').value = p.name;
+      if (p.index !== undefined) setScope(p.index || '');
+      if (p.kind && p.kind !== 'src') { Object.assign(SHELF, { kind: p.kind, value: p.value ?? '' }); markSkels(); }
+      await showShelf();
+      return;
+    case 'map':
+      if (p.open === false) { if (MP.open) await showMap(false); return; }
+      if (!MP.open) await showMap(true);
+      if (p.clear) clearMapSel();
+      if (p.select) {
+        MP.sel = new Set(p.select.filter((n) => MP.pts.some((x) => x.name === n)));
+        if (!MP.sel.size) throw new Error('エージェント: 分布マップにそのクリップがありません');
+        MP.group = null; updateMapSel(); updateMapButtons(); drawMap();
+      }
+      if (p.similar) await mapGroupSearch();
+      if (p.outliers) await mapOutliers();
+      return;
+    case 'dupes':
+      for (let i = 0; i < 1200; i++) { const j = await api('job'); renderJob(j); if (!j.running) { if (j.error) throw new Error(j.error); break; } await new Promise((r) => setTimeout(r, 250)); }
+      await showDupes();
+      return;
+    case 'review':
+      if (p.open === false) closeReview(); else await openReview();
+      return;
+    case 'reference': {
+      const r = await api('load_fbx', { path: p.path, reference: true });
+      if (p.transition) document.querySelector('input[name=mode][value=transition]').checked = true;
+      else document.querySelector('input[name=mode][value=similar]').checked = true;
+      await searchByReference(r);
+      return;
+    }
+    default:
+      throw new Error('エージェント: 知らない操作 ' + c.op);
+  }
+}
 async function uiCommand(c) {
+  if (c.type === 'refresh') { if (c.from !== UI_PAGE) await uiRefresh(c.what); return; }
   if (!S.state?.has_index && c.type !== 'open') return;
   if (c.type === 'open') {
     setPlaying(false);
@@ -4039,18 +4184,47 @@ async function uiCommand(c) {
     await openClip(c.clip, { origin: true, range: c.start != null ? [c.start, c.end] : null, frame: c.frame });
     updateFrameUI();
     toast(`エージェント: ${clipLabel(c.clip)} を開きました`, false, 2000);
+  } else if (c.type === 'control') {
+    await uiControl(c);
+  } else if (c.type === 'search' && c.kind === 'trajectory') {
+    const p = c.params || {};
+    applyAgentParams('trajectory', p);
+    agentTrajectory(p);
+    await onModeChanged();
+    agentTrajectoryDraw(p.points || []);
+    await execSearch(buildSearchSpec());
+    toast('エージェントが検索しました', false, 2000);
   } else if (c.type === 'search') {
     applyAgentParams(c.kind, c.params || {});
     await onModeChanged();
     await execSearch(buildSearchSpec());
     toast('エージェントが検索しました', false, 2000);
+  } else if (c.type === 'chain_add') {
+    const r = S.results[c.rank - 1];
+    if (!r || S.query?.mode !== 'transition') throw new Error(`エージェント: 接続の結果 ${c.rank} がありません`);
+    if (S.query.direction !== 'next' || !r.matched) throw new Error('エージェント: この結果は列に足せません（［後につなぐ］の、末端が対応する候補だけ）');
+    await chainAdd(c.rank - 1);
+  } else if (c.type === 'chain_next') {
+    if (!S.chain) throw new Error('エージェント: つなぎの列がありません');
+    const p = c.params || {};
+    applyAgentParams('transition', { ...p, frame: null, direction: 'next' }, { chain: true });
+    S.useChain = true;
+    await onModeChanged();
+    await execSearch(chainSpec(false, p.frame ?? null), { record: false });
+  } else if (c.type === 'chain_play') {
+    if (!S.chain) throw new Error('エージェント: つなぎの列がありません');
+    await openChain();
+  } else if (c.type === 'chain_pop') {
+    await chainPop();
+  } else if (c.type === 'chain_clear') {
+    chainClear();
   } else if (c.type === 'select') {
     if (!S.results[c.rank - 1]) throw new Error(`エージェント: 結果 ${c.rank} がありません`);
     showTab('results');
     await openResult(c.rank - 1);
   }
 }
-let uiSeq = -1;
+let uiSeq = -1, uiDone = null;     // uiDone: 最後に済ませた命令 {seq, type, ok, error}
 async function uiPollLoop() {
   for (;;) {
     try {
@@ -4059,7 +4233,12 @@ async function uiPollLoop() {
       if (!res.ok || js.error) throw new Error(js.error || res.statusText);
       const fresh = uiSeq >= 0;
       uiSeq = js.seq;
-      if (fresh) for (const c of js.commands) await guard(() => uiCommand(c));
+      if (fresh) for (const c of js.commands) {
+        if (c.type === 'refresh') { await guard(() => uiCommand(c)); continue; }
+        try { await uiCommand(c); uiDone = { seq: c.seq, type: c.type, ok: true, error: null }; }
+        catch (e) { console.error(e); toast(e.message, true, 6000); uiDone = { seq: c.seq, type: c.type, ok: false, error: e.message }; }
+        uiReport(true);                   // 終わったことをすぐ知らせる
+      }
     } catch (e) {
       await new Promise((r) => setTimeout(r, 3000));      // サーバーが止まっているあいだは間をあけて待ち直す
     }

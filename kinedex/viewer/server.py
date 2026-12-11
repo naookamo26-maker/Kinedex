@@ -1157,7 +1157,7 @@ class App(object):
         bt_type = (types.get(c["signature"]) or {}).get("type", bt.SEMI) if c["signature"] else None
         out = {"name": c["name"], "file": c["file"], "take": c["take"], "start": c["start"], "end": c["end"],
                "fps": c["fps"], "duration": self._round(c["duration"], 3),
-               "body_type": bt_type, "tags": sorted(set(c["user_tags"]) | set(c["auto_tags"]))}
+               "body_type": bt_type, "skeleton": c["signature"], "tags": sorted(set(c["user_tags"]) | set(c["auto_tags"]))}
         if c["external"]:
             out["external"] = True
         if c["source"]:
@@ -1252,6 +1252,8 @@ class App(object):
             return r
         if kind == "poses":
             return self._agent_results(self.search_poses(p), stats=stats)
+        if kind == "trajectory":
+            return self._agent_results(self.search_trajectory(p), ("effector",), stats)
         if kind == "filter":
             res = self.filter(p)
             top = int(p["top"])
@@ -1280,6 +1282,29 @@ class App(object):
             self.ui_reports[page] = {"at": time.time(), "state": st}
             self.ui_pages[page] = time.time()
         return {"ok": True}
+
+    # API で中身を変えたら、開いている画面に知らせて表示を合わせる（変えたのがその画面自身なら、画面は無視する）
+    UI_CHANGES = {"open": "index", "workspace/add": "index", "workspace/remove": "index", "workspace/update": "index",
+                  "workspace/save": "state", "body_type": "state", "load_fbx": "state", "external/clear": "state",
+                  "build": "job", "tags/auto": "job", "tags/suggest": "job", "dupes": "job", "workspace/rebuild": "job",
+                  "map/refit": "map"}
+
+    @classmethod
+    def ui_change_of(cls, route):
+        if route in cls.UI_CHANGES:
+            return cls.UI_CHANGES[route]
+        if route.startswith("tags/"):
+            return "tags"
+        if route.startswith("collections/"):
+            return "collections"
+        return None
+
+    def ui_notify(self, what, source=None):
+        """画面に「what が変わった」と知らせる（画面が開いていなくても、命令の列に積むだけで失敗しない）"""
+        with self.ui_cond:
+            self.ui_seq += 1
+            self.ui_cmds = (self.ui_cmds + [{"type": "refresh", "what": what, "from": source, "seq": self.ui_seq}])[-self.UI_KEEP:]
+            self.ui_cond.notify_all()
 
     def ui_bye(self, p):
         """画面を閉じた（ページを離れた）"""
@@ -1347,7 +1372,7 @@ class App(object):
 
     def agent_ui_search(self, kind, p):
         """検索して要約を返し、同じ検索を画面でも行って結果の一覧に出す"""
-        if kind not in ("similar", "transition", "poses", "filter"):
+        if kind not in ("similar", "transition", "poses", "filter", "trajectory"):
             raise KeyError("agent/ui/search/" + kind)
         if not self._live_pages():
             raise ValueError("ビューアの画面が開いていません（画面を開いてから呼んでください）")
@@ -1357,6 +1382,108 @@ class App(object):
         body = {k: v for k, v in p.items() if k != "stats"}
         res["ui"] = self.ui_send({"type": "search", "kind": kind, "params": body})
         return res
+
+    def _ui_latest(self):
+        """いちばん新しく知らせてきた画面の状態（無ければ {}）"""
+        with self.ui_cond:
+            live = self._live_pages()
+            reps = [(r["at"], r["state"]) for k, r in self.ui_reports.items() if k in live]
+        return max(reps, key=lambda x: x[0])[1] if reps else {}
+
+    def agent_ui_chain(self, op, p):
+        """つなぎの列: add（接続の結果を順位で足す）・next（列の続きを探す）・play（通して再生）・pop（最後を外す）・clear（消す）"""
+        if op not in ("add", "next", "play", "pop", "clear"):
+            raise KeyError("agent/ui/chain/" + op)
+        if not self._live_pages():
+            raise ValueError("ビューアの画面が開いていません（画面を開いてから呼んでください）")
+        st = self._ui_latest()
+        chain = st.get("chain") or []
+        if op == "add":
+            rank = int(p["rank"])
+            q = st.get("query") or {}
+            if q.get("mode") != "transition" or q.get("direction") != "next":
+                raise ValueError("列に足せるのは、画面に出ている［後につなぐ］接続の結果だけです")
+            row = next((r for r in st.get("results") or [] if r.get("rank") == rank), None)
+            if row is None:
+                raise ValueError("結果 %d がありません" % rank)
+            if row.get("matched") is False:
+                raise ValueError("結果 %d は末端が対応しない候補（並べるだけ）なので、列に足せません" % rank)
+            return self.ui_send({"type": "chain_add", "rank": rank})
+        if op != "clear" and not chain:
+            raise ValueError("つなぎの列がありません（先に agent/ui/chain/add で足してください）")
+        if op == "next":
+            q = dict(p, clip=chain[-1]["clip"], direction="next")
+            q.setdefault("top", self.AGENT_TOP)
+            res = self.agent_search("transition", q)
+            res["ui"] = self.ui_send({"type": "chain_next", "params": {k: v for k, v in q.items() if k != "stats"}})
+            return res
+        return self.ui_send({"type": "chain_" + op})
+
+    # 画面の操作（op ごとに引数を確かめてから送る。画面側は app.js の uiControl）
+    SPEEDS = (0.25, 0.5, 1.0, 2.0)
+    BLENDS = (0.0, 0.1, 0.2, 0.4, 0.8)
+    ANCHORS = ("planted", "feet", "hub")
+    SORTS = ("", "skel", "duration", "distance", "direction", "speed_mean", "turn_abs")
+    LIBRARY = ("all", "src", "skel", "body", "tag", "col")
+
+    def agent_ui_control(self, op, p):
+        p = dict(p)
+
+        def need(cond, msg):
+            if not cond:
+                raise ValueError(msg)
+        if op == "play":
+            need(any(k in p for k in ("playing", "speed", "loop")), "playing・speed・loop のどれかを指定してください")
+            if "speed" in p:
+                need(float(p["speed"]) in self.SPEEDS, "speed は %s のどれかです" % "・".join("%g" % x for x in self.SPEEDS))
+                p["speed"] = "%g" % float(p["speed"])
+        elif op == "frame":
+            need(sum(k in p for k in ("frame", "step", "to")) == 1, "frame・step・to のどれか 1 つを指定してください")
+            need(p.get("to", "start") in ("start", "end"), "to は start か end です")
+        elif op == "range":
+            need(bool(p.get("clear")) or ("start" in p and "end" in p), "start と end か、clear: true を指定してください")
+        elif op == "preview":
+            need(p.get("anchor", "planted") in self.ANCHORS, "anchor は %s のどれかです" % "・".join(self.ANCHORS))
+            if "blend" in p:
+                need(float(p["blend"]) in self.BLENDS, "blend は %s のどれかです" % "・".join("%g" % x for x in self.BLENDS))
+                p["blend"] = "%g" % float(p["blend"])
+        elif op == "results":
+            need("sort" in p or "tiles" in p, "sort か tiles を指定してください")
+            need(p.get("sort") in self.SORTS + (None,), "sort は %s のどれかです（空 = 元の順）" % "・".join(self.SORTS[1:]))
+        elif op == "history":
+            need("step" in p or "pos" in p, "step か pos を指定してください")
+        elif op == "saved":
+            need(p.get("kind", "saved") in ("saved", "history"), "kind は saved か history です")
+            need(int(p.get("n", 0)) >= 1, "n は 1 から数えます")
+            p.setdefault("kind", "saved")
+        elif op == "library":
+            kind = p.get("kind")
+            need(kind in self.LIBRARY + (None,), "kind は %s のどれかです" % "・".join(self.LIBRARY))
+            if kind == "src":
+                p["index"], p["kind"] = p.get("value") or "", None
+            if kind == "body":
+                need(p.get("value") in bt.GROUPS, "body の value は %s のどれかです" % "・".join(bt.GROUPS))
+            if kind in ("skel", "tag", "col"):
+                need(bool(p.get("value")), "value を指定してください")
+        elif op == "map":
+            need(p.get("select") is None or isinstance(p["select"], list), "select はクリップ名のリストです")
+        elif op == "review":
+            pass
+        elif op == "reference":
+            path = str(p.get("path") or "")
+            need(os.path.isfile(path) and path.lower().endswith(".fbx"), "FBX が見つかりません: %s" % path)
+        else:
+            raise KeyError("agent/ui/" + op)
+        return self.ui_send({"type": "control", "op": op, "params": p})
+
+    def agent_ui_dupes(self, p):
+        """重複の検出を裏で始め、終わったら画面に結果を出させる"""
+        if not self._live_pages():
+            raise ValueError("ビューアの画面が開いていません（画面を開いてから呼んでください）")
+        job = self.run_dupes(p)
+        r = self.ui_send({"type": "control", "op": "dupes", "params": {}})
+        r["job"] = {k: job.get(k) for k in ("running", "kind")}
+        return r
 
     def agent_ui_select(self, p):
         rank = int(p["rank"])
@@ -1562,6 +1689,14 @@ class Handler(BaseHTTPRequestHandler):
                 r = a.agent_ui_open(p)
             elif route == "agent/ui/select":
                 r = a.agent_ui_select(p)
+            elif route == "agent/ui/dupes":
+                r = a.agent_ui_dupes(p)
+            elif route in ("agent/ui/play", "agent/ui/frame", "agent/ui/range", "agent/ui/preview", "agent/ui/results",
+                           "agent/ui/history", "agent/ui/saved", "agent/ui/library", "agent/ui/map", "agent/ui/review",
+                           "agent/ui/reference"):
+                r = a.agent_ui_control(route[9:], p)
+            elif route.startswith("agent/ui/chain/"):
+                r = a.agent_ui_chain(route[15:], p)
             elif route.startswith("agent/ui/search/"):
                 r = a.agent_ui_search(route[16:], p)
             elif route.startswith("agent/search/"):
@@ -1598,6 +1733,9 @@ class Handler(BaseHTTPRequestHandler):
                 r = a.tag_op(route[5:], p)
             else:
                 return self._json({"error": "不明な API: %s" % route}, 404)
+            what = a.ui_change_of(route) if method == "POST" else None
+            if what:
+                a.ui_notify(what, (self.headers.get("X-Kinedex-Page") or "")[:40] or None)
             return self._json(r)
         except KeyError as e:
             return self._json({"error": "見つかりません: %s" % e}, 400)
