@@ -30,7 +30,8 @@ STAT_DEFS = [
     ("speed_mean", "移動の速さ（平均）", "体格/秒", "ハブの水平の速さの平均"),
     ("speed_max", "移動の速さ（最大）", "体格/秒", "ハブの水平の速さの最大（0.3 秒でならす）"),
     ("distance", "移動距離", "体格", "ハブが水平に動いた道のり"),
-    ("direction", "移動の向き", "度", "体の向きに対して動いた向き。0 = 前、+90 = 左、−90 = 右、±180 = 後ろ。"
+    ("direction", "移動の向き", "度", "動いた向き。ファイルの正面（Z+）を前とし、途中で向きを変えたぶんは体の向きに合わせる。"
+                                    "0 = 前、+90 = 左、−90 = 右、±180 = 後ろ。"
                                     "ほとんど動かないときは値なし。最小が最大より大きいと、その外側（135〜−135 で後ろ）"),
     ("turn", "旋回（向きの変化）", "度", "向きの変化の合計。左回り = +、右回り = −"),
     ("turn_abs", "旋回（向きの変化の大きさ）", "度", "左右を問わない向きの変化の合計"),
@@ -52,9 +53,10 @@ def _smooth(x, k):
 DIRECTION_MIN_DISTANCE = 0.5   # これより動かないクリップは、移動の向きを出さない（体格）
 
 
-def _direction(F, fps, distance):
-    """体の向きに対して動いた向き（度。0 = 前、+ = 左）。その場の動き・行ったり来たりは None"""
-    fwd, left = float(F[:, 0].sum() / fps), float(F[:, 1].sum() / fps)
+def _direction(clip, fps, distance):
+    """動いた向き（度。0 = 前、+ = 左。前はファイルの正面。ms.front_velocity）。その場の動き・行ったり来たりは None"""
+    vf, vl = ms.front_velocity(clip)
+    fwd, left = float(vf.sum() / fps), float(vl.sum() / fps)
     if distance < DIRECTION_MIN_DISTANCE or math.hypot(fwd, left) < 0.5 * distance:
         return None
     return math.degrees(math.atan2(left, fwd))
@@ -81,7 +83,7 @@ def clip_stats(clip):
         "speed_mean": float(speed.mean()),
         "speed_max": float(sp.max()),
         "distance": float(speed.sum() / fps),
-        "direction": _direction(F, fps, float(speed.sum() / fps)),
+        "direction": _direction(clip, fps, float(speed.sum() / fps)),
         "turn": float(math.degrees(yaw.sum() / fps)),
         "turn_abs": float(math.degrees(np.abs(yaw).sum() / fps)),
         "jump_height": float(max(0.0, hub.max() - med)),

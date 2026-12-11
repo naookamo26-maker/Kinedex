@@ -750,6 +750,8 @@ def extract_clip(sk, name, ignore=DEFAULT_IGNORE, extra_meta=None, include=()):
     left = np.cross(u, fwd)
     pv_ = Pb[:, body.idx[pel_top]] - Pb[:, body.idx[body.hub]]
     pelvis = np.stack([np.einsum("ti,ti->t", pv_, fwd), pv_ @ u, np.einsum("ti,ti->t", pv_, left)], axis=1) / body.L
+    e1 = body.fwd_default
+    yaw0 = float(np.arctan2(fwd[0] @ np.cross(u, e1), fwd[0] @ e1))
     meta = {
         "take": sk.get("take"), "fps": sk["fps"], "src_fps": sk["src_fps"], "frames": int(len(P)),
         "start": float(sk["src_frames"][0]), "end": float(sk["src_frames"][-1]),
@@ -760,6 +762,8 @@ def extract_clip(sk, name, ignore=DEFAULT_IGNORE, extra_meta=None, include=()):
         "n_lower": int(np.sum(fe["lower"])), "leg_chain": leg_chain, "feature_version": FEATURE_VERSION,
         # 骨盤から末端までの骨の道のり（×L）。接続候補で、腕・脚の長さの違う骨格の姿勢をそろえるのに使う（transition.py）
         "reach": [round(float(body.pathdist(pel_top, e)) / body.L, 5) for e in body.effectors],
+        # 冒頭の体の向きの、ファイルの正面からの角度（rad、左回り = +）。移動の向きをファイルの正面で測るのに使う（front_velocity）
+        "yaw0": round(yaw0, 5),
     }
     meta.update(extra_meta or {})
     clip = Clip(name, meta, fe["F"], fe["detail"], fe["contacts"], sk["src_frames"], pelvis)
@@ -1045,7 +1049,22 @@ class MotionIndex(object):
                 else:  # 一覧だけ書けて特徴量を書く前に止まったときなど。一覧から外す（次の build で入れ直す）
                     self.clips.pop(n)
                     self._dirty = True
+        self._fill_yaw0()
         self._loaded = True
+
+    def _fill_yaw0(self):
+        """0.31.0 までに作ったクリップには冒頭の体の向き（yaw0）が無いので、プレビューの正面の向きから補う
+        （次の保存で index.json に入る）。プレビューも無ければ補わない（移動の向きは体の向きで測る）"""
+        old = [n for n in self.clips if "yaw0" not in self.clips[n]]
+        if not old:
+            return
+        for n in old:
+            pv = self.preview(n)
+            if pv is None or len(pv.get("fwd", ())) == 0:
+                continue
+            fx, fz = (float(v) for v in pv["fwd"][0])     # ビューアの X（= 左）・Z（= ファイルの正面）
+            if math.hypot(fx, fz) > 1e-3:
+                self.clips[n]["yaw0"] = round(math.atan2(fx, fz), 5)
 
     def save(self):
         os.makedirs(self.dir, exist_ok=True)
@@ -1888,7 +1907,10 @@ TAG_RULES = {
     "walk_max": 3.0,          # これ以上なら（空中が無くても）「走り」
     "run_flight": 0.08,       # 0.6 秒の中で空中の割合がこれ以上なら「走り」
     "jump_air": 0.25,         # 秒。これ以上続く空中は「ジャンプ」
-    "turn_rate": 1.2,         # rad/秒
+    "turn_angle": 350.0,      # 度。同じ向きに回り続けてこれ以上（1 回転。ならしと区間の端で少し小さく測るぶんを引く）で「旋回」
+    "turn_min_rate": 0.3,     # rad/秒。これより速く回っている間を、ひと続きの回転とみなす
+    "backward": 0.3,          # 脚の長さ/秒。正面と逆へこれより速く動くと「後退」
+    "strafe": 0.3,            # 脚の長さ/秒。横の速さが前後より大きく、これより速いと「横移動」
     "crouch": 0.7,            # ハブの高さ / 脚の長さ がこれ未満で「しゃがみ」
     "prone": 0.35,            # これ未満で「伏せ」
     "action_speed": 1.5,      # 上の末端の速さ（脚の長さ/秒）がこれ以上で「上半身の動作」
@@ -1945,6 +1967,38 @@ def _segments(mask, fps, min_dur, fill_gap):
     return segs
 
 
+def front_velocity(clip):
+    """ハブの水平の速さを、ファイルの正面（ふつうは Z+）を前とした (前, 左) で返す（L/秒、フレームごと）。
+    アニメーションはファイルの正面を向いて作られることが多いので、クリップの冒頭の体の向きをファイルの正面と
+    みなす。その後の向きの変化（旋回）は体の向きから取るので、振り向いてから歩く動きは前進のまま。
+    体の向きの推定（左右の組から求める）が冒頭からずれていても、前進・後退・横移動を取り違えない。
+    冒頭の体の向き（meta の yaw0）が無いクリップは、体の向きに対する速さをそのまま返す"""
+    F = clip.F
+    d = clip.meta.get("yaw0")
+    if d is None:
+        return F[:, 0].astype(float), F[:, 1].astype(float)
+    c, s = math.cos(d), math.sin(d)
+    vf, vl = F[:, 0].astype(float), F[:, 1].astype(float)
+    return vf * c - vl * s, vf * s + vl * c
+
+
+def _full_turns(yaw_rate, fps, r):
+    """同じ向きに回り続けて、r["turn_angle"] 度以上回った区間のマスク（「旋回」は 1 回転以上だけに付ける）"""
+    yaw_rate = np.asarray(yaw_rate, dtype=float)
+    T = len(yaw_rate)
+    out = np.zeros(T, dtype=bool)
+    k = max(1, int(round(0.3 * fps)))
+    ys = _smooth(yaw_rate, k)
+    pad = k // 2 + 1                                # ならしで端がぼやけるぶん、角度は少し広く測る
+    for sign in (1.0, -1.0):
+        for a, b in _segments(sign * ys > r["turn_min_rate"], fps, 0.0, 0.3):
+            a0, b0 = max(0, a - pad), min(T, b + pad + 1)
+            seg = sign * yaw_rate[a0:b0]
+            if math.degrees(seg[seg > 0].sum() / fps) >= r["turn_angle"]:
+                out[a:b + 1] = True
+    return out
+
+
 def auto_tags(clip, rules=None):
     """ルールによる自動タグ。戻り値: [{"tag", "start", "end"}]（元ファイルのフレーム番号）"""
     r = dict(TAG_RULES)
@@ -1954,7 +2008,8 @@ def auto_tags(clip, rules=None):
     k = max(1, int(round(0.3 * fps)))
     s = clip.meta["L"] / max(clip.meta["leg_len"], 1e-9)          # L 単位 → 脚の長さ単位
     has_lower = clip.meta.get("n_lower", 0) > 0
-    vf, vl = _smooth(F[:, 0], k) * s, _smooth(F[:, 1], k) * s
+    ff, fl = front_velocity(clip)
+    vf, vl = _smooth(ff, k) * s, _smooth(fl, k) * s
     speed = np.hypot(vf, vl)
     energy = _smooth(F[:, 15], k) * s
     yaw = _smooth(F[:, 3], k)
@@ -1973,9 +2028,9 @@ def auto_tags(clip, rules=None):
         "歩き": (has_lower & moving & ~run & ~jump) if has_lower else np.zeros(len(F), dtype=bool),
         "走り": run,
         "ジャンプ": jump,
-        "旋回": np.abs(yaw) > r["turn_rate"],
-        "後退": (vf < -0.3) & (speed > r["idle_speed"]),
-        "横移動": (np.abs(vl) > np.abs(vf)) & (speed > 0.3),
+        "旋回": _full_turns(F[:, 3], fps, r),
+        "後退": (vf < -r["backward"]) & (speed > r["idle_speed"]),
+        "横移動": (np.abs(vl) > np.abs(vf)) & (speed > r["strafe"]),
         "しゃがみ": has_lower & (hr < r["crouch"]) & (hr >= r["prone"]) & ~air,
         "伏せ": hr < r["prone"],
         "上半身の動作": _dilate(act > r["action_speed"], int(round(0.15 * fps))) & (speed < 0.3),

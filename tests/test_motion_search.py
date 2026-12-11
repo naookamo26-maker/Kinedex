@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """motion_search / fbx_reader のテスト（Maya 不要）。 python tests/test_motion_search.py"""
+import math
 import os
 import shutil
 import sys
@@ -399,7 +400,7 @@ def test_poses(idx):
 def test_tags(idx):
     print("[タグ付け]")
     expect = {"heroA/idle.fbx": "静止", "heroA/walk.fbx": "歩き", "heroA/run.fbx": "走り",
-              "heroA/jump.fbx": "ジャンプ", "heroA/turn.fbx": "旋回", "heroB/walk.fbx": "歩き",
+              "heroA/jump.fbx": "ジャンプ", "heroB/walk.fbx": "歩き",
               "heroB/run.fbx": "走り", "quad/walk.fbx": "歩き", "quad/run.fbx": "走り", "quad/jump.fbx": "ジャンプ",
               "quad/idle.fbx": "静止", "heroA/punch.fbx": "上半身の動作"}
     for name, tag in expect.items():
@@ -411,6 +412,16 @@ def test_tags(idx):
               ", ".join(sorted({t["tag"] for t in tags} - {tag}))))
     wrong = [t["tag"] for t in ms.auto_tags(idx.get("heroA/walk.fbx")) if t["tag"] in ("走り", "ジャンプ")]
     check(not wrong, "歩きに「走り」「ジャンプ」が付かない")
+    turn = {t["tag"] for t in ms.auto_tags(idx.get("heroA/turn.fbx"))}
+    check("旋回" not in turn, "1 回転に届かない（約 344 度）その場の回転には「旋回」が付かない（%s）" % sorted(turn))
+    # 0.31.0 までのインデックス（冒頭の体の向きが無い）は、プレビューの正面の向きから補う
+    old = ms.MotionIndex(idx.dir)
+    want = {n: old.clips[n]["yaw0"] for n in old.names()}
+    for n in old.names():
+        old.clips[n].pop("yaw0")
+    old._fill_yaw0()
+    diff = max(abs(math.remainder(old.clips[n].get("yaw0", 99) - want[n], 2 * math.pi)) for n in want)
+    check(diff < 0.05, "古いインデックスの冒頭の体の向きをプレビューから補う（ずれ最大 %.3f rad）" % diff)
     ms.tag_index_auto(idx)
     store = ms.TagStore(idx.dir)
     store.data["user"] = {}
@@ -628,6 +639,47 @@ def test_map(idx, root):
                    np.zeros((60, 1), bool), np.arange(60.0)) for i in range(3000)]
     mm.MapAxes.fit(big, idx.stats()).project(big)
     check(time.time() - t0 < 10, "3000 本でも速く並べられる（%.2f 秒）" % (time.time() - t0))
+
+
+def test_move_tags():
+    print("[移動の向き（ファイルの正面）・旋回のタグ]")
+    cfg = synth.BIPED_A
+
+    def tags(sk):
+        c = _clip(sk, "m")
+        out = {}
+        for t in ms.auto_tags(c):
+            out[t["tag"]] = out.get(t["tag"], 0.0) + (t["end"] - t["start"]) / max(c.src_frames[-1], 1)
+        return c, out
+
+    walk = synth.biped_motion("walk", cfg)
+    c, t = tags(walk)
+    check("後退" not in t and "横移動" not in t, "Z+ へ歩く →「後退」「横移動」が付かない（%s）" % sorted(t))
+    check(abs(c.meta["yaw0"]) < 0.1, "冒頭の体の向きがファイルの正面に近い（%.2f rad）" % c.meta["yaw0"])
+    c, t = tags(dict(walk, P=walk["P"][::-1].copy()))
+    check(t.get("後退", 0) > 0.5 and "横移動" not in t, "Z+ を向いて −Z へ歩く →「後退」（%s）" % sorted(t))
+    # 体の向きの推定が逆を向いていても（前後の速さが逆に出ても）、冒頭の向きをファイルの正面とみなすので後退にしない
+    c0, _ = tags(walk)
+    flip = ms.Clip(c0.name, dict(c0.meta), c0.F.copy(), c0.detail, c0.contacts, c0.src_frames)
+    flip.F[:, 0] *= -1.0
+    flip.F[:, 1] *= -1.0
+    flip.meta["yaw0"] = c0.meta["yaw0"] + math.pi
+    vf, vl = ms.front_velocity(flip)
+    check(np.median(vf) > 0 and "後退" not in {x["tag"] for x in ms.auto_tags(flip)},
+          "体の向きの推定が冒頭から逆でも、Z+ への歩きは後退にならない")
+    # 体を +X に向けて +X へ歩く: ファイルの正面（Z+）に対しては横（+X は左）
+    c, t = tags(synth.biped_motion("walk", cfg, yaw0=math.pi / 2))
+    vf, vl = ms.front_velocity(c)
+    check(t.get("横移動", 0) > 0.5 and np.median(vl) > 0, "+X へ動く → ファイルの正面に対して「横移動」（左。%s）" % sorted(t))
+    st = qy.clip_stats(c)["direction"]
+    check(st is not None and abs(st - 90) < 15, "数値の条件の移動の向きもファイルの正面で測る（%.0f 度）" % (st or 0))
+    # 旋回: 1 回転以上だけ
+    _, t = tags(synth.biped_motion("turn", cfg, turn_speed=3.0))
+    check(t.get("旋回", 0) > 0.5, "その場で約 2 回転 →「旋回」（クリップの %.0f%%）" % (100 * t.get("旋回", 0)))
+    _, t = tags(synth.biped_motion("turn", cfg, dur=3.0, turn_speed=1.5))
+    check("旋回" not in t, "半回転ほど（約 260 度）では「旋回」が付かない（%s）" % sorted(t))
+    _, t = tags(synth.biped_motion("turn", cfg, dur=2.2, turn_speed=3.0))
+    check(t.get("旋回", 0) > 0.5, "速く 1 回転（約 380 度）→「旋回」（%s）" % sorted(t))
 
 
 def test_stats_direction():
@@ -945,6 +997,7 @@ def main():
         idx = ms.MotionIndex(os.path.join(root, "index"))
         test_storage(root, os.path.join(root, "index"))
         test_window_min()
+        test_move_tags()
         test_stats_direction()
         test_search(idx)
         test_poses(idx)
