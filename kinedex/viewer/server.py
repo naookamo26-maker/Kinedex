@@ -593,7 +593,13 @@ class App(object):
                 keep[[pos[n] for n in allow if n in pos]] = True
                 s[~keep] = np.inf
             order = [i for i in np.argsort(s, kind="stable")[:int(p.get("top", 30))] if np.isfinite(s[i])]
-            out["results"] = [{"clip": names[i], "score": float(s[i])} for i in order]
+            # 骨格が同じか: 選んだ群が 1 つの骨格だけのときはそれと比べる。混ざっているときは比べる先が無いので None
+            meta = self.index.clips
+            sig = lambda n: (meta.get(n) or {}).get("signature")
+            sigs = set(sig(names[i]) for i in mem)
+            ref = next(iter(sigs)) if len(sigs) == 1 else None
+            out["results"] = [{"clip": names[i], "score": float(s[i]),
+                               "same_skeleton": (sig(names[i]) == ref) if ref else None} for i in order]
         return out
 
     @staticmethod

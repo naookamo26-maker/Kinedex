@@ -187,7 +187,10 @@ class ClipStates(object):
             # 骨格ごとの姿勢の癖（前かがみなど）は finish() で引く
             pv = np.asarray(pel, dtype=float)[:, None]
             Dn = ((D - pv) / reach[None, :, None] + (pv - D[:, lower].mean(axis=1)[:, None]) / leg) * POSE_NORM
-            self.N = Dn.astype(np.float32)
+            # 癖を出すための和と数だけ持ち、フレームごとの Dn は持たない（finish() は Pn から癖を引き直す）
+            Nm = Dn.astype(np.float32)[self.a:self.b].astype(float)
+            self.habit_sum, self.habit_n = Nm.sum(axis=0), len(Nm)
+            self.habit = np.zeros((E, 3))                  # Pn から引いてある癖
             self.Pn = (Dn / POSE_SCALE).astype(np.float32)
             self.Voutn = (_rate(Dn, Wv, fps, True) / VEL_SCALE).astype(np.float32)
             self.Vinn = (_rate(Dn, Wv, fps, False) / VEL_SCALE).astype(np.float32)
@@ -221,7 +224,8 @@ class ClipStates(object):
         if not self.normalized:
             return self
         h = np.stack([habit_of(habits, self.rig, s) for s in self.slots]) if self.slots else np.zeros((0, 3))
-        self.Pn = ((self.N - h[None]) / POSE_SCALE).astype(np.float32)
+        self.Pn = (self.Pn + (self.habit - h)[None] / POSE_SCALE).astype(np.float32)
+        self.habit = h
         return self
 
     def end(self):
@@ -244,10 +248,9 @@ def make_habits(cstates):
         if not c.normalized:
             continue
         for e, s in enumerate(c.slots):
-            x = c.N[c.a:c.b, e].astype(float)
             for d, k in ((rig, (c.rig, s)), (allr, s)):
                 sm, n = d.get(k, (np.zeros(3), 0))
-                d[k] = (sm + x.sum(axis=0), n + len(x))
+                d[k] = (sm + c.habit_sum[e], n + c.habit_n)
     return {"rig": rig, "all": allr}
 
 

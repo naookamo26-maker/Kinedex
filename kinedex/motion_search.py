@@ -1172,13 +1172,14 @@ class MotionIndex(object):
 
 
 def _read_file(path, rel, prefix, fps, ignore, all_takes, mtime, size, extra=(), include=()):
-    """1 つの FBX → (クリップのリスト, 警告のリスト)。インデックス作成で、別のプロセスでも動かす。
-    クリップは別のプロセスから送りやすいように (名前, meta, F, detail, contacts, src_frames, preview) の組にする。"""
+    """1 つの FBX → (クリップのリスト, 警告のリスト, 読めなかったテイクのクリップ名のリスト)。インデックス作成で、
+    別のプロセスでも動かす。クリップは別のプロセスから送りやすいように (名前, meta, F, detail, contacts, src_frames, preview) の組にする。
+    読めなかったテイクは、前のクリップを残すために名前を返す（新しい結果に無いことを、消す理由にしない）"""
     scene = fbx_reader.load_fbx(path)
     takes = usable_takes(scene, prefix) if all_takes else [0]
     if not takes:
         raise RuntimeError("骨の動くアニメーションがありません")
-    out, warns = [], []
+    out, warns, failed = [], [], []
     for ti in takes:
         tname = scene.takes[ti]["name"]
         try:
@@ -1193,11 +1194,12 @@ def _read_file(path, rel, prefix, fps, ignore, all_takes, mtime, size, extra=(),
             pv = make_preview(viewer_pose(sk, c))
         except Exception as e:  # 1テイクの失敗でファイル全体を止めない
             warns.append("テイク '%s' をスキップ (%s)" % (tname, e))
+            failed.append(rel if len(takes) == 1 else "%s::%s" % (rel, tname))
             continue
         out.append((c.name, c.meta, c.F, c.detail, c.contacts, c.src_frames, c.pelvis, pv))
     if not out:
         raise RuntimeError("読めるテイクがありません" + ("（%s）" % warns[-1] if warns else ""))
-    return out, warns
+    return out, warns, failed
 
 
 def parse_ignore(text):
@@ -1315,12 +1317,17 @@ def build_index(folder, index_dir, patterns=("*.fbx",), recursive=True, prefix=N
             seen.update(prev)                       # 前のクリップは残す（次の作成で読み直す）
             _log("%s: スキップ (%s)%s" % (head, err, "。前のクリップを残します" if prev else ""))
         else:
-            clips, warns = res
+            clips, warns, failed = res
             for w in warns:
                 _log("%s: %s" % (head, w))
             new_names = set(c[0] for c in clips)
             for n in prev:
-                if n not in new_names:              # テイクが減った・名前が変わった
+                if n in new_names:
+                    continue
+                if n in failed:                     # 読めなかったテイクは前のクリップを残す（次の作成で読み直す）
+                    seen.add(n)
+                    _log("%s: 前のクリップ %s を残します" % (head, n))
+                else:                               # 読めた結果、テイクが減った・名前が変わった
                     idx.remove(n)
             for name, meta, F, D, C, S, PL, pv in clips:
                 c = Clip(name, meta, F, D, C, S, PL)

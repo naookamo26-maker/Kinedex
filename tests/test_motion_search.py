@@ -599,6 +599,21 @@ def test_map(idx, root):
         check(False, "空の群はエラー")
     except ValueError:
         check(True, "空の群はエラー")
+    # 距離をブロックに分けても、全部を一度に計算したときと同じ値になる
+    rng = np.random.default_rng(1)
+    Y = rng.normal(size=(300, X.shape[1]))
+    mem = rng.choice(len(Y), 120, replace=False)
+    full = np.sort(mm._dist(Y, Y[mem]), axis=1)[:, :60].mean(axis=1)
+    pair = float(mm._dist(Y[mem], Y[mem])[np.triu_indices(len(mem), 1)].mean())
+    keep = mm.GROUP_BLOCK
+    mm.GROUP_BLOCK = 500                                # 細かいブロックに分ける
+    try:
+        blk, spread = mm.group_scores(Y, mem), mm.group_profile(Y, mem)["spread"]
+    finally:
+        mm.GROUP_BLOCK = keep
+    check(np.allclose(blk, full) and abs(spread - pair) < 1e-9,
+          "群に近い順・群のばらつきを、ブロックに分けても同じ値で出す（差 %.1e・%.1e）"
+          % (np.abs(blk - full).max(), abs(spread - pair)))
     # 外れ値の候補: ほかから離れたクリップ
     iso = mm.isolation(X)
     check(iso.shape == (len(clips),) and abs(np.median(iso) - 1) < 1e-9, "離れ具合は全体の中央値で 1 になる")
@@ -725,6 +740,63 @@ def test_rebuild_failure(root):
     os.utime(good, (time.time() + 10, time.time() + 10))
     idx = ms.build_index(d, ix, workers=1)
     check(not np.array_equal(idx.get("a/walk.fbx").F, before), "読めるファイルに直すと新しい中身に置き換わる")
+
+
+def test_partial_takes(root):
+    print("[複数テイクの一部が読めないときの更新]")
+    d = os.path.join(root, "takes")
+    os.makedirs(d)
+    p = os.path.join(d, "hero.fbx")
+    synth.write_ascii_fbx(p, synth.biped_motion("walk", synth.BIPED_A))
+    ix = os.path.join(root, "takes_index")
+    opt = {"takes": ("Walk", "Run", "Attack"), "fail": set()}
+    load0, sample0 = fbx_reader.load_fbx, fbx_reader.sample_skeleton
+
+    def load(path, *a, **k):                       # 1 本の FBX を、同じ動きのテイクが並んだものに見せる
+        sc = load0(path, *a, **k)
+        t0 = sc.takes[0]
+        sc.takes[:] = [dict(t0, name=n) for n in opt["takes"]]
+        return sc
+
+    def sample(scene, take, *a, **k):
+        if scene.takes[take]["name"] in opt["fail"]:
+            raise RuntimeError("読めないテイク（テスト）")
+        return sample0(scene, take, *a, **k)
+
+    def rebuild(motion=None, fail=(), takes=None):
+        if motion:
+            synth.write_ascii_fbx(p, synth.biped_motion(motion, synth.BIPED_A))
+        t = time.time() + 5 + len(os.listdir(root))
+        os.utime(p, (t, t))
+        opt["fail"] = set(fail)
+        if takes:
+            opt["takes"] = takes
+        return ms.build_index(d, ix, workers=1)
+
+    fbx_reader.load_fbx, fbx_reader.sample_skeleton = load, sample
+    try:
+        idx = ms.build_index(d, ix, workers=1)
+        names = ["hero.fbx::%s" % n for n in ("Walk", "Run", "Attack")]
+        check(sorted(idx.clips) == sorted(names), "テイクごとにクリップにする（%s）" % sorted(idx.clips))
+        saved = ms.MotionIndex(ix)                # 比べるのは保存した値（保存で精度を落とすため）
+        before = {n: saved.get(n).F.copy() for n in names}
+        rebuild("run", fail=["Attack"])
+        idx = ms.MotionIndex(ix)
+        check(names[2] in idx.clips and np.array_equal(idx.get(names[2]).F, before[names[2]]),
+              "1 つのテイクだけ読めないとき、そのテイクの前のクリップを残す")
+        check(all(not np.array_equal(idx.get(n).F, before[n]) for n in names[:2]),
+              "読めたテイクだけ新しい中身に置き換わる")
+        kept = {n: idx.get(n).F.copy() for n in names}
+        rebuild("jump", fail=["Walk", "Run", "Attack"])
+        idx = ms.MotionIndex(ix)
+        check(sorted(idx.clips) == sorted(names) and all(np.array_equal(idx.get(n).F, kept[n]) for n in names),
+              "すべてのテイクが読めないとき、前のクリップをすべて残す")
+        idx = rebuild(takes=("Walk", "Run"))
+        check(sorted(idx.clips) == sorted(names[:2]), "読めた結果、無くなったテイクのクリップは消す（%s）" % sorted(idx.clips))
+        idx = ms.MotionIndex(ix)
+        check(sorted(idx.clips) == sorted(names[:2]), "保存したインデックスにも反映する")
+    finally:
+        fbx_reader.load_fbx, fbx_reader.sample_skeleton = load0, sample0
 
 
 def test_ignore(root):
@@ -861,6 +933,7 @@ def main():
         test_flight()
         test_binary(root)
         test_rebuild_failure(root)
+        test_partial_takes(root)
         test_ignore(root)
         data = make_data(root)
         print("[インデックス作成]")
