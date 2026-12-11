@@ -123,6 +123,12 @@ class App(object):
         self.settings = self._load_settings()
         self.ws = wsp.Workspace()           # 開いているインデックスの一覧（1 つだけのときも）
         self.ws_status = []
+        # 画面とエージェントの連動: 画面が知らせた今の選択（ページごと）と、エージェントから画面への命令
+        self.ui_cond = threading.Condition()
+        self.ui_reports = {}               # ページの番号 → {"at", "state"}
+        self.ui_pages = {}                 # ページの番号 → 最後に命令を待ちに来た時刻
+        self.ui_seq = 0
+        self.ui_cmds = []                  # [{"seq", "type", ...}]（新しい 50 個だけ）
         if index_dir:
             if os.path.isfile(index_dir):
                 self.open_workspace(index_dir)
@@ -1260,6 +1266,104 @@ class App(object):
             return {"total": len(res["results"]), "count": len(out), "results": out}
         raise KeyError("agent/search/" + kind)
 
+    # ---- 画面との連動（エージェントが画面の選択を読み、画面に開かせる・検索させる）-------------------
+    UI_PAGE_ALIVE = 40.0       # この秒数のうちに命令を待ちに来たページを、開いているものとみなす
+    UI_KEEP = 50
+
+    def ui_report(self, p):
+        """画面が今の選択（クリップ・フレーム・結果など）を知らせる"""
+        page = str(p.get("page") or "")[:40]
+        st = p.get("state")
+        if not page or not isinstance(st, dict):
+            raise ValueError("page と state が要ります")
+        with self.ui_cond:
+            self.ui_reports[page] = {"at": time.time(), "state": st}
+            self.ui_pages[page] = time.time()
+        return {"ok": True}
+
+    def ui_bye(self, p):
+        """画面を閉じた（ページを離れた）"""
+        page = str(p.get("page") or "")[:40]
+        with self.ui_cond:
+            self.ui_pages.pop(page, None)
+            self.ui_reports.pop(page, None)
+        return {"ok": True}
+
+    def _live_pages(self):
+        now = time.time()
+        return [k for k, t in self.ui_pages.items() if now - t < self.UI_PAGE_ALIVE]
+
+    def ui_poll(self, p):
+        """画面が命令を待つ（ロングポーリング）。after より新しい命令が来るか、wait 秒たったら返す。
+        待ちに来た時刻でページが開いているとみなす（閉じたページの待ちが残っても、生きているとは数えない）。
+        after が負（開いた直後）か、サーバーの番号より大きい（サーバーが起動し直した）ときは、今の番号だけをすぐ返す"""
+        page = str(p.get("page") or "")[:40]
+        after = int(p.get("after", -1))
+        wait = max(0.0, min(float(p.get("wait", 25)), 30.0))
+        end = time.time() + wait
+        with self.ui_cond:
+            if page:
+                self.ui_pages[page] = time.time()
+            if after < 0 or after > self.ui_seq:
+                return {"seq": self.ui_seq, "commands": []}
+            while self.ui_seq <= after:
+                left = end - time.time()
+                if left <= 0:
+                    break
+                self.ui_cond.wait(left)
+            return {"seq": self.ui_seq, "commands": [c for c in self.ui_cmds if c["seq"] > after]}
+
+    def ui_send(self, cmd):
+        with self.ui_cond:
+            pages = len(self._live_pages())
+            if not pages:
+                raise ValueError("ビューアの画面が開いていません（画面を開いてから呼んでください）")
+            self.ui_seq += 1
+            cmd = dict(cmd, seq=self.ui_seq)
+            self.ui_cmds = (self.ui_cmds + [cmd])[-self.UI_KEEP:]
+            self.ui_cond.notify_all()
+        return {"sent": True, "seq": cmd["seq"], "pages": pages}
+
+    def agent_ui(self):
+        """画面で今選んでいるもの（いちばん新しく知らせてきたページのもの）"""
+        with self.ui_cond:
+            live = self._live_pages()
+            reps = [(r["at"], k, r["state"]) for k, r in self.ui_reports.items() if k in live]
+        if not reps:
+            return {"connected": False, "pages": 0}
+        at, _, st = max(reps, key=lambda x: x[0])
+        return dict(st, connected=True, pages=len(live), age_sec=round(time.time() - at, 1))
+
+    def agent_ui_open(self, p):
+        name = p["clip"]
+        self.get_clip(name)                      # 無ければ KeyError（400）
+        cmd = {"type": "open", "clip": name}
+        for k in ("frame", "start", "end"):
+            if p.get(k) is not None:
+                cmd[k] = float(p[k])
+        if ("start" in cmd) != ("end" in cmd):
+            raise ValueError("start と end は両方指定してください")
+        return self.ui_send(cmd)
+
+    def agent_ui_search(self, kind, p):
+        """検索して要約を返し、同じ検索を画面でも行って結果の一覧に出す"""
+        if kind not in ("similar", "transition", "poses", "filter"):
+            raise KeyError("agent/ui/search/" + kind)
+        if not self._live_pages():
+            raise ValueError("ビューアの画面が開いていません（画面を開いてから呼んでください）")
+        p = dict(p)
+        p.setdefault("top", self.AGENT_TOP)
+        res = self.agent_search(kind, p)         # 引数の誤りは、画面に送る前にここで返す
+        body = {k: v for k, v in p.items() if k != "stats"}
+        res["ui"] = self.ui_send({"type": "search", "kind": kind, "params": body})
+        return res
+
+    def agent_ui_select(self, p):
+        rank = int(p["rank"])
+        if rank < 1:
+            raise ValueError("rank は 1 から数えます")
+        return self.ui_send({"type": "select", "rank": rank})
+
     @staticmethod
     def list_dir(path):
         path = os.path.abspath(os.path.expanduser(path or os.path.expanduser("~")))
@@ -1416,6 +1520,10 @@ class Handler(BaseHTTPRequestHandler):
                 r = a.agent_clips(p)
             elif route == "agent/clip":
                 r = a.agent_clip(p["clip"])
+            elif route == "agent/ui" and method == "GET":
+                r = a.agent_ui()
+            elif route == "ui/poll" and method == "GET":
+                r = a.ui_poll(p)
             elif method != "POST":
                 return self._json({"error": "不明な API: %s" % route}, 404)
             elif route == "open":
@@ -1446,6 +1554,16 @@ class Handler(BaseHTTPRequestHandler):
                 r = a.load_external(p["path"], int(p.get("take", 0)), bool(p.get("reference")))
             elif route == "external/clear":
                 r = a.clear_external(bool(p.get("reference_only")))
+            elif route == "ui/report":
+                r = a.ui_report(p)
+            elif route == "ui/bye":
+                r = a.ui_bye(p)
+            elif route == "agent/ui/open":
+                r = a.agent_ui_open(p)
+            elif route == "agent/ui/select":
+                r = a.agent_ui_select(p)
+            elif route.startswith("agent/ui/search/"):
+                r = a.agent_ui_search(route[16:], p)
             elif route.startswith("agent/search/"):
                 r = a.agent_search(route[13:], p)
             elif route == "search/similar":
