@@ -258,6 +258,84 @@ def test_semi_human():
           "骨盤の位置を保存して読み直せる")
 
 
+def _with_bones(sk, bones):
+    """骨を足す。bones: {名前: (親, f(P, ix) → (T, 3) の世界の位置)}"""
+    names, par, P = list(sk["names"]), dict(sk["parent_of"]), sk["P"]
+    ix = {n: i for i, n in enumerate(names)}
+    extra = []
+    for n, (p, fn) in bones.items():
+        extra.append(fn(P, ix))
+        names.append(n)
+        par[n] = p
+    return dict(sk, names=names, parent_of=par, P=np.concatenate([P, np.stack(extra, 1)], 1))
+
+
+def test_spare_legs():
+    print("[地面の近くにあるだけの骨を脚にしない]")
+
+    def follow(bone, off):            # 親と一緒に動く（地面の上の決まった高さ）
+        def f(P, ix):
+            q = P[:, ix[bone]] + np.asarray(off, dtype=float)
+            q[:, 1] = off[1]
+            return q
+        return f
+
+    def legs_of(sk, fps):
+        c = ms.extract_clip(dict(sk, src_frames=np.arange(len(sk["P"])), src_fps=fps, up=np.array([0, 1.0, 0]),
+                                 front=np.array([0, 0, 1.0])), "x")
+        return sorted(e for e, m in zip(c.meta["effectors"], c.meta["lower"]) if m), c
+
+    cases = [
+        ("root の下に左右の予備の骨（名前に手がかり無し）", "root",
+         {"Bone_L": ("root", follow("root", (25, 0, 30))), "Bone_R": ("root", follow("root", (-25, 0, 30)))}),
+        ("root の下に真ん中の予備の骨 2 本", "root",
+         {"Bone01": ("root", follow("root", (0, 0, 30))), "Bone02": ("root", follow("root", (0, 2, -30)))}),
+        ("腰から地面まで伸びる左右の棒", "hips",
+         {"Sub_L": ("jnt_pelvis", follow("jnt_pelvis", (20, 0, -15))),
+          "Sub_R": ("jnt_pelvis", follow("jnt_pelvis", (-20, 0, -15)))}),
+        ("腰の子で、地面に置いたままの骨 2 本", "hips",
+         {"BoneA": ("jnt_pelvis", lambda P, ix: np.tile([5.0, 0, 0], (len(P), 1))),
+          "BoneB": ("jnt_pelvis", lambda P, ix: np.tile([-5.0, 0, 0], (len(P), 1)))}),
+        ("名前（weapon・Footsteps）", "hips",
+         {"weapon_L": ("jnt_pelvis", follow("jnt_pelvis", (20, 0, -15))),
+          "Footsteps": ("jnt_pelvis", follow("jnt_pelvis", (0, 0, 0)))}),
+    ]
+    for kind in ("walk", "idle"):
+        sk = synth.biped_motion(kind, synth.BIPED_B)
+        for label, _, bones in cases:
+            legs, c = legs_of(_with_bones(sk, bones), 24.0)
+            check(legs == ["l_ankle", "r_ankle"] and sorted(c.body.rest_legs) == ["l_ankle", "r_ankle"]
+                  and set(bones) <= set(c.body.rest_not_legs),
+                  "%s・%s → 脚は 2 本（%s / 最初の姿勢 %s）" % (kind, label, legs, sorted(c.body.rest_legs)))
+    # その場の歩き（root も止まる）でも外す。外した理由をクリップに残す
+    sk = synth.edit_skeleton(_with_bones(synth.biped_motion("walk", synth.BIPED_B), cases[0][2]), in_place=True)
+    legs, c = legs_of(sk, 24.0)
+    check(legs == ["l_ankle", "r_ankle"] and "地面に置かれた骨" in c.meta.get("not_legs", {}).get("Bone_L", ""),
+          "その場の歩きでも外し、理由を残す（%s / %s）" % (legs, c.meta.get("not_legs")))
+    check("脚にしなかった末端" in c.body.describe(), "骨格の説明に、脚にしなかった末端を出す")
+    # 名前の手がかり無しでも、ほかの脚が歩くのに動かない・左右の対の無い骨は外す（腰の子で腰と一緒に動く骨）
+    legs, c = legs_of(_with_bones(synth.biped_motion("walk", synth.BIPED_A), {
+        "Extra1": ("Hips", follow("Hips", (0, 0, -25))), "Extra2": ("Spine", follow("Spine", (0, 0, 25)))}), 30.0)
+    check(legs == ["LeftFoot", "RightFoot"], "腰・背骨と一緒に動くだけの骨は外す（%s / %s）" % (legs, c.meta.get("not_legs")))
+    # 関節のある鎖でも、左右の対が無く、ほかの脚が歩くのに動かない骨は外す
+    chain = {"Ex1": ("Hips", follow("Hips", (0, 45, -20))), "Ex2": ("Ex1", follow("Hips", (0, 20, -25))),
+             "Ex3": ("Ex2", follow("Hips", (0, 0, -22)))}
+    legs, c = legs_of(_with_bones(synth.biped_motion("walk", synth.BIPED_A), chain), 30.0)
+    why = " ".join(c.meta.get("not_legs", {}).values())
+    check(legs == ["LeftFoot", "RightFoot"] and "左右の対が無い" in why and "動かない" in why,
+          "関節のある鎖でも、対が無く動かない骨は外す（%s / %s）" % (legs, why))
+    # 本物の脚は外さない: 四足・地面に垂れる尾の準人型・その場の歩き
+    q = synth.quad_motion("walk")
+    legs, c = legs_of(q, 30.0)
+    check(len(legs) == 4 and not c.meta.get("not_legs"), "四足の脚は 4 本のまま（%d 本）" % len(legs))
+    for k in ("idle", "jump"):
+        legs, c = legs_of(synth.biped_motion(k, synth.BIPED_A), 30.0)
+        check(legs == ["LeftFoot", "RightFoot"], "人型の %s の脚は 2 本のまま（%s）" % (k, legs))
+    check(ms._name_words("mixamorig:LeftToeBase") >= {"left", "toe", "base"}
+          and "foot" not in ms._name_words("Bip01 Footsteps") and "footsteps" in ms._name_words("Bip01 Footsteps"),
+          "名前を語に分ける（mixamorig:LeftToeBase・Bip01 Footsteps）")
+
+
 def test_loop():
     print("[ループ・単発]")
     sk = synth.biped_motion("walk", synth.BIPED_A, dur=6.0)      # 合成の歩きは 63 フレームで 1 周（2 歩）
@@ -928,6 +1006,7 @@ def main():
         test_hub_tie()
         test_transition()
         test_semi_human()
+        test_spare_legs()
         test_loop()
         test_real_world(root)
         test_flight()
