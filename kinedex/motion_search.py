@@ -1821,6 +1821,92 @@ def subseq_dtw(cost, penalty=0.1):
     return float(prev[e] / m), int(start[e]), e
 
 
+DTW_CELLS = 1500000        # まとめて DTW するときの、1 回の (候補 × クエリ × 候補のフレーム) の大きさ
+
+
+def _dtw_many(cost, penalty=0.1):
+    """subseq_dtw を、同じクエリの B 個の候補についてまとめて行う（Python の繰り返しがクエリの長さぶんだけになる）。
+    cost: (m, B, n)。候補の長さが n に足りないところは inf にしておく（候補は後ろへだけ進むので、結果に影響しない）。
+    戻り値: (平均コスト, 候補の開始, 候補の終了)（それぞれ (B,)）"""
+    m, B, n = cost.shape
+    prev = cost[0].copy()
+    start = np.tile(np.arange(n), (B, 1))
+    for i in range(1, m):
+        # 同じ値なら 1 フレーム進む・進まない・2 フレーム進む の順に選ぶ（subseq_dtw と同じ）
+        best, src = _shift_right(prev, 1, np.inf), _shift_right(start, 1, 0)
+        d = prev + penalty
+        t = d < best
+        best, src = np.where(t, d, best), np.where(t, start, src)
+        d = _shift_right(prev, 2, np.inf) + penalty
+        t = d < best
+        start = np.where(t, _shift_right(start, 2, 0), src)
+        prev = np.where(t, d, best) + cost[i]
+    e = np.argmin(prev, axis=1)
+    k = np.arange(B)
+    return prev[k, e] / m, start[k, e], e
+
+
+def _shift_right(x, k, fill):
+    out = np.empty_like(x)
+    out[:, :k] = fill
+    out[:, k:] = x[:, :-k]
+    return out
+
+
+def _pair_cost_many(A, B):
+    """_pair_cost を、(m, D) と (b, n, D) についてまとめて行う。戻り値: (m, b, n)"""
+    b, n, D = B.shape
+    X = B.reshape(b * n, D)
+    d2 = (A * A).sum(1)[:, None] + (X * X).sum(1)[None, :] - 2.0 * (A @ X.T)
+    return np.sqrt(np.maximum(d2, 0.0) / D).reshape(len(A), b, n)
+
+
+def _score_candidates(query, qz, cands, stats, w, detail_weight):
+    """似た動きの検索の 2 段目: 候補 [(d, Clip, 開始, 長さ, 反転)] を DTW で比べる。
+    戻り値: 候補の順に、[(スコア, クリップの中の開始, 終了, 同じ骨格か)]"""
+    m = len(query)
+    pad = max(m // 4, 2)
+    mean = {}                                 # クリップごとの、体型で決まる姿勢の次元の平均（_center_posture と同じ）
+    groups = {}
+    for i, (_, c, s, mm, mir) in enumerate(cands):
+        a, b = max(0, s - pad), min(len(c), s + mm + pad)
+        same = c.signature == query.signature
+        E = c.detail.shape[1]
+        use = same and detail_weight > 0 and query.detail.shape[1] == E and E > 0
+        groups.setdefault((mir, use), []).append((b - a, i, c, a, b, same))
+    out = [None] * len(cands)
+    for (mir, use), lst in groups.items():
+        Zq, Dq = next((Z, D) for mi, Z, D in qz if mi == mir)
+        lst.sort(key=lambda x: x[:2])         # 長さの近いものをまとめて、余白を減らす
+        k = 0
+        while k < len(lst):
+            size = max(1, DTW_CELLS // (m * lst[-1][0]))
+            part = lst[k:k + size]
+            k += size
+            n = part[-1][0]
+            F = np.zeros((len(part), n, NF))
+            mu = np.zeros((len(part), 1, len(POSTURE_DIMS)))
+            for j, (ln, _, c, a, b, _) in enumerate(part):
+                F[j, :ln] = c.F[a:b]
+                if c.name not in mean:
+                    mean[c.name] = _z(c.F, stats, w)[:, POSTURE_DIMS].mean(axis=0)
+                mu[j, 0] = mean[c.name]
+            Z = _z(F, stats, w)
+            Z[:, :, POSTURE_DIMS] -= mu
+            cost = _pair_cost_many(Zq, Z)
+            if use:
+                D = np.zeros((len(part), n, Dq.shape[1]))
+                for j, (ln, _, c, a, b, _) in enumerate(part):
+                    D[j, :ln] = c.detail[a:b]
+                cost += detail_weight * _pair_cost_many(Dq.astype(float), D) / 0.3
+            lens = np.array([x[0] for x in part])
+            cost[:, np.arange(n)[None, :] >= lens[:, None]] = np.inf
+            score, js, je = _dtw_many(cost)
+            for j, (_, i, _, a, _, same) in enumerate(part):
+                out[i] = (float(score[j]), a + int(js[j]), a + int(je[j]), same)
+    return out
+
+
 def _pair_cost(A, B):
     """(m, D) と (n, D) の行どうしの距離 / sqrt(D)"""
     d2 = (A * A).sum(1)[:, None] + (B * B).sum(1)[None, :] - 2.0 * A @ B.T
@@ -1841,17 +1927,30 @@ def _result(clip, a, b, score, mirrored, same, **kw):
     return r
 
 
+def _name_test(patterns):
+    """名前のパターンのどれかに合うかを調べる関数。ワイルドカードの無いものは集合で調べる
+    （ビューアは絞り込んだクリップの名前を全部並べて渡すので、1 つずつ照らすと本数の 2 乗の時間がかかる）"""
+    exact, globs = set(), []
+    for p in patterns:
+        if re.search(r"[*?\[]", re.sub(r"\[[*?\[]\]", "", p)):
+            globs.append(p)
+        else:
+            exact.add(re.sub(r"\[([*?\[])\]", r"\1", p))
+    return lambda name: name in exact or any(fnmatch.fnmatchcase(name, p) for p in globs)
+
+
 def _filter_clips(index, query, same_skeleton=None, exclude=None, include=None):
     out = []
+    drop, keep = _name_test(exclude or []), _name_test(include or [])
     for c in index.all():
         same = query is not None and c.signature == query.signature
         if same_skeleton is True and not same:
             continue
         if same_skeleton is False and same:
             continue
-        if exclude and any(fnmatch.fnmatchcase(c.name, p) for p in exclude):
+        if exclude and drop(c.name):
             continue
-        if include and not any(fnmatch.fnmatchcase(c.name, p) for p in include):
+        if include and not keep(c.name):
             continue
         out.append(c)
     return out
@@ -2091,30 +2190,18 @@ def search_similar(index, query, top=20, weights=None, speed_range=(0.7, 1.4), m
     cands = [(d, c, s_, mm_, mir) for d, _, _, c, s_, mm_, mir in cands[:K]]
 
     # 2段目: DTW で並べ替え
-    results = []
-    zcache = {}
-    for d0, c, s, mm, mir in cands:
-        same = c.signature == query.signature
-        Zq, Dq = next((Z, D) for mi, Z, D in qz if mi == mir)
-        pad = max(m // 4, 2)
-        a, b = max(0, s - pad), min(len(c), s + mm + pad)
-        if c.name not in zcache:
-            zcache[c.name] = _center_posture(_z(c.F, stats, w))
-        Zc = zcache[c.name][a:b]
-        cost = _pair_cost(Zq, Zc)
-        if same and detail_weight > 0 and Dq.shape[1] == c.detail.shape[1] and Dq.shape[1] > 0:
-            cost = cost + detail_weight * _pair_cost(Dq.astype(float), c.detail[a:b].astype(float)) / 0.3
-        score, js, je = subseq_dtw(cost)
-        results.append(_result(c, a + js, a + je, score, mir, same, prefilter=d0))
+    results = [_result(c, a, b, score, mir, same, prefilter=d0) for (d0, c, _, _, mir), (score, a, b, same)
+               in zip(cands, _score_candidates(query, qz, cands, stats, w, detail_weight))]
     results.sort(key=lambda r: r["score"])
-    out, per = [], {}
+    out, per = [], {}                                      # per: クリップごとの、残した結果
     for r in results:
-        if per.get(r["clip"], 0) >= per_clip:
+        mine = per.setdefault(r["clip"], [])
+        if len(mine) >= per_clip:
             continue
-        if any(o["clip"] == r["clip"] and _overlap(o["start"], o["end"], r["start"], r["end"]) >
-               0.5 * min(o["end"] - o["start"], r["end"] - r["start"]) for o in out):
+        if any(_overlap(o["start"], o["end"], r["start"], r["end"]) >
+               0.5 * min(o["end"] - o["start"], r["end"] - r["start"]) for o in mine):
             continue
-        per[r["clip"]] = per.get(r["clip"], 0) + 1
+        mine.append(r)
         out.append(r)
         if len(out) >= top:
             break
@@ -2498,6 +2585,41 @@ def tag_index_auto(index, rules=None):
     return save_tag_section(index, "auto", auto)
 
 
+SUGGEST_SAMPLE = 500        # タグの提案: ふつうの動きとの近さ（スコアの中央値）を見積もるクリップの数。これ以下なら全部を比べる
+SUGGEST_CANDIDATES = 400    # タグの提案: まず細かく比べる、近い区間の数。遠い側にも合いそうなものがあれば、すべてを比べる
+SUGGEST_MARGIN = 1.25       # タグの提案: 「合いそう」とみなすスコアの余裕（一致度の下限に当たるスコアの何倍まで見るか）
+
+
+def _spread_example(index, q, min_confidence):
+    """タグの例 q に似た区間を集める。戻り値: (search_similar の結果, 全クリップのスコアの中央値)。近い区間が無ければ ([], 0)。
+    クリップが多いときは、中央値を一部のクリップから見積もり、一致度が min_confidence に届く区間が、
+    近い SUGGEST_CANDIDATES 個の遠い側にはもう無ければ、そこで止める（すべてを細かく比べると、例の数だけ長くかかるため）。
+    まだありそうなら、すべてのクリップを比べる。"""
+    n = len(index.clips)
+
+    def search(k, clips, **kw):
+        return search_similar(index, q, top=8 * clips, per_clip=8, candidates=k, upper_position=True, **kw)
+
+    def middle(res):
+        best = {}
+        for r in res:
+            best[r["clip"]] = min(best.get(r["clip"], np.inf), r["score"])
+        return float(np.median(list(best.values()))) if len(res) >= 3 else 0.0
+    if n <= SUGGEST_SAMPLE:
+        res = search(16 * n, n)
+        return res, middle(res)
+    pick = np.random.default_rng(0).choice(n, SUGGEST_SAMPLE, replace=False)      # 毎回同じクリップを選ぶ
+    names = index.names()
+    names = [re.sub(r"([*?\[])", r"[\1]", names[i]) for i in pick]
+    bg = middle(search(16 * SUGGEST_SAMPLE, SUGGEST_SAMPLE, include=names))
+    res = search(SUGGEST_CANDIDATES, n)
+    far = sorted(res, key=lambda r: r["prefilter"])[-max(1, len(res) // 4):]
+    if any(r["score"] < bg * (1.0 - min_confidence) * SUGGEST_MARGIN for r in far):
+        res = search(16 * n, n)
+        bg = middle(res)
+    return res, bg
+
+
 def suggest_tags(index, min_confidence=0.7, max_per_example=None):
     """人が付けたタグ（user）を、似た動きの区間に広げて提案（suggested）を作る。
     タグの付いた区間をそれぞれクエリにして「似た動きの検索」を行い（短い動作もそのままの長さで比べる）、
@@ -2509,7 +2631,6 @@ def suggest_tags(index, min_confidence=0.7, max_per_example=None):
     if not examples:
         _log("人が付けたタグがありません。先に tag add でタグを付けてください。")
         return save_tag_section(index, "suggested", {})
-    n_clips = len(index.clips)
     hits = {}                                # (tag, clip) → [[start, end, conf, n]]
     for k, (cn, t) in enumerate(examples):
         _progress(k, len(examples))
@@ -2521,14 +2642,7 @@ def suggest_tags(index, min_confidence=0.7, max_per_example=None):
         if b - a < 6:
             continue
         q = c.slice(a, b)
-        res = search_similar(index, q, top=8 * n_clips, per_clip=8, candidates=16 * n_clips,
-                             upper_position=True)
-        if len(res) < 3:
-            continue
-        best = {}
-        for r in res:
-            best[r["clip"]] = min(best.get(r["clip"], np.inf), r["score"])
-        bg = float(np.median(list(best.values())))
+        res, bg = _spread_example(index, q, min_confidence)
         if bg <= 1e-9:
             continue
         for r in res[:max_per_example or len(res)]:

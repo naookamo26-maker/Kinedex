@@ -1097,6 +1097,56 @@ def test_stale(root):
     check(not got.clips and status[0]["source"] == d and "作り直" in err, "すべて古ければ、作り直すように知らせる")
 
 
+def test_batch():
+    print("[まとめて計算]")
+    rng = np.random.default_rng(3)
+    ok = True
+    for m in (6, 9, 31):
+        lens = [2, 3, 7, 20, 41]
+        costs = [np.round(rng.random((m, n)), 1) for n in lens]      # 丸めて、同じ値の選び方も比べる
+        C = np.full((m, len(lens), max(lens)), np.inf)
+        for j, c in enumerate(costs):
+            C[:, j, :c.shape[1]] = c
+        got = ms._dtw_many(C)
+        ok = ok and all((float(got[0][j]), int(got[1][j]), int(got[2][j])) == ms.subseq_dtw(c) for j, c in enumerate(costs))
+    check(ok, "候補をまとめた DTW は、1 つずつの DTW と同じ")
+    A = rng.random((9, 5))
+    B = rng.random((4, 12, 5))
+    check(np.allclose(ms._pair_cost_many(A, B), np.stack([ms._pair_cost(A, b) for b in B], axis=1)), "距離もまとめて同じ値になる")
+
+    clips = [_clip(synth.biped_motion(k, cfg, dur=d), "%s_%s_%s" % (k, i, d))
+             for k in ("walk", "jump") for i, cfg in enumerate((synth.BIPED_A, synth.BIPED_B)) for d in (0.1, 0.2, 0.4, 2.0)]
+    clips += [_clip(synth.quad_motion("walk", dur=d), "quad%s" % d) for d in (0.3, 2.0)] + [_clip(synth.snake_motion(), "snake")]
+    stats = (np.zeros(ms.NF), np.ones(ms.NF))
+    bad = []
+    for c, s in zip(clips, tr.ClipStates.many(clips, stats)):
+        one = tr.ClipStates(c, stats)
+        for k, v in one.__dict__.items():
+            if not np.array_equal(np.asarray(v, dtype=object if k in ("slots", "signature") else None),
+                                  np.asarray(getattr(s, k), dtype=object if k in ("slots", "signature") else None)):
+                bad.append((c.name, k))
+    check(not bad, "接続の状態は、まとめても 1 本ずつでも同じ（短いクリップ・四足・脚の無い骨格も。%s）" % bad[:3])
+
+    t = ms._name_test(["a[[]1].fbx", "b[*].fbx", "walk*", "x[12].fbx"])
+    check(t("a[1].fbx") and t("b*.fbx") and not t("bb.fbx") and t("walk_3") and t("x1.fbx") and not t("x3.fbx"),
+          "名前の絞り込みは、ワイルドカードの無いものとあるものを一緒に使える")
+
+
+def test_suggest_large(idx):
+    print("[本数が多いときのタグの提案]")
+    q = idx.get(idx.names()[0]).slice(0, 40)
+    keep = ms.SUGGEST_SAMPLE, ms.SUGGEST_CANDIDATES
+    try:
+        res, bg = ms._spread_example(idx, q, 0.3)
+        want = {(r["clip"], r["start"], r["end"]) for r in res if r["score"] <= 0.7 * bg}
+        ms.SUGGEST_SAMPLE, ms.SUGGEST_CANDIDATES = 12, 8       # 少ない本数でも、一部から見積もる道を通す
+        res2, bg2 = ms._spread_example(idx, q, 0.3)
+    finally:
+        ms.SUGGEST_SAMPLE, ms.SUGGEST_CANDIDATES = keep
+    got = {(r["clip"], r["start"], r["end"]) for r in res2 if r["score"] <= 0.7 * bg2}
+    check(want and got == want, "候補を絞っても、同じ区間を提案する（%d 件・中央値 %.2f と %.2f）" % (len(want), bg, bg2))
+
+
 def test_ignore(root):
     print("[除外する骨]")
     check(ms.parse_ignore("*Finger*; *_weapon* ,\n *finger*  ik_?") == ["*finger*", "*_weapon*", "ik_?"],
@@ -1228,6 +1278,7 @@ def main():
         test_semi_human()
         test_spare_legs()
         test_loop()
+        test_batch()
         test_real_world(root)
         test_flight()
         test_binary(root)
@@ -1252,6 +1303,7 @@ def main():
         test_search(idx)
         test_poses(idx)
         test_tags(idx)
+        test_suggest_large(idx)
         test_duplicates(idx)
         test_map(idx, root)
         test_body_type(idx, root)
