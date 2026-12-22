@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """motion_search / fbx_reader のテスト（Maya 不要）。 python tests/test_motion_search.py"""
+import json
 import math
 import os
 import shutil
@@ -18,6 +19,7 @@ import motion_map as mm  # noqa: E402
 import motion_search as ms  # noqa: E402
 import query as qy  # noqa: E402
 import transition as tr  # noqa: E402
+import workspace as ws  # noqa: E402
 import synth  # noqa: E402
 
 FAILS = []
@@ -845,8 +847,10 @@ def test_rebuild_failure(root):
     synth.write_ascii_fbx(os.path.join(d, "a", "run.fbx"), synth.biped_motion("run", synth.BIPED_A))
     synth.write_ascii_fbx(os.path.join(root, "upd2", "jump.fbx"), synth.biped_motion("jump", synth.BIPED_A))
     ix = os.path.join(root, "upd_index")
-    ms.build_index(os.path.join(root, "upd2"), ix, workers=1)
     ms.build_index(d, ix, workers=1)
+    old = ms.MotionIndex(ix)                          # 0.33.0 までのように、別のフォルダのクリップが混ざった状態にする
+    old.add(ms.clip_from_fbx(os.path.join(root, "upd2", "jump.fbx")))
+    old.save()
     before = ms.MotionIndex(ix).get("a/walk.fbx").F.copy()
     for name in ("walk.fbx", "run.fbx"):              # 同じパスを壊れたファイルで置き換える
         p = os.path.join(d, "a", name)
@@ -927,6 +931,170 @@ def test_partial_takes(root):
         check(sorted(idx.clips) == sorted(names[:2]), "保存したインデックスにも反映する")
     finally:
         fbx_reader.load_fbx, fbx_reader.sample_skeleton = load0, sample0
+
+
+def test_other_folder(root):
+    print("[別のフォルダから作ったインデックス]")
+    a, b, ix = (os.path.join(root, "src", n) for n in ("a", "b", "index"))
+    for d, kinds in ((a, ("idle", "walk", "run")), (b, ("walk", "jump"))):
+        os.makedirs(os.path.join(d, "sub"))
+        for k in kinds:
+            synth.write_ascii_fbx(os.path.join(d, "sub", k + ".fbx"),
+                                  synth.biped_motion(k if d == a else "punch", synth.BIPED_A))
+    ms.build_index(a, ix, workers=1)
+    before = ms.MotionIndex(ix).get("sub/walk.fbx").F.copy()
+    try:
+        ms.build_index(b, ix, workers=1)
+        err = None
+    except ms.OtherFolderError as e:
+        err = str(e)
+    idx = ms.MotionIndex(ix)
+    check(err and a in err and len(idx.clips) == 3 and np.array_equal(idx.get("sub/walk.fbx").F, before),
+          "別のフォルダから作ろうとすると断り、元のインデックスを変えない")
+    with open(idx.manifest_path, encoding="utf-8") as f:     # 0.33.0 までのインデックスには、元のフォルダの記録が無い
+        data = json.load(f)
+    data.pop("build")
+    with open(idx.manifest_path, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    check(ms.other_source(ix, b) == (a, 3) and ms.other_source(ix, os.path.join(a, ".")) is None,
+          "元のフォルダの記録が無くても、クリップのパスから見分ける")
+    idx = ms.build_index(b, ix, workers=1, replace=True)
+    check(sorted(idx.clips) == ["sub/jump.fbx", "sub/walk.fbx"] and ms.source_folder(ms.MotionIndex(ix)) == b,
+          "置き換えると、新しいフォルダのクリップだけになる（%s）" % sorted(idx.clips))
+    st = ms.TagStore(ix)
+    st.add("sub/jump.fbx", 0, 10, "跳ぶ")
+    st.save()
+    os.rename(os.path.join(b, "sub", "walk.fbx"), os.path.join(b, "sub", "other.fbx"))
+    synth.write_ascii_fbx(os.path.join(b, "sub", "other.fbx"), synth.biped_motion("run", synth.BIPED_A))
+    idx = ms.build_index(os.path.join(b, "sub"), ix, workers=1, replace=True)
+    check(sorted(idx.clips) == ["jump.fbx", "other.fbx"] and "jump.fbx" in ms.TagStore(ix).data["user"],
+          "下のフォルダに置き換えると、名前を付け直してタグも付いていく（%s）" % sorted(idx.clips))
+
+
+def test_renamed(root):
+    print("[改名・移動した FBX のタグとお気に入り]")
+    d, ix = os.path.join(root, "ren"), os.path.join(root, "ren_index")
+    os.makedirs(os.path.join(d, "x"))
+    for k in ("idle", "walk", "run", "jump", "punch"):
+        synth.write_ascii_fbx(os.path.join(d, k + ".fbx"), synth.biped_motion(k, synth.BIPED_A))
+    for n in ("twin1", "twin2"):                      # 中身がまったく同じ 2 本
+        synth.write_ascii_fbx(os.path.join(d, n + ".fbx"), synth.biped_motion("walk", synth.BIPED_B))
+    ms.build_index(d, ix, workers=1)
+    st = ms.TagStore(ix)
+    for n in ("idle", "walk", "run", "jump", "punch", "twin1", "twin2"):
+        st.add(n + ".fbx", 0, 30, "T-" + n)
+    st.data["rejected"] = {"walk.fbx": [{"tag": "走る", "start": 0.0, "end": 9.0}]}
+    st.save()
+    cs = ws.CollectionStore(ix)
+    cs.add("良い", "walk.fbx", 0, 30)
+    cs.add("良い", "idle.fbx", 0, 30)
+    cs.save()
+
+    def mv(a, b):
+        os.rename(os.path.join(d, a), os.path.join(d, b))
+    mv("walk.fbx", "aruki.fbx")                       # 改名
+    mv("run.fbx", "x/run.fbx")                        # 移動
+    mv("jump.fbx", "x/tobu.fbx")                      # 両方
+    os.utime(os.path.join(d, "x", "tobu.fbx"), (1, 1))    # 更新日時が変わっても、中身で見分ける
+    os.remove(os.path.join(d, "punch.fbx"))           # 消した
+    mv("twin1.fbx", "x/twin1.fbx")                    # 同じ中身の 2 本は、ファイル名で見分ける
+    mv("twin2.fbx", "x/twin2.fbx")
+    log = []
+    ms._log_sink = log
+    try:
+        ms.build_index(d, ix, workers=1)
+    finally:
+        ms._log_sink = None
+    tags = {c: [t["tag"] for t in lst] for c, lst in ms.TagStore(ix).data["user"].items() if lst}
+    check(tags == {"idle.fbx": ["T-idle"], "aruki.fbx": ["T-walk"], "x/run.fbx": ["T-run"], "x/tobu.fbx": ["T-jump"],
+                   "x/twin1.fbx": ["T-twin1"], "x/twin2.fbx": ["T-twin2"], "punch.fbx": ["T-punch"]},
+          "同じ中身のクリップにタグを付け替え、消したものは残す（%s）" % tags)
+    check(ms.TagStore(ix).data["rejected"].keys() == {"aruki.fbx"}, "却下した提案も付け替える")
+    check([x["clip"] for x in ws.CollectionStore(ix).collections["良い"]] == ["aruki.fbx", "idle.fbx"], "お気に入りも付け替える")
+    check(any(x.startswith("改名・移動した 5 本") for x in log) and any(x.startswith("注意: ") and "punch.fbx" in x for x in log),
+          "付け替えた数と、付け替えられなかったものを知らせる")
+    for n in ("x/twin1.fbx", "x/twin2.fbx"):          # どちらがどちらか決められない改名（更新日時も変わった）
+        mv(n, n.replace("twin", "zz"))
+        os.utime(os.path.join(d, n.replace("twin", "zz")), (5, 5))
+    del log[:]
+    ms._log_sink = log
+    try:
+        ms.build_index(d, ix, workers=1)
+    finally:
+        ms._log_sink = None
+    left = ms.TagStore(ix).data["user"]
+    check("x/twin1.fbx" in left and "x/twin2.fbx" in left and any(x.startswith("注意: ") for x in log),
+          "同じ中身が複数あって決められないときは、付け替えずに知らせる")
+    p = os.path.join(d, "aruki.fbx")                  # 改名と一緒に計算の条件が変わっても、大きさと更新日時で見分ける
+    s = os.stat(p)
+    mv("aruki.fbx", "walk.fbx")
+    ms.build_index(d, ix, workers=1, extra_ignore="*ToeBase")
+    check(os.stat(os.path.join(d, "walk.fbx")).st_mtime == s.st_mtime and "walk.fbx" in ms.TagStore(ix).data["user"],
+          "除外する骨を一緒に変えても付け替える")
+    with open(os.path.join(ix, "tags.json"), "w", encoding="utf-8") as f:
+        f.write("{")
+    mv("walk.fbx", "w2.fbx")
+    check("w2.fbx" in ms.build_index(d, ix, workers=1).clips, "tags.json が壊れていても、インデックスは更新する")
+
+
+    # 腕を除外すると待機とパンチの特徴量が同じになる。今回足したものを選ぶ
+    d2, ix2 = os.path.join(root, "ren2"), os.path.join(root, "ren2_index")
+    os.makedirs(d2)
+    for k in ("idle", "punch"):
+        synth.write_ascii_fbx(os.path.join(d2, k + ".fbx"), synth.biped_motion(k, synth.BIPED_A))
+    ms.build_index(d2, ix2, workers=1, extra_ignore="*hand*;*head*;*fore*")
+    st = ms.TagStore(ix2)
+    st.add("idle.fbx", 0, 30, "待機OK")
+    st.save()
+    os.rename(os.path.join(d2, "idle.fbx"), os.path.join(d2, "taiki.fbx"))
+    os.utime(os.path.join(d2, "taiki.fbx"), (1, 1))
+    ms.build_index(d2, ix2, workers=1)
+    check("taiki.fbx" in ms.TagStore(ix2).data["user"], "特徴量が同じ別のクリップがあっても、改名したほうに付け替える")
+
+
+def test_stale(root):
+    print("[古い版の特徴量]")
+    d, ix = os.path.join(root, "stale"), os.path.join(root, "stale_index")
+    os.makedirs(d)
+    for k in ("idle", "walk", "run", "jump"):
+        synth.write_ascii_fbx(os.path.join(d, k + ".fbx"), synth.biped_motion(k, synth.BIPED_A))
+    idx = ms.build_index(d, ix, workers=1)
+    ms.tag_index_auto(idx)
+    auto = ms.TagStore(ix).data["auto"]
+    for n in ("walk.fbx", "run.fbx"):
+        idx.clips[n]["feature_version"] = ms.FEATURE_VERSION - 1
+    idx.save()
+    w = ws.Workspace()
+    w.add(ix)
+    for _ in range(2):                                # 開き直しても数は同じ
+        got, status = w.open()
+        check(sorted(got.clips) == ["idle.fbx", "jump.fbx"] and (status[0]["clips"], status[0]["stale"]) == (4, 2),
+              "インデックスが 1 つでも、古い版のクリップを外して数を知らせる（%s）" % status[0]["stale"])
+    q = got.get("idle.fbx")
+    names = {r["clip"] for r in ms.search_similar(got, q, top=20)}
+    check(names and names <= {"idle.fbx", "jump.fbx"}, "検索にも出ない（%s）" % sorted(names))
+    ms.tag_index_auto(got)
+    check(ms.TagStore(ix).data["auto"] == auto, "自動タグを付け直しても、外したクリップの分は残す")
+    try:
+        got.save()
+        ok = False
+    except ValueError:
+        ok = True
+    check(ok and len(ms.MotionIndex(ix).clips) == 4, "外したまま保存して消さない")
+    got, status = w.open(multi=True)
+    check(len(got.clips) == 2 and len(got.hidden) == 2 and status[0]["stale"] == 2, "まとめて開くときも同じ")
+    for m in idx.clips.values():
+        m["feature_version"] = ms.FEATURE_VERSION - 1
+    idx._dirty = True
+    idx.save()
+    w.forget()
+    got, status = w.open()
+    try:
+        ms.search_similar(got, q)
+        err = ""
+    except ValueError as e:
+        err = str(e)
+    check(not got.clips and status[0]["source"] == d and "作り直" in err, "すべて古ければ、作り直すように知らせる")
 
 
 def test_ignore(root):
@@ -1066,6 +1234,9 @@ def main():
         test_rebuild_failure(root)
         test_partial_takes(root)
         test_ignore(root)
+        test_other_folder(root)
+        test_renamed(root)
+        test_stale(root)
         data = make_data(root)
         print("[インデックス作成]")
         idx = ms.build_index(data, os.path.join(root, "index"))

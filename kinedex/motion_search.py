@@ -931,11 +931,15 @@ def usable_takes(scene, prefix=None):
 
 def clip_from_fbx(path, take=0, fps=SAMPLE_FPS, prefix=None, ignore=DEFAULT_IGNORE, name=None, include=()):
     scene = fbx_reader.load_fbx(path)
+    extra = {"file": os.path.abspath(path), "include": parse_ignore(list(include)),
+             "ignore_extra": [p for p in parse_ignore(list(ignore)) if p not in DEFAULT_IGNORE]}
+    if prefix:
+        extra["prefix"] = prefix
     if take == 0:                       # 既定は、使えるテイクのうち最初のもの
         ok = usable_takes(scene, prefix)
         take = ok[0] if ok else 0
     sk = fbx_reader.sample_skeleton(scene, take, fps, prefix=prefix)
-    return extract_clip(sk, name or os.path.basename(path), ignore, {"file": os.path.abspath(path)}, include)
+    return extract_clip(sk, name or os.path.basename(path), ignore, extra, include)
 
 
 # =============================================================================
@@ -1148,7 +1152,9 @@ class MotionIndex(object):
         self._loaded = False
         self._dirty = False
         self._legacy = False
-        self.build_settings = {}           # 作成の設定（{"include": 使う骨, "ignore": 足した除外の骨のパターン}）。更新・作り直しでも同じものを使う
+        self.hidden = {}                   # 特徴量の版が古いので検索から外したクリップ（hide_stale。名前 → meta）
+        # 作成の設定（{"include": 使う骨, "ignore": 足した除外の骨のパターン, "folder": 元の FBX のフォルダ}）。更新・作り直しでも使う
+        self.build_settings = {}
         if os.path.exists(self.manifest_path):
             with open(self.manifest_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -1163,6 +1169,18 @@ class MotionIndex(object):
             self.build_settings = data.get("build") or {}
         elif not create:
             raise ValueError("インデックスがありません: %s" % index_dir)
+
+    def hide_stale(self):
+        """特徴量の版が今と違うクリップを hidden に移し、検索・一覧に出さない（計算が違うので比べられない）。
+        ファイルは変えない。外したあとは読むだけにする（save すると消えるので断る）。戻り値: 外している数"""
+        old = [n for n, m in self.clips.items() if m.get("feature_version") != FEATURE_VERSION]
+        if old:
+            for n in old:
+                self.hidden[n] = self.clips.pop(n)
+                self._cache.pop(n, None)
+            self._stats = None
+            self._packed_cache = None
+        return len(self.hidden)
 
     def _npz(self, name):
         """古い形式（INDEX_VERSION 1）のクリップごとのファイル"""
@@ -1207,6 +1225,8 @@ class MotionIndex(object):
                 self.clips[n]["yaw0"] = round(math.atan2(fx, fz), 5)
 
     def save(self):
+        if self.hidden:
+            raise ValueError("古い版のクリップを外して開いているインデックスは保存できません")
         os.makedirs(self.dir, exist_ok=True)
         if self._dirty:
             self._load_all()
@@ -1298,7 +1318,8 @@ class MotionIndex(object):
         if self._stats is None:
             F = self.packed()["F"]
             if not len(self.clips):
-                raise ValueError("インデックスが空です")
+                raise ValueError("すべてのクリップが古い版の特徴量なので検索できません。インデックスを作り直してください"
+                                 if getattr(self, "hidden", None) else "インデックスが空です")
             # 元と左右反転（符号を変えるだけ）を合わせた平均・標準偏差。大きな配列を作らないよう、少しずつ足す
             step = 200000
             n = 2 * len(F)
@@ -1345,6 +1366,8 @@ def _read_file(path, rel, prefix, fps, ignore, all_takes, mtime, size, extra=(),
             sk = fbx_reader.sample_skeleton(scene, ti, fps, prefix=prefix)
             name = rel if len(takes) == 1 else "%s::%s" % (rel, sk["take"])
             meta = {"file": path, "mtime": mtime, "size": size}
+            if prefix:
+                meta["prefix"] = prefix
             if extra:
                 meta["ignore_extra"] = list(extra)
             if include:
@@ -1389,6 +1412,152 @@ def index_bones(index_dir):
     return parse_ignore(bs.get("include")), parse_ignore(bs.get("ignore"))
 
 
+def source_folder(index):
+    """インデックスを作った FBX のフォルダ。保存していなければ（0.33.0 まで）、クリップ名 = フォルダからの相対パス なので、
+    ファイルのパスから逆算する。分からなければ None"""
+    folder = getattr(index, "build_settings", {}).get("folder")
+    if folder:
+        return folder
+    for name, m in list(index.clips.items()) + list(getattr(index, "hidden", {}).items()):
+        f = str(m.get("file") or "")
+        fs = f.replace("\\", "/")
+        for rel in (name, name.split("::")[0]):
+            if rel and fs.endswith("/" + rel):
+                return f[:len(f) - len(rel) - 1]
+    return None
+
+
+def _path_key(p):
+    return os.path.normcase(os.path.normpath(os.path.abspath(p)))
+
+
+def _same_folder(a, b):
+    if _path_key(a) == _path_key(b):
+        return True
+    try:
+        return os.path.samefile(a, b)       # ネットワークドライブの割り当て・リンクなど、書き方だけが違うとき
+    except OSError:
+        return False
+
+
+class OtherFolderError(ValueError):
+    """別のフォルダから作ったインデックスに、作ろうとした"""
+
+
+def other_source(index_dir, folder):
+    """index_dir のインデックスが folder とは別のフォルダから作ったものなら (元のフォルダ, クリップの数)。違えば None"""
+    try:
+        idx = MotionIndex(index_dir)
+    except (ValueError, OSError):
+        return None
+    src = source_folder(idx) if idx.clips else None
+    return (src, len(idx.clips)) if src and not _same_folder(src, folder) else None
+
+
+def check_source(index_dir, folder):
+    """別のフォルダから作ったインデックスなら OtherFolderError（混ぜると、同じ名前のクリップが上書きされるため）"""
+    other = other_source(index_dir, folder)
+    if other:
+        raise OtherFolderError("この保存先は、別のフォルダ（%s）から作ったインデックスです（%d 本）。別の保存先にするか、"
+                               "置き換える指定（replace）を付けてください" % other)
+
+
+# ---- 改名・移動した FBX に、タグとお気に入りを付け替える -------------------------
+def _same_motion(ma, a, mb, b):
+    """2 つのクリップ (meta, Clip or None) が同じ中身か。特徴量を比べ、計算の条件が違って比べられなければ
+    ファイルの大きさと更新日時で見る（改名・移動では変わらない）。"""
+    def cond(m):
+        return m.get("feature_version"), parse_ignore(m.get("ignore_extra")), parse_ignore(m.get("include"))
+    if a is not None and b is not None and cond(ma) == cond(mb):
+        if ma.get("signature") != mb.get("signature") or a.detail.shape != b.detail.shape or a.contacts.shape != b.contacts.shape:
+            return False
+        # 保存した側は float16 に落としてあるので、その誤差のぶんは同じとみなす
+        return bool(np.allclose(a.src_frames, b.src_frames, atol=1e-3) and np.array_equal(a.contacts, b.contacts)
+                    and np.allclose(a.F, b.F, rtol=2e-3, atol=2e-3) and np.allclose(a.detail, b.detail, rtol=2e-3, atol=2e-3))
+    return bool(ma.get("size")) and ma.get("size") == mb.get("size") and ma.get("mtime") == mb.get("mtime") \
+        and ma.get("take") == mb.get("take")
+
+
+def _match_moved(gone, idx, names, taken, before):
+    """無くなったクリップ gone {名前: (meta, Clip or None)} と同じ中身のクリップを、names から探す。
+    taken: 自分のタグ・お気に入りがあるので付け替え先にしない名前。before: 更新の前からあった名前。
+    同じ中身が複数あれば（腕を除外すると待機とパンチが同じになるなど）、ファイルの大きさと更新日時・ファイル名・テイクが
+    同じもの、今回足したもの、フォルダが同じものの順に選び、決められなければ付け替えない。戻り値: {古い名前: 新しい名前}"""
+    by_len = {}
+    for n in names:
+        if n not in taken:
+            by_len.setdefault(idx.clips[n].get("frames"), []).append(n)
+
+    def near(a, b):
+        pa, pb = a.split("::")[0], b.split("::")[0]
+        ma, mb = gone[a][0], idx.clips[b]
+        return (bool(ma.get("size")) and (ma.get("size"), ma.get("mtime")) == (mb.get("size"), mb.get("mtime")),
+                os.path.basename(pa).lower() == os.path.basename(pb).lower(), a.split("::")[1:] == b.split("::")[1:],
+                b not in before, os.path.dirname(pa) == os.path.dirname(pb))
+    cand = {}
+    for g, (m, c) in gone.items():
+        cand[g] = [n for n in by_len.get(m.get("frames"), []) if _same_motion(m, c, idx.clips[n], idx.get(n))]
+    out = {}
+    while True:
+        best = None
+        for g in sorted(cand):
+            sc = sorted(((near(g, n), n) for n in cand[g]), reverse=True)
+            if sc and (len(sc) == 1 or sc[0][0] > sc[1][0]) and (best is None or sc[0][0] > best[0]):
+                best = (sc[0][0], g, sc[0][1])
+        if best is None:
+            return out
+        out[best[1]] = best[2]
+        del cand[best[1]]
+        for g in cand:
+            cand[g] = [n for n in cand[g] if n != best[2]]
+
+
+def _carry_over(idx, gone, before):
+    """無くなったクリップのタグ・お気に入りを、同じ中身の（改名・移動した）クリップに付け替える。
+    付け替えられないものは、古い名前のままファイルに残して知らせる。"""
+    if not gone:
+        return
+    col_path = os.path.join(idx.dir, "collections.json")
+    with TAG_LOCK:
+        try:
+            store = TagStore(idx.dir)
+            cols = {}
+            if os.path.exists(col_path):
+                with open(col_path, "r", encoding="utf-8") as f:
+                    cols = json.load(f)
+        except ValueError as e:          # 壊れたファイルには触らない
+            _log("注意: タグ・お気に入りのファイルが読めないので、改名したクリップに付け替えません (%s)" % e)
+            return
+        lists = list((cols.get("collections") or {}).values())
+        sections = [(k, d) for k, d in store.data.items() if isinstance(d, dict)]
+        mine = set(x["clip"] for lst in lists for x in lst)
+        for k, d in sections:
+            if k not in ("auto", "suggested"):
+                mine.update(n for n, lst in d.items() if lst)
+        has = mine | set(n for _, d in sections for n, lst in d.items() if lst)
+        moved = _match_moved({n: v for n, v in gone.items() if n in has}, idx, idx.names(), mine, before)
+        if moved:
+            for k, d in sections:
+                for old, new in moved.items():
+                    lst = d.pop(old, None)
+                    if lst and not d.get(new):    # 自動タグ・提案は、付け替え先にあればそちらを残す
+                        d[new] = lst
+            for lst in lists:
+                for x in lst:
+                    x["clip"] = moved.get(x["clip"], x["clip"])
+            store.save()
+            if lists:
+                _write_json(col_path, cols)
+    n = sum(1 for o in moved if o in mine)
+    if n:
+        ex = next(o for o in sorted(moved) if o in mine)
+        _log("改名・移動した %d 本に、タグ・お気に入りを付け替えました（例: %s → %s）" % (n, ex, moved[ex]))
+    lost = sorted(o for o in gone if o in mine and o not in moved)
+    if lost:
+        _log("注意: タグ・お気に入りの付いた %d 本が無くなり、同じ中身のクリップも決められません（%s%s）。"
+             "タグは古い名前のまま残っています" % (len(lost), "、".join(lost[:3]), " など" if len(lost) > 3 else ""))
+
+
 def _can_spawn():
     """子プロセス（spawn）で Python を起こせるか。Maya などに組み込まれた Python では、sys.executable が
     Python ではない（maya.exe など）ので、並べて読まない（mayapy は Python として起こせる）。"""
@@ -1405,15 +1574,21 @@ def default_workers():
 
 def build_index(folder, index_dir, patterns=("*.fbx",), recursive=True, prefix=None, fps=SAMPLE_FPS,
                 force=False, ignore=DEFAULT_IGNORE, all_takes=True, prune=True, workers=None, extra_ignore=None,
-                include=None):
+                include=None, replace=False):
     """フォルダ以下の FBX からインデックスを作る（変更のないファイルは飛ばす）。
     extra_ignore: ignore に足す除外の骨の名前のパターン（文字列かリスト。parse_ignore）。インデックスに保存し、
     None なら前に保存したものを使う。前と変わったら、すべてのファイルを読み直す。
     include: 使う骨の名前のパターン（空ならすべて。合うものだけを残し、そこから除外する）。extra_ignore と同じく保存する。
+    別のフォルダから作ったインデックスなら OtherFolderError。replace が真なら、folder のクリップだけに置き換える。
+    改名・移動した FBX には、同じ中身のクリップを探してタグとお気に入りを付け替える。
     workers: FBX を並べて読むプロセスの数（None = default_workers()、1 = 並べない）。ファイルは 1 本ずつ独立して読めるので、
     コアの数に近い分だけ速くなる（ネットワーク上のファイルは読み込みの速さで頭打ちになる）。"""
-    idx = MotionIndex(index_dir, create=True)
     folder = os.path.abspath(folder)
+    if not replace:
+        check_source(index_dir, folder)
+    idx = MotionIndex(index_dir, create=True)
+    # 置き換えの途中で止まっても、次にまた別のフォルダと分かるように、終わるまでは元のフォルダを残す
+    idx.build_settings["folder"] = (source_folder(idx) if idx.clips else None) or folder
     old_extra = parse_ignore(idx.build_settings.get("ignore"))
     extra = old_extra if extra_ignore is None else parse_ignore(extra_ignore)
     old_inc = parse_ignore(idx.build_settings.get("include"))
@@ -1438,6 +1613,23 @@ def build_index(folder, index_dir, patterns=("*.fbx",), recursive=True, prefix=N
     if not files:
         raise RuntimeError("FBX が見つかりません: %s" % folder)
     seen = set()
+    gone = {}                                       # 外したクリップ（名前 → (meta, Clip)）。タグの付け替え先を探すのに使う
+
+    def drop(n):
+        m = idx.clips.get(n)
+        if m is None:                               # 特徴量を読んだときに一覧から外れたもの
+            return
+        try:
+            gone[n] = (m, idx.get(n))
+        except KeyError:                            # 特徴量のファイルに無いクリップ
+            gone[n] = (m, None)
+        idx.remove(n)
+
+    before = set(idx.clips)
+    by_file = {}
+    for n, m in idx.clips.items():
+        if m.get("file"):
+            by_file.setdefault(os.path.normcase(m["file"]), []).append(n)
     has_preview = idx.preview_names()
     n_new = n_skip = n_fail = 0
     t_start = time.time()
@@ -1445,11 +1637,12 @@ def build_index(folder, index_dir, patterns=("*.fbx",), recursive=True, prefix=N
     for i, path in enumerate(files):
         rel = os.path.relpath(path, folder).replace("\\", "/")
         st = os.stat(path)
-        prev = [n for n, m in idx.clips.items() if m.get("file") == path]
+        prev = by_file.get(os.path.normcase(path), [])
         if not force and prev and all(m.get("mtime") == st.st_mtime and m.get("size") == st.st_size
                                       and m.get("feature_version") == FEATURE_VERSION and n in has_preview
                                       and parse_ignore(m.get("ignore_extra")) == extra
                                       and parse_ignore(m.get("include")) == inc
+                                      and n.split("::")[0] == rel     # 上・下のフォルダに置き換えると名前が変わる
                                       for n, m in ((n, idx.clips[n]) for n in prev)):
             seen.update(prev)
             n_skip += 1
@@ -1487,7 +1680,7 @@ def build_index(folder, index_dir, patterns=("*.fbx",), recursive=True, prefix=N
                     seen.add(n)
                     _log("%s: 前のクリップ %s を残します" % (head, n))
                 else:                               # 読めた結果、テイクが減った・名前が変わった
-                    idx.remove(n)
+                    drop(n)
             for name, meta, F, D, C, S, PL, pv in clips:
                 c = Clip(name, meta, F, D, C, S, PL)
                 c.preview = pv
@@ -1538,11 +1731,18 @@ def build_index(folder, index_dir, patterns=("*.fbx",), recursive=True, prefix=N
             done(t, None, e)
             continue
         done(t, res, None)
-    if prune:
-        # フォルダの中のファイルだけ（/a/b を作り直すときに /a/bc のクリップを消さない）
-        inside = folder.rstrip("\\/") + os.sep
-        for n in [n for n in idx.clips if n not in seen and str(idx.clips[n].get("file", "")).startswith(inside)]:
-            idx.remove(n)
+    # フォルダの中のファイルだけ（/a/b を作り直すときに /a/bc のクリップを消さない）。置き換えるときは、読んだもののほかすべて
+    inside = os.path.normcase(folder.rstrip("\\/") + os.sep)
+    rest = [n for n in idx.clips if n not in seen]
+    out = [n for n in rest if not os.path.normcase(str(idx.clips[n].get("file", ""))).startswith(inside)]
+    if replace or prune:
+        for n in rest if replace else set(rest) - set(out):
+            drop(n)
+    if out and not replace:                         # 0.33.0 までに混ざったもの
+        _log("注意: 別のフォルダから作ったクリップが %d 本混ざっています（例: %s）。分けるには、新しい保存先に作ってください"
+             % (len(out), idx.clips[out[0]].get("file")))
+    idx.build_settings["folder"] = folder
+    _carry_over(idx, gone, before)
     idx.save()
     _log("完了: 追加・更新 %d / 変更なし %d / 失敗 %d（%.1f 秒）" % (n_new, n_skip, n_fail, time.time() - t_start))
     return idx
@@ -2278,7 +2478,10 @@ def save_tag_section(index, src, value):
     ほかの領域（人が付けたタグなど）は、保存の直前に読み直した最新の中身を残す。"""
     with TAG_LOCK:
         store = tag_store(index)
-        store.data[src] = value
+        old = store.data.get(src) or {}
+        # 古い版なので検索から外しているクリップのものは、計算できないので前のまま残す
+        keep = {n: old[n] for n in getattr(index, "hidden", {}) if n in old}
+        store.data[src] = dict(keep, **value)
         store.save()
         return store
 
@@ -2392,6 +2595,8 @@ def main(argv=None):
                         "合う骨だけを残す。インデックスに保存し、省略すると前のものを使う")
     p.add_argument("--ignore", default=None,
                    help="除外する骨の名前（ワイルドカード。; で区切って複数。例: \"*finger*;*_weapon*\"）。インデックスに保存し、省略すると前のものを使う")
+    p.add_argument("--replace", action="store_true",
+                   help="別のフォルダから作ったインデックスを、このフォルダのクリップだけに置き換える（同じ名前のクリップのタグは引き継ぐ）")
     p.add_argument("--workers", type=int, default=None, help="FBX を並べて読むプロセスの数（既定: CPU のコア数、8 まで。1 で並べない）")
     p = sub.add_parser("info", help="インデックスの概要")
     p.add_argument("index")
@@ -2426,8 +2631,11 @@ def main(argv=None):
     a = ap.parse_args(argv)
 
     if a.cmd == "build":
-        build_index(a.folder, a.index, prefix=a.prefix, force=a.force, all_takes=not a.first_take_only, extra_ignore=a.ignore, include=a.include,
-                    workers=a.workers)
+        try:
+            build_index(a.folder, a.index, prefix=a.prefix, force=a.force, all_takes=not a.first_take_only, extra_ignore=a.ignore,
+                        include=a.include, workers=a.workers, replace=a.replace)
+        except OtherFolderError as e:
+            sys.exit(str(e).replace("（replace）", "（--replace）"))
         return
     if a.cmd == "skeleton":
         c = clip_from_fbx(a.fbx, prefix=a.prefix)
@@ -2437,6 +2645,8 @@ def main(argv=None):
             print("脚にしなかった末端: " + ", ".join("%s（%s）" % kv for kv in c.meta["not_legs"].items()))
         return
     idx = MotionIndex(a.index)
+    if idx.hide_stale():
+        print("古い版の特徴量のクリップ %d 本を外しています。build で作り直してください" % len(idx.hidden), file=sys.stderr)
     if a.cmd == "info":
         print(idx.summary())
         return

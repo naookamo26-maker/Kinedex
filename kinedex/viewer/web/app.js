@@ -3087,7 +3087,9 @@ async function onJobDone(nj) {
   if (nj.kind === 'インデックス作成' && indexKey() !== before) await afterIndexChange();
   else { await loadTags(); if (S.query?.mode === 'shelf') refreshShelfResults(); }
   if (nj.kind === '重複の検出' && !nj.error) return showDupes();
-  toast(nj.error ? `${nj.kind}に失敗しました: ${nj.error}` : `${nj.kind}が終わりました`, !!nj.error);
+  const notes = nj.error ? [] : nj.log.filter((x) => /^(注意: |改名・移動した)/.test(x));      // 見落とすと困る知らせ
+  toast(nj.error ? `${nj.kind}に失敗しました: ${nj.error}` : [`${nj.kind}が終わりました`, ...notes].join('。'),
+    !!nj.error || notes.some((x) => x.startsWith('注意: ')), notes.length ? 12000 : undefined);
 }
 // 開いているインデックス（ワークスペースなら一覧）を表す文字列。変わったかどうかを見る
 const indexKey = () => JSON.stringify([S.state?.index_dir || '', wsEntries().map((e) => [e.path, e.label, e.enabled])]);
@@ -3185,7 +3187,7 @@ async function openIndex(path) {
 }
 function warnStale() {
   const bad = wsEntries().filter((e) => e.error || e.stale);
-  if (bad.length) toast(`作り直しが必要なインデックスがあります: ${bad.map((e) => e.label).join('、')}`, true, 6000);
+  if (bad.length) toast(`作り直しが必要なインデックスがあります: ${bad.map((e) => e.label + (e.stale ? `（古い版の ${e.stale} 本は検索に入りません）` : '')).join('、')}。左上のパスを押すと作り直せます`, true, 8000);
 }
 $('dlgOk').onclick = () => guard(async () => {
   if (D.mode === 'index') {
@@ -3231,6 +3233,7 @@ async function openBuildDlg() {
   const st = S.state || {};
   $('bFolder').value = ''; $('bIndex').value = st.index_dir || ''; $('bIgnore').value = ''; $('bInclude').value = ''; $('bForce').checked = false;
   $('bFolderList').innerHTML = (st.recent_folders || []).map((p) => `<option value="${esc(p)}">`).join('');
+  $('bOther').classList.add('hidden');
   $('buildDlg').classList.remove('hidden');
   await loadBuildSettings(true);
   $('bFolder').focus();
@@ -3253,12 +3256,25 @@ $('bFolder').addEventListener('change', () => { if (!$('bIndex').value.trim()) g
 $('bFolderBrowse').onclick = () => openDialog('pickFolder');
 $('bIndexBrowse').onclick = () => openDialog('pickIndex');
 $('bCancel').onclick = () => $('buildDlg').classList.add('hidden');
-$('bOk').onclick = () => guard(async () => {
-  const folder = $('bFolder').value.trim();
+// 保存先が別のフォルダから作ったインデックスなら、混ざらないように、別に作るか置き換えるかを選んでもらう
+async function submitBuild(replace = false) {
+  const folder = $('bFolder').value.trim(), index_dir = buildIndexDir();
   if (!folder) throw new Error('FBX のフォルダを入れてください');
-  renderJob(await api('build', { folder, index_dir: buildIndexDir(), force: $('bForce').checked, ignore: $('bIgnore').value, include: $('bInclude').value }));
+  const { other } = replace ? {} : await api('build/settings?' + qs({ index_dir, folder }));
+  $('bOther').classList.toggle('hidden', !other);
+  if (other) {
+    $('bOtherText').textContent = `この保存先は、別のフォルダから作ったインデックスです（${other.clips} 本）: ${other.source}` +
+      (other.exists ? '' : '（見つかりません。フォルダを移動したのなら［置き換える］を選んでください）');
+    $('bElse').classList.toggle('hidden', index_dir === pathJoin(folder, '_motion_index'));
+    return;
+  }
+  renderJob(await api('build', { folder, index_dir, force: $('bForce').checked, ignore: $('bIgnore').value, include: $('bInclude').value, replace }));
   $('buildDlg').classList.add('hidden');
-});
+}
+$('bOk').onclick = () => guard(() => submitBuild());
+$('bReplace').onclick = () => guard(() => submitBuild(true));
+$('bElse').onclick = () => guard(() => { $('bIndex').value = pathJoin($('bFolder').value.trim(), '_motion_index'); return submitBuild(); });
+['bFolder', 'bIndex'].forEach((id) => ['input', 'change'].forEach((ev) => $(id).addEventListener(ev, () => $('bOther').classList.add('hidden'))));
 $('buildDlg').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && e.target.tagName === 'INPUT' && e.target.type !== 'checkbox') { e.preventDefault(); $('bOk').click(); }
   if (e.key === 'Escape') { e.stopPropagation(); $('bCancel').click(); }
@@ -4279,6 +4295,7 @@ guard(async () => {
   loadSearches();
   loadCollections();
   if (!S.state.has_index) toast('［インデックスを開く…］か［作成・更新…］から始めてください', false, 6000);
+  else warnStale();
   setInterval(uiReport, 400);
   uiPollLoop();
   window.addEventListener('pagehide', () => navigator.sendBeacon('/api/ui/bye', JSON.stringify({ page: UI_PAGE })));
