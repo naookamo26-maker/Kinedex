@@ -73,15 +73,7 @@ def canonical_tag(tag, known):
     return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", str(tag))).strip()
 
 
-def source_folder(index):
-    """インデックスを作った FBX のフォルダ（クリップ名 = フォルダからの相対パス なので、ファイルのパスから逆算する）。"""
-    for name, m in index.clips.items():
-        f = str(m.get("file") or "")
-        fs = f.replace("\\", "/")
-        for rel in (name, name.split("::")[0]):
-            if rel and fs.endswith("/" + rel):
-                return f[:len(f) - len(rel) - 1]
-    return None
+source_folder = ms.source_folder       # インデックスを作った FBX のフォルダ
 
 
 # =============================================================================
@@ -95,6 +87,7 @@ class MultiIndex(ms.MotionIndex):
         self.dir = None
         self.parts = []
         self.clips = {}
+        self.hidden = {}                   # 特徴量の版が古いので外したクリップ（MotionIndex.hidden と同じ）
         self._where = {}
         self._cache = {}
         self._stats = None
@@ -104,10 +97,14 @@ class MultiIndex(ms.MotionIndex):
         self._legacy = False
         for label, idx, names in parts:
             self.parts.append((label, idx))
-            for n in (idx.clips if names is None else names):
+            use = set(idx.clips if names is None else names)
+            for n, m in list(idx.clips.items()) + list(idx.hidden.items()):
                 cn = label + SEP + n
-                self.clips[cn] = idx.clips[n]
-                self._where[cn] = (label, idx, n)
+                if n in use:
+                    self.clips[cn] = m
+                    self._where[cn] = (label, idx, n)
+                else:
+                    self.hidden[cn] = m
 
     def source_of(self, name):
         """クリップ名 → (ラベル, 元の名前)"""
@@ -393,7 +390,8 @@ class Workspace(object):
 
     def open(self, multi=None):
         """戻り値: (インデックス or None, 状態のリスト)。
-        使うインデックスが 1 つで multi が真でなければ、その MotionIndex をそのまま返す（クリップ名に頭を付けない）。
+        使うインデックスが 1 つで multi が真でなければ、その MotionIndex を返す（クリップ名に頭を付けない）。
+        どちらも、特徴量の版が古いクリップは外す（hidden）。
         状態: {"path", "label", "enabled", "clips", "stale"（特徴量の版が古いクリップの数）, "error", "source"}"""
         status, parts = [], []
         need = [e["path"] for e in self.entries if e["path"] not in self._opened]
@@ -423,14 +421,15 @@ class Workspace(object):
                 st["error"] = str(errors.get(e["path"], "インデックスを開けません"))
                 continue
             fresh = [n for n, m in idx.clips.items() if m.get("feature_version") == ms.FEATURE_VERSION]
-            st["clips"] = len(idx.clips)
-            st["stale"] = len(idx.clips) - len(fresh)
+            st["clips"] = len(idx.clips) + len(idx.hidden)
+            st["stale"] = st["clips"] - len(fresh)
             st["source"] = source_folder(idx)
             if st["enabled"]:
                 parts.append((e["label"], idx, fresh))
         if not parts:
             return None, status
         if len(parts) == 1 and not multi:
+            parts[0][1].hide_stale()
             return parts[0][1], status
         return MultiIndex(parts), status
 

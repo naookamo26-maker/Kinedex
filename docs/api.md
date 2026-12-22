@@ -295,7 +295,8 @@ call("agent/ui/select", {"rank": 2})                   # 2 番目の候補をつ
 | API | 用途 |
 |---|---|
 | `POST open` `{"index_dir"}` | インデックスのフォルダかワークスペース（`*.kinedex.json`）を開く |
-| `POST build` `{"folder", "index_dir"}` | インデックスを作る・更新する（裏で動きます。`GET job` の `running` が false になるまで待つ） |
+| `POST build` `{"folder", "index_dir", "replace"}` | インデックスを作る・更新する（裏で動きます。`GET job` の `running` が false になるまで待つ）。`index_dir` が別のフォルダから作ったインデックスなら断ります。`replace: true` で `folder` のクリップだけに置き換えます（元のフォルダのクリップは外れるので、先に人に確かめてください）。改名・移動でタグを付け替えられなかったクリップがあれば、`job` の `log` に「注意: 」で始まる行が出ます |
+| `GET build/settings?index_dir=&folder=` | そのインデックスの作成の設定。`folder` とは別のフォルダから作ったものなら `other` に元のフォルダと本数が入ります |
 | `GET job` | 裏の処理の状態とログ |
 | `POST tags/add` `{"clip", "tag", "start", "end"}` | タグを付ける（区間はフレーム） |
 | `POST tags/remove` `{"clip", "tag", "start"}` | タグを外す（`start` を省くと、そのタグをすべて） |

@@ -311,6 +311,10 @@ details summary svg.i { width: 14px; height: 14px; }
 .form-grid label[for=bIgnore], .form-grid label[for=bInclude] { align-self: start; padding-top: 6px; }
 .form-grid .check { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; font-size: 12px; }
 .form-grid .check input { accent-color: var(--accent); margin: 0; }
+.form-warn { display: flex; align-items: center; gap: 8px; margin-top: 12px; padding: 8px 10px; border-radius: 7px; background: color-mix(in srgb, var(--warn) 14%, transparent); color: var(--warn); font-size: 12px; }
+.form-warn.hidden { display: none; }
+.form-warn span { flex: 1; overflow-wrap: anywhere; }
+.form-warn .btn { flex: none; }
 .dlg-title svg.i { vertical-align: -3px; color: var(--text-muted); }
 .wslist { margin-bottom: 10px; max-height: 50vh; }
 .wslist li { display: grid; grid-template-columns: auto 10px 150px 1fr auto; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 8px; }

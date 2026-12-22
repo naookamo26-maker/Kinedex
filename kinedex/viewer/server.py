@@ -441,17 +441,21 @@ class App(object):
         threading.Thread(target=run, daemon=True).start()
         return self.job_state()
 
-    def build(self, folder, index_dir, force=False, prefix=None, ignore=None, include=None):
+    def build(self, folder, index_dir, force=False, prefix=None, ignore=None, include=None, replace=False):
         """ignore: 足す除外の骨の名前のパターン、include: 使う骨の名前のパターン（文字列かリスト。空ならすべて）。
-        None なら、そのインデックスに保存したものを使う"""
+        None なら、そのインデックスに保存したものを使う。
+        replace: 別のフォルダから作ったインデックスを置き換える（無ければ断る。混ざらないように）"""
         folder = os.path.abspath(os.path.expanduser(folder))
         index_dir = os.path.abspath(os.path.expanduser(index_dir))
         if not os.path.isdir(folder):
             raise ValueError("FBX のフォルダがありません: %s" % folder)
+        if not replace:
+            ms.check_source(index_dir, folder)
         self._remember("recent_folders", folder)
 
         def fn():
-            ms.build_index(folder, index_dir, prefix=prefix or None, force=force, extra_ignore=ignore, include=include)
+            ms.build_index(folder, index_dir, prefix=prefix or None, force=force, extra_ignore=ignore, include=include,
+                           replace=replace)
             self._after_build(index_dir)
 
         return self.start_job("インデックス作成", fn)
@@ -603,11 +607,12 @@ class App(object):
         return out
 
     @staticmethod
-    def build_settings(index_dir):
-        """インデックスを作る画面の初期値: そのフォルダのインデックスの、元の FBX のフォルダ・使う骨・足した除外の骨"""
+    def build_settings(index_dir, folder=None):
+        """インデックスを作る画面の初期値: そのフォルダのインデックスの、元の FBX のフォルダ・使う骨・足した除外の骨。
+        folder を渡すと、別のフォルダから作ったインデックスかどうかを other に入れる（{"source", "clips", "exists"} か None）"""
         index_dir = os.path.abspath(os.path.expanduser(index_dir or ""))
         out = {"index_dir": index_dir, "is_index": False, "source": None, "ignore": [], "include": [],
-               "default_ignore": list(ms.DEFAULT_IGNORE)}
+               "default_ignore": list(ms.DEFAULT_IGNORE), "other": None}
         if os.path.exists(os.path.join(index_dir, "index.json")):
             try:
                 idx = ms.MotionIndex(index_dir)
@@ -616,6 +621,9 @@ class App(object):
             out.update(is_index=True, source=wsp.source_folder(idx),
                        ignore=ms.parse_ignore(idx.build_settings.get("ignore")),
                        include=ms.parse_ignore(idx.build_settings.get("include")))
+            other = ms.other_source(index_dir, os.path.abspath(os.path.expanduser(folder))) if folder else None
+            if other:
+                out["other"] = {"source": other[0], "clips": other[1], "exists": os.path.isdir(other[0])}
         return out
 
     def _bone_filter(self):
@@ -729,8 +737,10 @@ class App(object):
             raise ValueError("元の FBX が見つかりません: %s" % path)
         scene = fbx_reader.load_fbx(path)
         take = m.get("take_index", m.get("take") or 0)
-        sk = fbx_reader.sample_skeleton(scene, take, m.get("fps", ms.SAMPLE_FPS))
-        return sk, ms.extract_clip(sk, clip.name)
+        sk = fbx_reader.sample_skeleton(scene, take, m.get("fps", ms.SAMPLE_FPS), prefix=m.get("prefix"))
+        # 検索に使ったクリップと同じ骨で計算する（除外・使う骨が違うと、末端・ハブ・体格が検索と食い違う）
+        ignore = ms.DEFAULT_IGNORE + tuple(ms.parse_ignore(m.get("ignore_extra")))
+        return sk, ms.extract_clip(sk, clip.name, ignore, include=ms.parse_ignore(m.get("include")))
 
     def preview(self, name):
         """結果の一覧に出す小さなプレビュー（間引いた骨の位置）。インデックスに無ければ FBX から作る。"""
@@ -1123,7 +1133,7 @@ class App(object):
         return {"collections": out}
 
     def collection_op(self, op, p):
-        with self.lock:
+        with self.lock, ms.TAG_LOCK:       # 裏のインデックス作成が、改名したクリップを付け替えるのと重ならないように
             st = wsp.collection_store(self._need_index())
             name = str(p.get("name") or wsp.FAVORITES).strip()
             if not name:
@@ -1632,7 +1642,7 @@ class Handler(BaseHTTPRequestHandler):
             elif route == "find_tag":
                 r = a.find_tag(p["tag"])
             elif route == "build/settings" and method == "GET":
-                r = a.build_settings(p.get("index_dir"))
+                r = a.build_settings(p.get("index_dir"), p.get("folder"))
             elif route == "ls":
                 r = a.list_dir(p.get("path"))
             elif route == "suggestions":
@@ -1682,7 +1692,8 @@ class Handler(BaseHTTPRequestHandler):
             elif route == "workspace/rebuild":
                 r = a.ws_rebuild(p["path"])
             elif route == "build":
-                r = a.build(p["folder"], p["index_dir"], bool(p.get("force")), p.get("prefix"), p.get("ignore"), p.get("include"))
+                r = a.build(p["folder"], p["index_dir"], bool(p.get("force")), p.get("prefix"), p.get("ignore"), p.get("include"),
+                            replace=p.get("replace") is True)
             elif route == "load_fbx":
                 r = a.load_external(p["path"], int(p.get("take", 0)), bool(p.get("reference")))
             elif route == "external/clear":

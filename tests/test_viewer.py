@@ -1083,12 +1083,15 @@ class ParallelBuildTest(unittest.TestCase):
                 return js
 
             def build(**kw):
-                api("build", dict(folder=anims, index_dir=ix, **kw))
+                api("build", dict(dict(folder=anims, index_dir=ix), **kw))
                 for _ in range(1200):
                     if not httpd.app.job["running"]:
                         break
                     time.sleep(0.05)
                 self.assertIsNone(httpd.app.job["error"], httpd.app.job["log"])
+
+            def ends(motion):
+                return sorted(e["name"] for e in motion["effectors"])
 
             q = "build/settings?index_dir=" + urllib.parse.quote(ix)
             st = api(q)
@@ -1099,6 +1102,30 @@ class ParallelBuildTest(unittest.TestCase):
             self.assertTrue(st["is_index"])
             self.assertEqual(st["ignore"], ["*toebase", "*headtop_end"])
             self.assertEqual(os.path.normcase(st["source"]), os.path.normcase(os.path.abspath(anims)))
+            # 画面の骨も、インデックスと同じ除外で計算する（末端・ハブ・体格が検索と食い違わない）
+            build(ignore="*hand*; *head*; *fore*")
+            for n, m in httpd.app.index.clips.items():
+                mo = api("motion?clip=" + urllib.parse.quote(n))
+                self.assertEqual(ends(mo), sorted(m["effectors"]))
+                self.assertAlmostEqual(mo["L"], m["L"], places=3)
+                self.assertEqual(mo["joints"][mo["hub"]], m["hub"])
+            ext = api("load_fbx", {"path": os.path.join(anims, "heroA", "walk.fbx")})["name"]
+            self.assertEqual(ends(api("motion?clip=" + urllib.parse.quote(ext))),
+                             sorted(httpd.app.index.clips["heroA/walk.fbx"]["effectors"]))
+            build(ignore="*ToeBase; *HeadTop_End")
+            # 別のフォルダからは、置き換えると言わない限り作らない
+            sub = os.path.join(anims, "heroB")
+            self.assertIsNone(api(q + "&folder=" + urllib.parse.quote(anims))["other"])
+            n = len(httpd.app.index.clips)
+            o = api(q + "&folder=" + urllib.parse.quote(sub))["other"]
+            self.assertEqual((os.path.normcase(o["source"]), o["clips"], o["exists"]), (os.path.normcase(anims), n, True))
+            with self.assertRaises(ms.OtherFolderError):
+                httpd.app.build(sub, ix)
+            self.assertFalse(httpd.app.job["running"])
+            self.assertEqual(len(httpd.app.index.clips), n)
+            build(folder=sub, replace=True)
+            self.assertEqual(sorted(httpd.app.index.clips), ["punch.fbx", "walk.fbx"])
+            build(replace=True)
             joints = {n: m["joints"] for n, m in httpd.app.index.clips.items()}
             build()                                   # 指定しなければ保存したものを使う
             self.assertEqual(api(q)["ignore"], ["*toebase", "*headtop_end"])
